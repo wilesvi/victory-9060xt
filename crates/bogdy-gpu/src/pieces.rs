@@ -135,11 +135,8 @@ const OWN: u64 = LARGE / 2;
 /// buffer holds.
 const CHUNK: u64 = 4 << 20;
 /// Upload memory is cut from buffers of this size; a request over
-/// [`OWN_UPLOAD`] gets a buffer of its own. 16 MiB (`BOGDY_UPLOAD_ARENA_MB`,
-/// `crate::heaps::upload_arena`; 32 before V1.5).
-fn upload_len() -> u64 {
-    crate::heaps::upload_arena()
-}
+/// [`OWN_UPLOAD`] gets a buffer of its own.
+const UPLOAD: u64 = 32 << 20;
 const OWN_UPLOAD: u64 = 8 << 20;
 /// The most upload bytes that wait for a submission before a making waits.
 const MOST: u64 = 256 << 20;
@@ -292,6 +289,8 @@ struct State {
     bytes: u64,
     upload: Option<Upload>,
     next_id: u64,
+    // Lifetime charge, even if a buffer is retired before DXGI refreshes.
+    whole_bytes: u64,
     large_made: u64,
     own_made: u64,
 }
@@ -317,6 +316,23 @@ fn slot_of(address: u64) -> u32 {
 
 fn slot_address(slot: u32) -> u64 {
     RANGE[0].load(Relaxed) + u64::from(slot) * LARGE
+}
+
+// Keep 1 GiB below the player's target, independent of the DXGI margin.
+// Charge prior requests too: several buffers can be made in one sample.
+fn whole_fits(charged: u64, size: u64, target: u64, used: u64) -> bool {
+    let extra = charged.saturating_add(size);
+    extra <= 512 << 20 && target.saturating_sub(used) >= extra + (1 << 30)
+}
+
+#[test]
+fn whole_geometry_checks_both_caps() {
+    let target = 8 << 30;
+    assert!(whole_fits(LARGE, LARGE, target, target - (1 << 30) - 2 * LARGE));
+    assert!(!whole_fits(LARGE, LARGE, target, target - (1 << 30) - 2 * LARGE + 1));
+    assert!(!whole_fits(2 * LARGE, LARGE, target, 0));
+    assert!(!whole_fits(0, LARGE, target, target + 1));
+    assert!(!whole_fits(u64::MAX, LARGE, target, 0));
 }
 
 impl State {
@@ -397,7 +413,12 @@ impl State {
         let host = crate::host::host()?;
         // A large buffer is a reserved one where the host can (module
         // comment): in the common state, as a committed one is.
-        let sparse = if large {
+        let whole = (large && host.whole_geometry()
+            && crate::cardmem::figures().is_some_and(|f| whole_fits(self.whole_bytes, size, f.target(), f.used)))
+            .then(|| host.uav_buffer(crate::hostmem::Pool::Geometry, size))
+            .flatten();
+        // Allocation failure still tries the usual sparse path.
+        let sparse = if large && whole.is_none() {
             let sparse = crate::sparse::Sparse::new(
                 size,
                 CHUNK,
@@ -415,6 +436,12 @@ impl State {
             Some(s) => {
                 crate::host::note_buffer("streamed geometry's pieces, reserved", s.resource(), size);
                 Some(s.resource().clone())
+            }
+            None if whole.is_some() => {
+                self.whole_bytes += size;
+                crate::sparse::whole(crate::sparse::Class::Geometry);
+                tracing::info!(bytes = self.whole_bytes, "AMD committed geometry");
+                whole
             }
             None => host.uav_buffer(crate::hostmem::Pool::Geometry, size),
         };
@@ -532,7 +559,7 @@ impl State {
             };
         }
         let len16 = len.next_multiple_of(16);
-        let spare = if self.upload.as_ref().is_none_or(|a| a.used + len16 > upload_len()) {
+        let spare = if self.upload.as_ref().is_none_or(|a| a.used + len16 > UPLOAD) {
             match made {
                 Some(Made::Upload(a)) => self.upload.replace(a).map(Made::Upload),
                 _ => return Err(Want::Upload),
@@ -543,7 +570,7 @@ impl State {
         let a = self.upload.as_mut().ok_or(Want::Upload)?;
         let at = a.used;
         a.used += len16;
-        // SAFETY: inside the upload buffer's mapping (`upload_len()` bytes).
+        // SAFETY: inside the upload buffer's mapping (`UPLOAD` bytes).
         Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
     }
 }
@@ -575,7 +602,7 @@ fn make_upload(want: Want) -> Option<Made> {
             Made::Own(buffer, data)
         }
         Want::Upload => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, upload_len())?;
+            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, UPLOAD)?;
             crate::host::name(&buffer, || "the pieces' upload memory".into());
             Made::Upload(Upload { buffer, data, used: 0 })
         }

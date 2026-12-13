@@ -1,90 +1,99 @@
-# Notice and credits
+# NOTICE
 
-VIctory Bogdy beta23 and later are built on the work of other people, under
-the GNU General Public License, version 3 or later (see `LICENSE`).
+VIctory Bogdy is a modified version of the following GPL-3.0 programs:
 
-## Upstream projects
+- VODKA v0.7.0 (commit ad61e45; earlier base v0.6.3, commit b419376), by skuza and contributors -
+  https://github.com/skuza-oss/vodka - GPL-3.0. v0.7.0 credits, among others, Altroo, kstaff123, rinsrevenge
+  and huesss (see its CHANGELOG.md).
+- vodka-rdna, by VGLALALA - https://github.com/VGLALALA/vodka-rdna - GPL-3.0 (Radeon RT/reflection fixes up to
+  v1.2.3, included in VODKA v0.7.0).
+- larp, by larpcity / gamingwithhomie and contributors (LarpCity) - https://github.com/larpcity/larp
+  (source: git.larpcity.xyz) - GPL-3.0.
+- larp-amd, by iceboerg00 - https://github.com/iceboerg00/larp-amd - GPL-3.0 (AMD shader-compiler guard fdfe2bd
+  and AMD changes ported one by one).
+- Further AMD and shadow work carried in the bases above: SousaTrashBin, frontier, ReVictory-RDNA3, shadow9owo,
+  and recompdev/Tequila v0.2.0 (Xmarc: shadows and the pipeline retention fallback).
 
-- **larp**, by gamingwithhomie and its contributors:
-  <https://github.com/gamingwithhomie/larp> (GPL-3.0-or-later).
-  The runtime of VIctory Bogdy beta23 starts from larp's `amd-test` branch
-  at commit `f0d4e50` (v1.1.0-amd). Its crates, files and settings were
-  renamed to `bogdy`. The original `LARP_*` environment switches are still
-  accepted.
-- **VIctory**, by Marvisak and its contributors:
-  <https://github.com/Marvisak/VIctory> (GPL-3.0-or-later), which larp
-  itself modifies.
-- **larp-amd**, by iceboerg00 and its contributors:
-  <https://github.com/iceboerg00/larp-amd> (GPL-3.0-or-later): AMD fixes.
-- **foxhound**, by Texbirds (readmet3xt-lab/foxhound), through
-  RicerBoy/DropItLikeItsHot (GPL-3.0): the AVX2 texture unpacking of V1.3.
-  `docs/PROVENANCE.md` lists each ported change.
+Comments in the source name the original projects only through this file: names of other projects in code
+comments, logs and the interface were replaced with neutral wording.
 
-## Changes in VIctory Bogdy
+Modified files: VIctory Bogdy changed these sources (identifiers renamed from larp/vodka to bogdy, AMD changes,
+identity) starting 2026-12-12, rebased on VODKA v0.7.0 on 2026-12-13; the ported changes are listed below, file by file.
 
-VIctory Bogdy adds its own layer on top: the F1 settings menu and its
-palette, the window title and icon, the launcher integration, its AMD
-build profile and tuning, and the improvements carried over from VIctory
-Bogdy betas 9 to 22. The git history of this repository records each
-change and its date.
+- Project ReVIve - GPL-3.0: frame generation pacing helpers (pacing from GPU completion, late-pacer skip of superseded
+  generated pictures, shown-pictures meter), as adapted in vodka-rdna 1.2.1 (commits 9cbe23f, 4bc17a6, 7215234).
+- iceboerg00/larp-amd - GPL-3.0: AMD FidelityFX frame generation swap chain path (`BOGDY_FSR_FG_PROXY`, crates/bogdy-gpu
+  src/fsrfg_proxy.rs: swap chain wrap, generation and present callbacks, interface drawn over every shown picture,
+  pause before presenting without inputs), from larp-amd 4.5 / PR #622 (2629ebfe, a4d98c24) via VIctory V2.1
+  (cce936ad, b34e834a); default on RX 9000 from the idea and measurements of larpcity/larp PR #3624 (not its code).
 
-The full source of every published build is available in this repository,
-as the GPL requires.
+V2.2 performance ports (GPL-3.0 / GPL-3.0-or-later, adapted and renamed):
+- vodka-rdna PR #79 (Sting Zhang), from VictoryX-dev/Revive PR #106 and MrEikka/jaxe: direct fed heap auto-on with
+  GPU upload heaps, task-graph join wake, short wait spin.
+- larp PR #6455 (aptenstudio): in-play pipeline waits split into created from blob and compiled (re-implemented).
+- larp-amd amd-4.7.3 (3b762b7): a pipeline hold in which nothing is made for minutes ends with a log line.
+- vodka PRs #1398 and #1401 (JustLuckyRobotics): streaming budget re-checked under the pager lock, fewer atomics on
+  full pager releases (cherry-picked).
+- vodka-rdna PR #80 (Sting Zhang), from VictoryX-dev/Revive PR #107: adaptive DirectStorage staging and worker cap,
+  longer spare upload arena retention (as opt-in switches).
+- larp 336c190 (Xyzstk, #3392): repeated checksum/fetch dispatches coalesced for disjoint buffer writes.
 
-## Third-party files shipped with the package
+## Ported code
 
-- `SDL3.dll`: Simple DirectMedia Layer 3, zlib license,
-  <https://github.com/libsdl-org/SDL>.
-- `D3D12\D3D12Core.dll` (V2.1 on): Microsoft DirectX Agility SDK 1.620.2,
-  unmodified x64 binary from the `Microsoft.Direct3D.D3D12` NuGet package
-  (SHA-256 `70a6d47d335b4a15180544c01a35b84474522a369dc582d85fe057313a3aeaa0`),
-  <https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2>. The
-  package's `distributable files.txt` names it ("You may distribute the
-  following files: D3D12Core.dll ..."), and its license
-  (`licenses\DirectX-Agility-SDK-LICENSE.txt`) grants: "Distributables. You
-  may copy and distribute the object code form of the software listed in the
-  distributables file list in the software; and Third Party Distribution. You
-  may permit distributors of your applications to copy and distribute any of
-  this distributable code you elect to distribute with your applications."
-  Its use stays subject to those Microsoft terms; Microsoft does not endorse
-  this program.
-- `fsr\amd_fidelityfx_loader_dx12.dll`, `fsr\amd_fidelityfx_upscaler_dx12.dll`,
-  `fsr\amd_fidelityfx_framegeneration_dx12.dll` (V2.1 on): AMD FidelityFX SDK
-  2.4.0 signed binaries (`Kits/FidelityFX/signedbin`), unmodified (SHA-256
-  `e2191d3c0828be45eb8affd4e3ec0378f2293adc345b772a7170edcf3b021ecb`,
-  `aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace`,
-  `e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6`),
-  <https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0>.
-  The SDK's `Kits/FidelityFX/docs/license.md` lists them under the MIT
-  license: "Copyright (C) Advanced Micro Devices, Inc. All rights reserved.
-  Permission is hereby granted, free of charge, to any person obtaining a copy
-  of this software and associated documentation files (the "Software"), to
-  deal in the Software without restriction, including without limitation the
-  rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
-  sell copies of the Software ... The above copyright notice and this
-  permission notice shall be included in all copies or substantial portions
-  of the Software." Full text: `licenses\AMD-FidelityFX-SDK-2.4.0-license.md`.
-- NVIDIA DLSS runtime files are not shipped: the launcher downloads them from
-  NVIDIA, under NVIDIA's own license.
-- Microsoft Visual C++ runtime files, under Microsoft's redistribution
-  terms (where a package ships them).
+Source comments that say "Ported code: see NOTICE.md" refer to this table. Origins are given as the source
+comments recorded them when the code was taken. Where the source comment did not state a licence (DILIH,
+OceanDrive, DarlingLucia, longroad, VIctory-RTX, VIctory-Belobug-AMD, foxhound), the origin is a fork of the
+GPL-3.0 base programs and is listed as GPL-3.0 on that basis. This program is GPL-3.0 as a whole. "upstream" means the base programs listed at the
+top of this file.
 
-## Third-party code in the source
+| Our file(s) | Origin | Author(s) | Licence | Version / commit |
+|---|---|---|---|---|
+| crates/bogdy-game/src/hooks.rs (`AimVignette`), apps/bogdy/src/hooks.rs (`aim_vignette`) | Darner `crates/darner-loader/src/vi_patch.rs` (git.gtahub.st/trustno1/Darner); effect from ZiZc3's VI-Patch for the PS5 build (github.com/ZiZc3/VI-Patch), by way of VIda | TrustNo1; ZiZc3 | GPL-3.0 | release v2026.12.04.01 |
+| crates/bogdy-shader/src/emit/postfx.rs, crates/bogdy-gpu/src/shader_cache.rs (screen effects left out), crates/bogdy-shader/src/emit/mod.rs (`translate_plain` order) | Darner `crates/darner-shader/src/emit/postfx.rs`, `darner-gpu` `shader_cache`; Darner took it from VIda (`victory-shader` `emit`), the vignette from a VIctory-MTrv0-Ultra build (2026-11-29), the gradient after ZiZc3's VI-Patch "No Dark Edges" | TrustNo1; ZiZc3 | GPL-3.0 / GPL-3.0-or-later | release v2026.12.04.01 |
+| crates/bogdy-game/src/prompts/font.rs | Darner (tyr0nsur/Darner) `crates/darner-game/src/prompts/font.rs` | tyr0nsur / TrustNo1 | GPL-3.0-or-later | v2026.12.04.01 |
+| crates/bogdy-loader/src/callhook.rs | Darner `darner-loader` `callhook.rs` | TrustNo1 | GPL-3.0 | v2026.12.04.01 |
+| crates/bogdy-hle/src/mouselook.rs, crates/bogdy-hle/src/native_actions.rs (map/menu mouse) | Darner `mousehook.rs` (mouse aiming, map and fwui hooks, defaults) | TrustNo1 | GPL-3.0 | v2026.12.04.01 |
+| crates/bogdy-hle/src/modules/gameinput/menumouse.rs | Darner `gameinput.rs` | TrustNo1 | GPL-3.0 | v2026.12.04.01 |
+| crates/bogdy-hle/src/modules/gameinput/mnk.rs | Darner `mnk.rs` | TrustNo1 | GPL-3.0 | v2026.12.04.01 |
+| crates/bogdy-gpu/src/hdr.rs | Darner / bandaid `hdr.rs` | TrustNo1; bandaid | GPL-3.0-or-later | v2026.12.04.01 |
+| crates/bogdy-gpu/src/dlssfg.rs (vector scale, DLSS-G status and stuck switch-off) | Darner | TrustNo1 | GPL-3.0 | v2026.12.04.01 |
+| crates/bogdy-gpu/src/watch.rs (`BOGDY_GUARD_HOT`) | Darner fork (`DARNER_GUARD_HOT`) | TrustNo1 | GPL-3.0 | commit de5c6f678 |
+| crates/bogdy-shader/src/ir.rs (water mosaic fix) | Darner (`water_shading:CS_TransmissionVolumetrics_Tiled`) | TrustNo1 | GPL-3.0 | v2026.12.04.01 |
+| crates/bogdy-shader/src/emit/lower.rs (`BOGDY_BVH_FENCES`, builder atomic ordering) | VIctory-Belobug-AMD; Darner `builder_fences` | their authors; TrustNo1 | GPL-3.0 | 72e748ea; v2026.12.04.01 |
+| crates/bogdy-shader/src/emit/lower.rs (NVIDIA host float forms, native med3 clamp) | longroad; VIctory-RTX; foxhound; Darner | their authors | GPL-3.0 | longroad 630bdb4, VIctory-RTX 7ef45ba4 |
+| crates/bogdy-game/src/hooks.rs, apps/bogdy/src/hooks.rs (camera turn limit, `BOGDY_TURN_LIMIT`) | SAS CNF BOGDY LAUNCHER 1.4.2, via upstream #3362 | SASKOMANDO | GPL-3.0 | 3c3ed03 |
+| apps/bogdy/src/weather.rs, crates/bogdy-game/src/hooks.rs (`Weather`) | sov87/bogdy-weather-fix (https://github.com/sov87/bogdy-weather-fix; its patch targets `bogdy-dilih` `rel/1.2.2`) and upstream PR #3715 | sov87; maxdoorman | GPL-3.0-or-later | 4a675df |
+| apps/bogdy/src/hooks.rs (slot changes / free-node test, #344) | upstream #709, based on lobomfz/VIctory-xmem#466; upstream ports by Kal0s-design and rinsrevenge | deebsy; vMohammad24 | GPL-3.0-or-later | upstream #709 |
+| crates/bogdy-hle/src/modules/gameinput/haptics.rs | lobomfz/VIctory-xmem#273 `crates/victory-loader/src/haptics.rs` | lobomfz and contributors | GPL-3.0 | f9b5585 |
+| crates/bogdy-hle/src/modules/gameinput/ps5_trigger.rs, crates/bogdy-hle/src/modules/gameinput/playstation.rs (light bar effects) | lobomfz/VIctory-xmem#273 `pad_effects.rs`, `dualsense.rs` | lobomfz and contributors | GPL-3.0 | #273 |
+| crates/bogdy-hle/src/modules/gameinput/playstation.rs (DualShock 4 reading, rumble reports, CRC, tests) | FrancescoGelosoEterea/VIscosity `gameinput/hid.rs` | marquezini | GPL-3.0 | d8db7a0 |
+| crates/bogdy-hle/src/speeddrop.rs (idea and offsets; own implementation) | Jarvis-69 21x9-custom fork `crates/*-hle/src/speedtex.rs` | Jarvis-69 | GPL-3.0 | 27fc426d |
+| apps/bogdy/src/main.rs (mimalloc tuning), crates/bogdy-gpu/src/pipeline.rs (`BOGDY_SHED_DXIL`) | DarlingLucia (on the MiniXS v2.1 base; v2.1.1 low-spec preset) | DarlingLucia | GPL-3.0 | 03ad2d8 |
+| crates/bogdy-gpu/src/cullfirst.rs (`DILIH_CULL_FIRST`, `cullwatch`), crates/bogdy-gpu/src/texevents.rs (`DILIH_FILLED_LEVELS`, `DILIH_FILLED_WATCH`) | DILIH | DILIH authors | GPL-3.0 | - |
+| crates/bogdy-gpu/src/barriers.rs (same-sync merge, subsumption pass, test), crates/bogdy-gpu/src/host.rs (early copy drain), crates/bogdy-shader/src/emit/bitcode/opt.rs (`fold_simple_diamonds`) | OceanDrive (`victory-gpu` `barriers.rs`) | OceanDrive authors | GPL-3.0 | 58d4718b8b; 73a5cfdb78 |
+| crates/bogdy-gpu/src/xefg.rs | MrEikka/jaxe `crates/jaxe-gpu/src/xefg.rs` | MrEikka | GPL-3.0 | - |
+| crates/bogdy-gpu/src/antilag.rs (`BOGDY_ANTILAG_WITH_FG`, from its CHANGELOG findings) | LovelyCrybaby/thanos fork | LovelyCrybaby | GPL-3.0 | v5.6.0-rc3 |
+| crates/bogdy-gpu/src/framewarp.rs (median-window axis calibrator) | chasmlol/reflex2-framewarp-reshade | chasmlol | as published by that project | - |
+| crates/bogdy-gpu/src/dlssfg.rs (`BOGDY_FG_EVEN_START`) | larp-amd PR #1103 | iceboerg00 and contributors | GPL-3.0 | PR #1103 |
+| crates/bogdy-gpu/src/host.rs (`BOGDY_SWAPCHAIN_WINDOW`, idea only; via our V2.1 170e6e18) | larp-amd PR #218 | iceboerg00 | GPL-3.0 | PR #218 |
+| crates/bogdy-gpu/src/pipeline/compiler_guard.rs, crates/bogdy-gpu/d3d12ma/seh_guard.c | larp-amd AMD compiler guard, via upstream bbd26617 (v1.2.3) | iceboerg00 | GPL-3.0 | fdfe2bd |
+| crates/bogdy-gpu/src/host.rs (scheduling and hitch counters), crates/bogdy-shader/src/emit/by_hash/whole.rs (megafist-dragon rule, BOGDY #468) | recompdev fork | recompdev; megafist-dragon | GPL-3.0 | v0.1.0; 94e3ef88 |
+| crates/bogdy-gpu/src/pipeline/manifest.rs | larp `pipeline/manifest.rs` (gamingwithhomie69) | gamingwithhomie and contributors | GPL-3.0-or-later | - |
+| crates/bogdy-gpu/src/submitahead.rs, crates/bogdy-gpu/src/queue.rs (`Ahead`) | upstream PR #5706 | upstream contributors | GPL-3.0-or-later | PR #5706 |
+| crates/bogdy-hle/src/modules/gameinput/taps.rs | upstream | upstream contributors | GPL-3.0-or-later | a5be5808 |
+| apps/bogdy/src/mods.rs | upstream `apps/*/src/mods.rs` (the `mods\` loader only) | upstream contributors | GPL-3.0 | - |
+| crates/bogdy-ultrawide/ | VI-Ultrawide (https://github.com/outcome/VI-Ultrawide), see crates/bogdy-ultrawide/CREDITS.txt | outcome | GPL-3.0 | v0.1.9, 2368fc4 |
 
-- mimalloc, Copyright (c) Microsoft Corporation, Daan Leijen, MIT license,
-  <https://github.com/microsoft/mimalloc>: built into the program as its own
-  code's heap since V1.2, through the `mimalloc` Rust crate (MIT).
-- libdeflate 1.27, Copyright 2016 Eric Biggers, Copyright 2024 Google LLC, MIT
-  license, <https://github.com/ebiggers/libdeflate>: its decompression sources
-  in `third-party/libdeflate-1.27` (its `COPYING` beside them) are built into
-  the program by the `bogdy-deflate` crate; used only with `BOGDY_LIBDEFLATE=1`.
-- AMD Radeon Anti-Lag 2 SDK (`ffx_antilag2_dx12.h`), Copyright (c) 2024
-  Advanced Micro Devices, Inc., MIT license,
-  <https://github.com/GPUOpen-LibrariesAndSDKs/AntiLag2-SDK>: its interface
-  id, structures and calls are rewritten in Rust in the GPU crate's
-  `antilag.rs`. No AMD library is shipped for it; the driver's own
-  `amdxc64.dll` provides it.
-- Intel XeSS frame generation 1.3.1 (XeSS SDK 3.0.2): `libxess_fg.dll` and `libxell.dll`, Copyright (C) 2025 Intel
-  Corporation, shipped unmodified in the package's `xess` folder under the Intel Simplified Software License
-  (`xess\LICENSE.txt`; third-party notices in `xess	hird-party-programs.txt`),
-  <https://github.com/intel/xess>. Loaded only when Intel XeSS is chosen as the frame generator.
+Short references such as "upstream #1234" or "upstream 94e3ef8" left in comments point to pull requests and
+commits of the base programs above.
+
+Contributions: framepace (pull requests #152-#158 to ByBogdy/victory-bogdy: comparison sampler fix and its tests,
+input script world/repeat steps), kept with their authorship in the Git history.
+
+The whole program is distributed under the GNU General Public License v3.0 (see LICENSE).
+Copyright and license notices inside the source files are kept as received.
+Bundled third-party libraries keep their own licenses: third-party/libdeflate-1.27 (MIT), third-party/opus-1.5.2 (BSD),
+crates/bogdy-gpu/d3d12ma (D3D12 Memory Allocator, MIT).
+The release package also ships, unchanged, files of Microsoft (DirectX Agility SDK), AMD (FidelityFX SDK / FSR),
+Intel (XeSS SDK), SDL 3 and, when included, Bogdy Menu (MIT); their licences are in the package's licenses\ folder
+and listed in licenses\THIRD-PARTY.txt. The Visual C++ runtime is not included (licenses\VCRedist-NOTICE.txt).

@@ -1,11 +1,14 @@
 [CmdletBinding()]
-# VIctory Bogdy AMD beta23: makes, without the game, every shader translation and pipeline the game
+# VIctory Bogdy V2.2: makes, without the game, every shader translation and pipeline the game
 # made in earlier starts (the list in <cache>\pipelines), so that the next start finds them all in its
 # caches: the translations (<cache>\shaders), the pipelines' blobs (<cache>\pipelines\blobs) and the
-# AMD driver's own shader cache. Same folders and BOGDY_ switches as PLAY_AMD.ps1 (a different switch
-# translates differently and the game would not find the entries).
-param([string]$Executable, [string]$CacheDirectory, [string]$LogDirectory, [string]$DataDirectory,
-    [ValidateSet('none','wave64','threads-default')][string]$Experiment='none'
+# AMD driver's own shader cache. Same folders and BOGDY_ switches as PLAY_AMD.ps1 (ENV_AMD.ps1; a different
+# switch makes a different manifest and the game would not reuse the entries).
+param([string]$Executable, [string]$GameDirectory, [string]$CacheDirectory, [string]$LogDirectory, [string]$DataDirectory,
+    [ValidateSet('none','wave64','threads-default')][string]$Experiment='none',
+    # The same texture choices as PLAY_AMD.ps1 (part of the pipeline manifest identity); unset = the launcher's env.
+    [ValidateRange(50,97)][Nullable[int]]$TextureRoomPercent,
+    [ValidateSet('','default','detail','detail-and-streaming','max-distance','model-distance','model-distance-max','far-levels','far-levels-max','far-textures-only','model-distance-only')][string]$TextureProfile
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -26,29 +29,25 @@ $home_ = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'VIcto
 if ([string]::IsNullOrWhiteSpace($CacheDirectory)) { $CacheDirectory = Join-Path $home_ 'bogdy-cache' }
 if ([string]::IsNullOrWhiteSpace($LogDirectory)) { $LogDirectory = Join-Path $home_ 'amd-preload-v1\logs' }
 $list = Join-Path $CacheDirectory 'pipelines\created-pipelines.bin'
-if (!(Test-Path -LiteralPath $list -PathType Leaf)) {
-    Write-Host 'No pipeline list yet: the first start of the game makes its pipelines (wait for the count at the top); this script only remakes them afterwards (e.g. after a driver update).'
-    Write-Host 'Aun no hay lista de pipelines: la primera partida los crea (espera al contador de arriba); este script solo los rehace despues (p. ej. tras actualizar el driver).'
-    exit 0
+# V2.2: the engine scans the title's shaders itself, so no list is needed first.
+$gameDir = $null
+$launcherConfig = Join-Path $home_ 'launcher\config.json'
+if (Test-Path -LiteralPath $launcherConfig -PathType Leaf) { try { $gameDir = (Get-Content -LiteralPath $launcherConfig -Raw | ConvertFrom-Json).game_dir } catch { $gameDir = $null } }
+if ($env:VICTORY_GAME_DIR) { $gameDir = $env:VICTORY_GAME_DIR }
+if ($GameDirectory) { $gameDir = $GameDirectory }
+if (!$gameDir -or !(Test-Path -LiteralPath (Join-Path $gameDir 'game_scarlett_master.exe') -PathType Leaf)) {
+    throw 'PREPARE requires a valid game folder / Selecciona la carpeta del juego en el launcher.'
 }
 New-Item -ItemType Directory -Force $LogDirectory | Out-Null
 
-# The same switches as PLAY_AMD.ps1 sets for the engine (they are part of the caches' keys).
-Get-ChildItem env:BOGDY_* | ForEach-Object { Remove-Item "env:$($_.Name)" }
-# The cache of the engine's earlier name: kept by renaming it (its pipelines are not made again).
-$oldCache = Join-Path (Split-Path -Parent $CacheDirectory) ('la' + 'rp-cache')
-if ((Test-Path -LiteralPath $oldCache) -and -not (Test-Path -LiteralPath $CacheDirectory)) { Rename-Item -LiteralPath $oldCache -NewName (Split-Path -Leaf $CacheDirectory) }
-$env:BOGDY_CACHE_DIR = $CacheDirectory
-$env:BOGDY_DATA_DIR = if ([string]::IsNullOrWhiteSpace($DataDirectory)) { Join-Path $home_ 'data' } else { $DataDirectory }
-$env:BOGDY_FSR_PATH = Join-Path $root 'fsr'
-if (Test-Path -LiteralPath (Join-Path $root 'dlss')) { $env:BOGDY_DLSS_PATH = Join-Path $root 'dlss' }
-$env:BOGDY_DS_TRIGGERS = '1'
-$env:BOGDY_PROMPTS = 'auto'
-$env:BOGDY_PRELOAD_THREADS = 'max'
-$env:BOGDY_HOST_MAX_WAVE = '32'
+# The same engine environment as PLAY_AMD.ps1 (ENV_AMD.ps1): the switches that shape the pipelines are part of
+# the warm manifest's identity, so the game's first start reuses what this makes. Give PREPARE the same
+# VICTORY_LAUNCHER_SWITCHES and BOGDY_* as PLAY (START_PACKAGE.cmd does).
+. (Join-Path $PSScriptRoot 'ENV_AMD.ps1')
+$null = Set-BogdyEngineEnvironment -Root $root -Cache $CacheDirectory -Data $(if ([string]::IsNullOrWhiteSpace($DataDirectory)) { Join-Path $home_ 'data' } else { $DataDirectory }) -GameDirectory $gameDir -TextureRoomPercent $TextureRoomPercent -TextureProfile $TextureProfile
 switch ($Experiment) {
-    'wave64' { Remove-Item env:BOGDY_HOST_MAX_WAVE }
-    'threads-default' { Remove-Item env:BOGDY_PRELOAD_THREADS }
+    'wave64' { Remove-Item env:BOGDY_HOST_MAX_WAVE -ErrorAction SilentlyContinue }
+    'threads-default' { Remove-Item env:BOGDY_PRELOAD_THREADS -ErrorAction SilentlyContinue }
 }
 $log = Join-Path $LogDirectory ((Get-Date -Format yyyyMMdd-HHmmss) + '-prepare.log')
 Write-Host "Preparing shaders and pipelines into $CacheDirectory (log: $log)"

@@ -119,7 +119,9 @@ const MODE_ON: u32 = 1;
 const MODE_OFF: u32 = 2;
 
 /// `APIData_v2::Flags`' bits: `unused0`, `unused1`, then these.
+#[allow(dead_code)] // VIctory Bogdy: ported from V2.1, not wired on the upstream base yet
 const SIGNAL_FRAME_TYPE: u32 = 1 << 2;
+#[allow(dead_code)] // VIctory Bogdy: ported from V2.1, not wired on the upstream base yet
 const INTERPOLATED: u32 = 1 << 3;
 const SIGNAL_END_OF_FRAME: u32 = 1 << 5;
 
@@ -197,11 +199,11 @@ static API: OnceLock<Result<Api, String>> = OnceLock::new();
 /// Reads the switches again (the settings changed them): from any thread,
 /// taken at the next game tick.
 pub fn changed() {
-    // V1.4: Anti-Lag 2 is always off. Turned on it cost a lot of frames a
-    // second, so the menu row is gone and the switch is no longer read.
+    // Off unless asked (V1.4 measured a frame-rate cost with it on): the
+    // switch, else the settings file's `antilag2` (F10 row, AMD only).
     WANTED.store(
         word(
-            false,
+            asked(bogdy_core::switches::var(SWITCH).as_deref()),
             max_fps(bogdy_core::switches::var(MAX_FPS_SWITCH).as_deref()),
         ),
         Relaxed,
@@ -232,14 +234,14 @@ pub fn status() -> String {
         return String::new();
     }
     if !TICK_HOOKED.load(Relaxed) {
-        return bogdy_core::i18n::text("status.antilag2_no_tick").to_owned();
+        return "This game build has no tick to wait at; left off.".to_owned();
     }
     if GIVEN.load(Relaxed) != wanted {
-        return bogdy_core::i18n::text("status.reflex_next_frame").to_owned();
+        return "Given to the driver at the title's next frame.".to_owned();
     }
     match API.get() {
-        Some(Err(why)) => bogdy_core::i18n::format("status.not_there", &[why]),
-        _ if !ACTIVE.load(Relaxed) => bogdy_core::i18n::text("status.reflex_refused").to_owned(),
+        Some(Err(why)) => format!("Not there: {why}."),
+        _ if !ACTIVE.load(Relaxed) => "The driver refused the mode.".to_owned(),
         _ => String::new(),
     }
 }
@@ -381,8 +383,8 @@ static REFUSED: AtomicU64 = AtomicU64::new(0);
 
 /// V2.1 `BOGDY_ANTILAG_WITH_FG`: whether Anti-Lag 2 stays on while frame
 /// generation runs. Default `0` (paused: the mode is given as off while
-/// generation runs, and on again once it stops); `1` the V2.0 way. From
-/// LovelyCrybaby/thanos-larp v5.6.0-rc3 (CHANGELOG, GPL-3.0): in all their
+/// generation runs, and on again once it stops); `1` the V2.0 way. Ported code: see
+/// NOTICE.md. In reported
 /// lock-ups Anti-Lag 2 with FSR frame generation held 20-180 ms of every
 /// frame. (Since V1.4 our mode is never asked to be on, see [`changed`]: this
 /// keeps the pair from coming back with it.)
@@ -394,7 +396,7 @@ fn with_fg() -> bool {
             on,
             "Anti-Lag 2 with frame generation (BOGDY_ANTILAG_WITH_FG; default 0 = paused while frame generation runs)"
         );
-        crate::v12::note("ANTILAG_WITH_FG", crate::v12::on_off(on));
+        
         on
     })
 }
@@ -453,6 +455,7 @@ pub(crate) fn frame_rendered() {
 
 /// Frame generation presents a picture: the SDK's `SetFrameGenFrameType`,
 /// `interpolated` for a generated one.
+#[allow(dead_code)] // VIctory Bogdy: ported from V2.1, not wired on the upstream base yet
 pub(crate) fn frame_type(interpolated: bool) {
     let Some(api) = active() else { return };
     let flags = SIGNAL_FRAME_TYPE | if interpolated { INTERPOLATED } else { 0 };

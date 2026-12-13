@@ -6,13 +6,34 @@
 //! * [`logging`]: one tracing setup for all binaries.
 
 pub mod config;
-pub mod cpu_defaults;
+// VIctory Bogdy: the overlay's display language (ES/EN, `locales\`).
 pub mod i18n;
 pub mod logging;
 pub mod pad;
 pub mod policy;
+pub mod switch;
+// VIctory Bogdy: BOGDY_* switches that F1 can also set at run time.
 pub mod switches;
-pub mod threadplan;
 
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};
+
+/// Temporary test directory. Never remove a pre-existing folder.
+#[cfg(test)]
+struct Scratch(std::path::PathBuf);
+
+#[cfg(test)]
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("bogdy-core-{name}-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+#[cfg(test)]
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}

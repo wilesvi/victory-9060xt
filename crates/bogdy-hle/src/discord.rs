@@ -19,10 +19,10 @@ static HELPER: Mutex<Option<Child>> = Mutex::new(None);
 /// Why it could not start, for the menu (empty: no failure).
 static NOT_STARTED: Mutex<String> = Mutex::new(String::new());
 
-/// Whether the setting (the environment's text) leaves presence on: any
-/// value but `0`, as in VIctory Bogdy.
+/// Whether the setting (the environment's or the menu's text) leaves
+/// presence on: any value but `0` or `off`, as in VIctory Bogdy.
 pub(crate) fn enabled(setting: Option<&str>) -> bool {
-    setting.map(str::trim) != Some("0")
+    !setting.is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
 /// PowerShell 7 by absolute path from `path` (the PATH value): the first
@@ -139,6 +139,8 @@ mod tests {
         assert!(super::enabled(Some("")));
         assert!(!super::enabled(Some("0")));
         assert!(!super::enabled(Some(" 0 ")));
+        assert!(!super::enabled(Some("off")));
+        assert!(super::enabled(Some("on")));
     }
 
     /// PowerShell is found by absolute path on PATH, never in the runtime's

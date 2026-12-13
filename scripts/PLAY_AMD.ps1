@@ -1,5 +1,5 @@
 [CmdletBinding()]
-# VIctory Bogdy AMD beta23: starts victory-amd.exe (bogdy's engine with VIctory Bogdy's layer) for the
+# VIctory Bogdy V2.2: starts victory-amd.exe (the engine with VIctory Bogdy's AMD layer) for the
 # AMD launcher and by hand. It takes the launcher's arguments of the earlier betas; those that belonged
 # to the old engine are accepted and have no effect here (the F1 menu in the game holds the picture
 # options now, in its own settings file beside the saves).
@@ -63,87 +63,24 @@ $cache = if ([string]::IsNullOrWhiteSpace($CacheDirectory)) { Join-Path $home_ '
 $data = if ([string]::IsNullOrWhiteSpace($DataDirectory)) { Join-Path $home_ 'data' } else { $DataDirectory }
 New-Item -ItemType Directory -Force $LogDirectory, $cache, $data | Out-Null
 
-# First start: the F1 menu's settings tested and chosen for this release (FSR 4, FSR frame generation,
-# 60 fps cap). Never written over a player's own settings file.
-$defaultSettings = Join-Path $PSScriptRoot 'default-settings.ini'
-$titleData = Join-Path $data '7952987A'
-if ((Test-Path -LiteralPath $defaultSettings -PathType Leaf) -and -not (Test-Path -LiteralPath (Join-Path $titleData 'settings.ini'))) {
-    New-Item -ItemType Directory -Force $titleData | Out-Null
-    Copy-Item -LiteralPath $defaultSettings -Destination (Join-Path $titleData 'settings.ini')
-}
-
-# Only this start's own switches reach the engine.
-Get-ChildItem env:BOGDY_* | ForEach-Object { Remove-Item "env:$($_.Name)" }
-# The launcher's Play page choices (V1.8, launcher 1.3.0): VICTORY_LAUNCHER_SWITCHES="KEY=value;...", only
-# these keys (frame generator, HDR, render size). Before V1.8 the launcher's BOGDY_* were cleared above.
-if ($env:VICTORY_LAUNCHER_SWITCHES) {
-    foreach ($kv in $env:VICTORY_LAUNCHER_SWITCHES.Split(';')) {
-        $k, $v = $kv.Split('=', 2)
-        if ($k -in @('XESS_FG', 'FRAME_GENERATION', 'FRAME_GENERATOR', 'HDR', 'UPSCALER_SCALE') -and $v -match '^[A-Za-z0-9.]{1,8}$') { Set-Item "env:BOGDY_$k" $v }
-        # V2.0: the vendor whose card a hybrid laptop runs on, and NVIDIA's opt-in MFG unlocker.
-        elseif ($k -eq 'GPU_VENDOR' -and $v -match '^(AMD|NVIDIA)$') { Set-Item "env:BOGDY_$k" $v }
-        elseif ($k -eq 'MFG_UNLOCKER' -and $v -match '^[01]$') { Set-Item "env:BOGDY_$k" $v }
-        # V2.0: the vehicle camera's auto-center (on|off|auto); unset leaves it to F1 / controls.ini.
-        elseif ($k -eq 'VEHICLE_AUTO_CENTER' -and $v -match '^(on|off|auto)$') { Set-Item "env:BOGDY_$k" $v.ToLowerInvariant() }
-        elseif ($k -eq 'REVERB_BYPASS' -and $v -eq '1') { $env:BOGDY_REVERB_BYPASS = '1' }
-        # V2.1: the title's stream budget (lower only; 0 = the title's own) and the card budget the
-        # layer goes by (--card-budget), both in MB, as VICTORY_STREAM_BUDGET_MB / VICTORY_CARD_BUDGET_MB.
-        elseif ($k -eq 'STREAM_BUDGET_MB' -and $v -match '^\d{1,5}$') { $env:VICTORY_STREAM_BUDGET_MB = $v }
-        elseif ($k -eq 'CARD_BUDGET_MB' -and $v -match '^\d{1,6}$') { $env:VICTORY_CARD_BUDGET_MB = $v }
-    }
-}
+# The engine environment, the same as PREPARE_AMD.ps1 sets (ENV_AMD.ps1): the switches that shape the
+# pipelines are part of the warm manifest's identity, so the first start reuses what PREPARE made.
+# The caller's BOGDY_* that the engine reads are kept (issue #170); AMD-only values only on an AMD card.
+. (Join-Path $PSScriptRoot 'ENV_AMD.ps1')
+$vendor = Set-BogdyEngineEnvironment -Root $root -Cache $cache -Data $data -GameDirectory (Split-Path -Parent $title) -TextureRoomPercent $TextureRoomPercent -TextureProfile $TextureProfile
+# Test switches of the earlier engine that this one does not read (CHECK_SWITCHES.ps1 checks every BOGDY_
+# this script sets): accepted so the launcher's arguments keep working, and said to have no effect.
+$noEffect = [System.Collections.Generic.List[string]]::new()
 if ($TextureProfile -ne 'default') {
-    $env:BOGDY_GPU_VENDOR = 'AMD'
-    # V2.1: the launcher's Nitidez ('detail', 'detail-and-streaming') has no mip bias any more: the
-    # player saw no difference and it cost 1-3.6 FPS (COMBO runs). The test profiles keep -0.5.
-    if ($TextureProfile -notin 'detail','detail-and-streaming') {
-        $env:BOGDY_MIP_BIAS = '-0.5'
-        Write-Host 'Texture test: mip bias -0.5'
-    }
-    else { Write-Host 'Texture profile: detail (no mip bias since V2.1)' }
-    if ($TextureProfile -eq 'model-distance-only') {
-        $env:BOGDY_LOD_SCALE = '2'
-        Write-Host 'Texture test: model LOD scale 2, original texture distances'
-    }
-    if ($TextureProfile -in 'max-distance','model-distance','model-distance-max','far-levels','far-levels-max') {
-        $env:BOGDY_TEX_LOD_DISTANT = '8'
-        Write-Host 'Texture test: distant models scale 8'
-        if ($TextureProfile -in 'model-distance','far-levels','far-levels-max') {
-            $env:BOGDY_LOD_SCALE = '2'
-            Write-Host 'Texture test: model LOD scale 2'
-        }
-        elseif ($TextureProfile -eq 'model-distance-max') {
-            $env:BOGDY_LOD_SCALE = '4'
-            Write-Host 'Texture test: model LOD scale 4'
-        }
-    }
-    if ($TextureProfile -in 'far-levels','far-textures-only') {
-        # The four far-model texture scales (0x54c-0x558) the earlier trials never touched,
-        # raised to at least 16/32/64/128 on top of VIctory Bogdy's usual seeds.
-        $env:VICTORY_TITLE_DEFAULTS = 'vehicle_lod_bias=0.5,shadow_grass_shadows=0,texture_quality>=2,directional_shadow_quality=1,local_shadow_quality=1,reflection_quality=1,shadow_long_shadows=0,lod_scale=1.5,tex_lod_scale_slod1>=16,tex_lod_scale_slod2>=32,tex_lod_scale_slod3>=64,tex_lod_scale_slod4>=128'
-        Write-Host 'Texture test: far model texture levels 1-4 raised'
-    }
-    elseif ($TextureProfile -eq 'far-levels-max') {
-        # far-levels gave a partial gain (the title's 4/8/16/32 made 16/32/64/128): twice that, with
-        # trees and imposters at ultra, which that run left at the title's medium.
-        $env:VICTORY_TITLE_DEFAULTS = 'vehicle_lod_bias=0.5,shadow_grass_shadows=0,texture_quality>=2,directional_shadow_quality=1,local_shadow_quality=1,reflection_quality=1,shadow_long_shadows=0,lod_scale=1.5,tex_lod_scale_slod1>=32,tex_lod_scale_slod2>=64,tex_lod_scale_slod3>=128,tex_lod_scale_slod4>=256,tree_quality>=3,imposter_quality>=3'
-        Write-Host 'Texture test: far model texture levels 1-4 at 8x, trees and imposters ultra'
-    }
+    # The mip bias of the test profiles is set by ENV_AMD.ps1 (the same for PREPARE).
+    if ($TextureProfile -ne 'detail') { $noEffect.Add("-TextureProfile $TextureProfile (distances, upload dedup)") }
 }
-
-if ($BatchMipBarriers) {
-    $env:BOGDY_MIP_BATCH_BARRIERS = '1'
-    Write-Host 'Texture test: batch mip upload barriers'
-}
-
-if ($IndexMipUploads) {
-    $env:BOGDY_MIP_SEEN_INDEX = '1'
-    Write-Host 'Texture test: index large mip upload batches'
-}
-
-if ($DeduplicateMipUploads -or $TextureProfile -eq 'detail-and-streaming') {
-    $env:BOGDY_MIPS_DEDUP = '1'
-    Write-Host 'Texture test: deduplicate mip upload retirement'
+# The launcher's VRAM reserve: V2.1 took it and set nothing either; the engine sizes its own free reserve
+# (a sixteenth of the budget, 256 MB to 1 GB). The texture room is the target (ENV_AMD.ps1).
+if ($null -ne $TextureTargetReserveMB) { $noEffect.Add("-TextureTargetReserveMB $TextureTargetReserveMB (the engine sizes its own reserve)") }
+foreach ($s in @(@($BatchMipBarriers, '-BatchMipBarriers'), @($IndexMipUploads, '-IndexMipUploads'), @($DeduplicateMipUploads, '-DeduplicateMipUploads'),
+        @($KeepUploadArenas, '-KeepUploadArenas'), @($PrecreateMipTextures, '-PrecreateMipTextures'), @($YieldReadyThreads, '-YieldReadyThreads'))) {
+    if ($s[0]) { $noEffect.Add($s[1]) }
 }
 
 # Diagnostics build only: log, every report, the bound texture views drawn coarser than the title asks.
@@ -152,35 +89,12 @@ if ($TextureLevelsLog) {
     Write-Host 'Texture diagnostics: texture levels lines in the log'
 }
 
-# V2.1 measuring run: the layer's memory line every 30 s and who owns the D3D12 memory (BOGDY_MEM_OWNERS,
-# port of vigilante's LARP_MEM_OWNERS): heap types and creation stacks of the live blocks.
+# Measuring run: the layer's memory line every 30 s.
 if ($MemoryLog) {
     $env:BOGDY_LOG = if ($env:BOGDY_LOG) { "$env:BOGDY_LOG,bogdy_gpu::hostmem=debug" } else { 'info,bogdy_gpu::hostmem=debug' }
-    $env:BOGDY_MEM_OWNERS = '1'
-    Write-Host 'Memory diagnostics: memory line and D3D12 memory owners in the log'
+    Write-Host 'Memory diagnostics: memory line in the log'
 }
 
-# AMD comparison with V1.5: retain spare upload arenas for this run.
-if ($KeepUploadArenas) {
-    $env:BOGDY_GPU_VENDOR = 'AMD'
-    $env:BOGDY_UPLOAD_TRIM = '0'
-    Write-Host 'Texture comparison: retaining upload arenas (V1.5 policy)'
-}
-
-# AMD comparison: prepare GPU textures for requested mip changes off the submit thread.
-if ($PrecreateMipTextures) {
-    $env:BOGDY_GPU_VENDOR = 'AMD'
-    $env:BOGDY_MIP_PRECREATE = '1'
-    Write-Host 'Texture comparison: prepare requested mip textures ahead of submission'
-}
-
-# The cache of the engine's earlier name: kept by renaming it (its pipelines are not made again).
-$oldCache = Join-Path (Split-Path -Parent $cache) ('la' + 'rp-cache')
-if ((Test-Path -LiteralPath $oldCache) -and -not (Test-Path -LiteralPath $cache)) { Rename-Item -LiteralPath $oldCache -NewName (Split-Path -Leaf $cache) }
-$env:BOGDY_CACHE_DIR = $cache
-$env:BOGDY_DATA_DIR = $data
-$env:BOGDY_FSR_PATH = Join-Path $root 'fsr'
-if (Test-Path -LiteralPath (Join-Path $root 'dlss')) { $env:BOGDY_DLSS_PATH = Join-Path $root 'dlss' }
 # V2.1 (GPU hangs #127/#138/#123: no report named the command, DRED was off): after a start that ended in
 # a GPU hang, the next start turns on device-removed data (DRED) once, so the log names the command.
 $dredMarker = Join-Path $LogDirectory 'gpu-hang-dred-next.txt'
@@ -189,67 +103,19 @@ if (Test-Path -LiteralPath $dredMarker -PathType Leaf) {
     Write-Host "The last start ended in a GPU hang ($((Get-Content -LiteralPath $dredMarker -TotalCount 1))): DRED on for this start"
     Remove-Item -LiteralPath $dredMarker -Force -ErrorAction SilentlyContinue
 }
-$env:BOGDY_DS_TRIGGERS = '1'
-$env:BOGDY_PROMPTS = 'auto'
-# Pipelines: every logical processor makes them; on AMD, 32-lane waves (half the driver's compile
-# time of the long compute pipelines measured on an RX 9060 XT).
-$env:BOGDY_PRELOAD_THREADS = 'max'
-$env:BOGDY_HOST_MAX_WAVE = '32'
-# V1.3: CPU savings that are off in the engine by default, as tested together.
-foreach ($name in 'SKIP_EMPTY_LISTS', 'TEX_PRERESERVE', 'TEX_SIZE_ONCE', 'HEAP_PASS_FAST', 'TEXTURE_AT_CACHE',
-    'OPT_VIEW_MIRROR', 'OPT_COPY_BATCH', 'OPT_RELEASE_HELD') { Set-Item "env:BOGDY_$name" '1' }
-$env:BOGDY_WAIT_SPIN_US = '50'
-# V2.1 (user-tested COMBO on a 6c/12t Ryzen): fewer of our own threads compete with the title's main
-# thread on CPUs with 12 logical processors or fewer: 6 sub-render workers (engine: 8) and 2 world
-# workers (engine: half the cores). Larger CPUs keep the engine's own counts.
-$logicalProcessors = [Environment]::ProcessorCount
-if ($logicalProcessors -le 12) {
-    $env:BOGDY_SUBRENDER_WORKERS = '6'; $env:BOGDY_WORLD_WORKERS = '2'
-    Write-Host "CPU: $logicalProcessors logical processors; sub-render workers 6, world workers 2"
-}
-else { Write-Host "CPU: $logicalProcessors logical processors; the engine's own worker counts" }
-# V2.1 test3 (user-tested COLAS + NUCLEO, approved): the fed heap's queue per announcing thread
-# (BOGDY_FEED_QUEUES=1, port-gellhorn 0.8.0) and a core of its own for the title's main thread
-# (BOGDY_CORE_THREADS=main; the engine skips it by itself with BOGDY_CORES=lane). A value already set
-# (e.g. 0 to compare) is kept. BOGDY_CORE_WAITS stays off.
-if ([string]::IsNullOrWhiteSpace($env:BOGDY_FEED_QUEUES)) { $env:BOGDY_FEED_QUEUES = '1' }
-if ([string]::IsNullOrWhiteSpace($env:BOGDY_CORE_THREADS)) { $env:BOGDY_CORE_THREADS = 'main' }
-Write-Host "CPU: fed-heap queues $env:BOGDY_FEED_QUEUES, main-thread core $env:BOGDY_CORE_THREADS"
-# V2.1 (T3 MAX run, 20 min: 8000+ draws 24.4 FPS vs V2.0 19.6-20.0, road sharp): the rest of what was tested together.
-# Each is still overridable by setting the variable (0 turns it off) before this script.
-foreach ($pair in @(@('TITLE_PRIORITIES','normal'), @('VODKA_CPU','1'), @('COLD_SKIP','1'), @('SUBMIT153','1'), @('FILL_BATCH','1'), @('HEAP_RETRY','1'))) {
-    if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable("BOGDY_$($pair[0])"))) { Set-Item "env:BOGDY_$($pair[0])" $pair[1] }
-}
-# AMD-only title seeds (this script only): the two seeds the T3 MAX run really had (its other seeds were lost to a cmd '>' and that run had the best roads); the heavier seeds (texture_quality>=2, texture upgrades) cost VRAM and blurred roads.
-if ([string]::IsNullOrWhiteSpace($env:VICTORY_TITLE_DEFAULTS)) {
-    $env:VICTORY_TITLE_DEFAULTS = 'vehicle_lod_bias=0.5,shadow_grass_shadows=0'
-}
-Write-Host 'CPU/streaming: title priorities normal, vodka CPU set, submission set, title seeds: vehicle_lod_bias, grass shadows only'
-# V2.1 test3: framepace's PR #153 turns BOGDY_MIP_BATCH_BARRIERS on in the engine, but it was measured
-# worse on Radeon (V2.0 cpu tests): kept off here unless set (1 to A/B it).
-if ([string]::IsNullOrWhiteSpace($env:BOGDY_MIP_BATCH_BARRIERS)) { $env:BOGDY_MIP_BATCH_BARRIERS = '0' }
 if ($FlushDenormals) {
     $env:BOGDY_DENORMALS = 'flush'
 }
 
-if ($YieldReadyThreads) {
-    $env:BOGDY_SLEEP0 = 'switch'
-}
-
 switch ($Experiment) {
     'reverb-bypass' { $env:BOGDY_REVERB_BYPASS = '1' }
-    'wave64' { Remove-Item env:BOGDY_HOST_MAX_WAVE }
-    'threads-default' { Remove-Item env:BOGDY_PRELOAD_THREADS }
-    # V2.0 CPU/texture candidates (each off by default in the engine; one opt-in per run for A/B).
-    'feed-unlocked' { $env:BOGDY_FEED_UNLOCKED = '1' }
-    'pager-backoff' { $env:BOGDY_PAGER_BACKOFF = '1' }
-    'detile-bands' { $env:BOGDY_DETILE_BANDS = '1' }
+    'wave64' { Remove-Item env:BOGDY_HOST_MAX_WAVE -ErrorAction SilentlyContinue }
+    'threads-default' { Remove-Item env:BOGDY_PRELOAD_THREADS -ErrorAction SilentlyContinue }
     'arena-keep' { $env:BOGDY_ARENA_KEEP = '256' }
-    'cpu-pack' { foreach ($name in 'FEED_UNLOCKED', 'PAGER_BACKOFF', 'DETILE_BANDS') { Set-Item "env:BOGDY_$name" '1' }; $env:BOGDY_ARENA_KEEP = '256' }
-    'mip-bias-auto' { $env:BOGDY_SAMPLER_MIP_BIAS = 'auto' }
-    'tree-lod' { $env:BOGDY_TREE_LOD_MULT = '1.5' }
-    'skyline-lod' { $env:BOGDY_SKYLINE_LOD_MULT = '2' }
+    'cpu-pack' { $env:BOGDY_ARENA_KEEP = '256'; $noEffect.Add('-Experiment cpu-pack (all but its arena keep)') }
+    { $_ -in 'feed-unlocked','pager-backoff','detile-bands','mip-bias-auto','tree-lod','skyline-lod' } { $noEffect.Add("-Experiment $_") }
 }
+if ($noEffect.Count) { Write-Host "No effect in this engine: $($noEffect -join ', ')" }
 
 # The F1 menu's picture mode (picture_mode in the settings file beside the saves, or VICTORY_PICTURE_MODE)
 # decides the console, as beta22's saved picture did; 'default' (custom) leaves -Console as given.
@@ -263,29 +129,13 @@ if ([string]::IsNullOrWhiteSpace($pictureMode)) {
         if ($line) { $pictureMode = $line.Matches[0].Groups[1].Value }
     }
 }
-# V2.1: MVFG chosen in the F1 menu (frame_generator = mvfg): its pictures are shown by the layer's own
-# pacer, so AMD's frame generation swap chain (made at the start on RX 9000, BOGDY_FSR_FG_PROXY) is not
-# made. Under it MVFG's frames went through AMD's paused swap chain and FSR showed ~3 pictures a second
-# after switching back (12-08 logs). BOGDY_FRAME_GENERATOR / BOGDY_FSR_FG_PROXY set by hand win.
-$generatorIni = Get-ChildItem -LiteralPath $data -Directory -ErrorAction SilentlyContinue |
-    ForEach-Object { Join-Path $_.FullName 'settings.ini' } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
-    Sort-Object { (Get-Item -LiteralPath $_).LastWriteTime } -Descending | Select-Object -First 1
-$frameGenerator = $env:BOGDY_FRAME_GENERATOR
-if ([string]::IsNullOrWhiteSpace($frameGenerator) -and $generatorIni) {
-    $line = Select-String -LiteralPath $generatorIni -Pattern '^\s*frame_generator\s*=\s*([^;#\s]+)' | Select-Object -Last 1
-    if ($line) { $frameGenerator = $line.Matches[0].Groups[1].Value }
-}
-if ("$frameGenerator" -match '^(mvfg|3)$' -and [string]::IsNullOrWhiteSpace($env:BOGDY_FSR_FG_PROXY)) {
-    $env:BOGDY_FSR_FG_PROXY = '0'
-    Write-Host 'Frame generator: MVFG (F1 menu); the layer paces the frames, not AMD''s swap chain'
-}
 $pictureConsole = switch -Regex ($pictureMode) {
     '^(series-s-fsr|series-s)$' { 'series-s' }
     '^(1080p-to-1440p|1080p-fsr|native-1440p|series-x)$' { 'series-x' }
     default { $null }
 }
 if ($pictureConsole -and $pictureConsole -ne $Console) {
-    Write-Host "Picture mode $pictureMode (F1 menu): Xbox $(if ($pictureConsole -eq 'series-x') { 'Series X' } else { 'Series S' }) instead of -Console $Console."
+    Write-Host "Picture mode $pictureMode (F10 menu): Xbox $(if ($pictureConsole -eq 'series-x') { 'Series X' } else { 'Series S' }) instead of -Console $Console."
     $Console = $pictureConsole
 }
 
@@ -313,29 +163,14 @@ function Get-CardMemoryMB {
 $streamBudget = $null
 if ($env:VICTORY_STREAM_BUDGET_MB -match '^\s*\d+\s*$') {
     if ([int]$env:VICTORY_STREAM_BUDGET_MB -gt 0) { $streamBudget = [int]$env:VICTORY_STREAM_BUDGET_MB }
-} else {
+} elseif ($vendor -eq 'AMD') {
     $cardMB = Get-CardMemoryMB
     if ($cardMB -gt 0 -and $cardMB -le 6656) { $streamBudget = 2000 }
     elseif ($cardMB -gt 6656 -and $cardMB -le 8704) { $streamBudget = 2500 }
     if ($cardMB -gt 0) { Write-Host "Card memory: $cardMB MB; stream budget: $(if ($streamBudget) { "$streamBudget MB" } else { "the title's own" })" }
 }
-# VRAM saving (V1.8: 8 GB cards or less, measured peak ~3 GB lower; V2.1: every card, user-tested
-# COMBO): kept mip levels capped at 1024 MB, card memory target 88%, texture heaps best fit
-# (larp #5006). VICTORY_VRAM_SAVING=0 turns it off.
-$vramSaving = "$env:VICTORY_VRAM_SAVING" -notmatch '^\s*0\s*$'
-if (-not $vramSaving) { Write-Host 'VRAM saving: off (VICTORY_VRAM_SAVING=0)' }
-if ($vramSaving) {
-    $env:BOGDY_KEPT_MIPS_MB = '1024'; $env:BOGDY_VRAM_TARGET_PCT = '88'; $env:BOGDY_TEXHEAP_FIT = '1'
-    Write-Host 'VRAM saving: on (kept mips 1024 MB, target 88%, texture heap best fit)'
-}
-# V2.1: the launcher's "texture room %" (-TextureRoomPercent, 50-97; dead before V2.1) is the card
-# memory target as a share of the budget (BOGDY_VRAM_TARGET_PCT, the engine takes 50-95). 80 is the
-# untouched default of launchers up to 1.4.0, which always send it: it keeps the target above.
-if ($null -ne $TextureRoomPercent -and $TextureRoomPercent -ne 80) {
-    $env:BOGDY_VRAM_TARGET_PCT = "$([Math]::Min([int]$TextureRoomPercent, 95))"
-    Write-Host "Texture room: card memory target $env:BOGDY_VRAM_TARGET_PCT% of the budget"
-}
-elseif ($null -ne $TextureRoomPercent) { Write-Host 'Texture room: 80 (launcher default), target unchanged' }
+# VRAM saving (kept mips 1024 MB, target 88%) is set by ENV_AMD.ps1 on AMD cards.
+# The launcher's texture room (-TextureRoomPercent) is set by ENV_AMD.ps1, the same for PREPARE.
 # The card memory budget the layer goes by (VICTORY_CARD_BUDGET_MB, MB; lower than the system's only).
 $cardBudget = $null
 if ("$env:VICTORY_CARD_BUDGET_MB" -match '^\s*\d+\s*$' -and [int]$env:VICTORY_CARD_BUDGET_MB -ge 1024) {
@@ -347,7 +182,7 @@ if ($streamBudget) { $arguments += @('--stream-budget', "$streamBudget") }
 if ($cardBudget) { $arguments += @('--card-budget', "$cardBudget") }
 $arguments += '--'
 if (!$Intro) { $arguments += '-skipToIIS' }
-Write-Host "BY BOGDY 6 PC EDITION (V2.1): Xbox Series $(if ($Console -eq 'series-x') { 'X' } else { 'S' })"
+Write-Host "BY BOGDY 6 PC EDITION (V2.2): Xbox Series $(if ($Console -eq 'series-x') { 'X' } else { 'S' })"
 Write-Host 'The first start makes every pipeline before the game takes input: wait for the count at the top to finish.'
 Write-Host "Log: $log"
 $process = Start-Process -FilePath $Executable -ArgumentList $arguments -WorkingDirectory $root -NoNewWindow -PassThru `

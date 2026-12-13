@@ -3,7 +3,7 @@
 //! what a hook learns goes to the graphics side.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
 static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
@@ -14,9 +14,17 @@ static WAKE_HITS: AtomicU64 = AtomicU64::new(0);
 static TIMEOUT_HITS: AtomicU64 = AtomicU64::new(0);
 static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 
-/// Installs the native fence wait on the supported retail build when enabled with BOGDY_OPT_FENCE_WAIT=1 (larp #4477).
+fn opt_fence_wait_enabled() -> bool {
+    match std::env::var("BOGDY_OPT_FENCE_WAIT").ok().as_deref().map(str::trim) {
+        Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => false,
+        _ => true,
+    }
+}
+
+/// Installs the native WaitOnAddress fence wait on the supported retail build
+/// unless disabled via `BOGDY_OPT_FENCE_WAIT=0` (`upstream#4477`).
 pub fn fence_wait(blake3_hex: &str, base: usize) {
-    if !bogdy_hle::opt_fence_wait() {
+    if !opt_fence_wait_enabled() {
         return;
     }
     let Some(hook) = bogdy_game::hooks::hooks(blake3_hex).and_then(|h| h.fence_wait) else {
@@ -29,11 +37,56 @@ pub fn fence_wait(blake3_hex: &str, base: usize) {
     // has not started yet.
     match unsafe {
         bogdy_loader::detour(
-            base + f.rva, f.entry, f.rip_relative, fence_wait_detour as *const () as usize, &FENCE_WAIT_ORIG,
+            base + f.rva,
+            f.entry,
+            f.rip_relative,
+            fence_wait_detour as *const () as usize,
+            &FENCE_WAIT_ORIG,
         )
     } {
-        Ok(()) => tracing::info!("hook: installed title fence wait"),
+        Ok(()) => tracing::info!("hook: installed title fence wait (WaitOnAddress)"),
         Err(error) => tracing::warn!(%error, "hook: could not install title fence wait"),
+    }
+}
+
+/// Detours the title's spatial audio endpoint initializer
+/// (`bogdy_game::hooks::SpatialAudioInit`) to diagnose COM failures on the
+/// default endpoint and fall back to a working spatial render endpoint.
+/// Call before the title runs. Ported from upstream v1.3.0 (#3179).
+pub fn spatial_audio_init(blake3_hex: &str, base: usize) {
+    let Some(spec) = bogdy_game::hooks::hooks(blake3_hex).and_then(|h| h.spatial_audio_init.as_ref()) else {
+        tracing::debug!("hook: none for this build (spatial audio fallback)");
+        return;
+    };
+    // SAFETY: `spec` is looked up by this image's BLAKE3 hash and no title
+    // thread runs yet.
+    match unsafe { bogdy_hle::spatial_fallback::install(base, spec) } {
+        Ok(()) => tracing::info!(
+            "hook: spatial audio initializer at title+{:#x} hooked for COM diagnostics and endpoint fallback",
+            spec.init.rva
+        ),
+        Err(e) => tracing::warn!(
+            "hook: spatial audio initializer at title+{:#x} not hooked: {e}",
+            spec.init.rva
+        ),
+    }
+}
+
+/// Release the stream manager's lock even when the mixer has no output.
+/// This leaves endpoint selection and the nonzero-output path unchanged.
+///
+/// # Safety
+/// `base` must map the image identified by `blake3_hex` before the title runs.
+pub unsafe fn audio_mix_unlock(blake3_hex: &str, base: usize) {
+    let Some(p) = bogdy_game::hooks::hooks(blake3_hex).and_then(|h| h.audio_mix_unlock) else {
+        tracing::debug!("hook: none for this build (audio mix unlock)");
+        return;
+    };
+    // SAFETY: the caller supplies the idle image for this table. The loader
+    // checks the original branch bytes before changing its displacement.
+    match unsafe { bogdy_loader::patch(base + p.rva, p.old, p.new) } {
+        Ok(()) => tracing::info!("hook: audio mix unlocks when it has no output (title+{:#x})", p.rva),
+        Err(e) => tracing::warn!("hook: audio mix unlock at title+{:#x} not patched: {e}", p.rva),
     }
 }
 
@@ -42,6 +95,11 @@ struct FenceDesc {
     context: usize,
     compare: usize,
 }
+
+/// Safety-net `WaitOnAddress` timeout in `fence_wait_detour` (upstream #5602).
+/// `fence::set()` wakes waiters immediately via `WakeByAddressAll`, so 25 ms
+/// avoids 1 ms OS timer wakeups on every 16–35 ms GPU-bound frame.
+const FENCE_WAIT_TIMEOUT_MS: u32 = 25;
 
 fn fence_reached(observed: u64, expected: u64) -> bool {
     observed.wrapping_sub(expected) & 0x0080_0000_0000_0000 == 0
@@ -94,12 +152,11 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
             return;
         }
     }
-    if bogdy_hle::core_waits() {
-        return core_wait(value, addr, expected, fallback);
-    }
     loop {
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
-        let woken = unsafe { bogdy_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, 1) };
+        let woken = unsafe {
+            bogdy_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, FENCE_WAIT_TIMEOUT_MS)
+        };
         observed = value.load(Ordering::Acquire);
         if observed == u64::MAX {
             return fallback();
@@ -107,7 +164,7 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
         if fence_reached(observed, expected) {
             let hit = if woken { &WAKE_HITS } else { &TIMEOUT_HITS };
             let hits = hit.fetch_add(1, Ordering::Relaxed) + 1;
-            if hits == 1 || (hits >= 64 && hits.is_power_of_two()) || hits.is_multiple_of(4096) {
+            if hits == 1 || (hits >= 64 && hits.is_power_of_two()) || hits % 4096 == 0 {
                 tracing::info!(
                     fast_hits = FAST_HITS.load(Ordering::Relaxed),
                     spin_hits = SPIN_HITS.load(Ordering::Relaxed),
@@ -124,91 +181,6 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
             TIMEOUTS.fetch_add(1, Ordering::Relaxed);
         }
     }
-}
-
-/// `BOGDY_CORE_WAITS`: waits woken in the last window, and those that
-/// ended on a timeout instead (the value came from a store nobody woke for:
-/// the title's own, or a race with the registration).
-static WINDOW_WAKE_HITS: AtomicU64 = AtomicU64::new(0);
-static WINDOW_TIMEOUT_HITS: AtomicU64 = AtomicU64::new(0);
-/// The safety-net timeout in ms: 1, or 4 while the last window's waits were
-/// nearly all woken (never 25 as larp #5602: the title's stores wake nobody).
-static NET_MS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-/// The next report, in ms since the first wait.
-static NEXT_REPORT_MS: AtomicU64 = AtomicU64::new(0);
-const REPORT_EVERY_MS: u64 = 10_000;
-
-/// The safety net for the next window from this one's hits.
-fn net_ms(wakes: u64, timeouts: u64) -> u32 {
-    if wakes >= 64 && wakes >= timeouts.saturating_mul(8) { 4 } else { 1 }
-}
-
-/// The `BOGDY_CORE_WAITS` sleep: the qword registered as waited on (so a
-/// list's landed write wakes it, `bogdy_gpu::fence::stored`), read again
-/// after the registration, then `WaitOnAddress` with the adaptive net.
-fn core_wait(value: &AtomicU64, addr: u64, expected: u64, fallback: impl FnOnce()) {
-    let slot = bogdy_hle::waited_begin(addr as usize);
-    let mut observed = value.load(Ordering::SeqCst);
-    // Some(true): reached on a wake, Some(false): on a timeout, None: the
-    // title's "lost device" value, to the original.
-    let mut woken_last = true;
-    let outcome = loop {
-        if observed == u64::MAX {
-            break None;
-        }
-        if fence_reached(observed, expected) {
-            break Some(woken_last);
-        }
-        let net = NET_MS.load(Ordering::Relaxed);
-        // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
-        woken_last = unsafe { bogdy_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, net) };
-        if !woken_last {
-            TIMEOUTS.fetch_add(1, Ordering::Relaxed);
-        }
-        observed = value.load(Ordering::Acquire);
-    };
-    if let Some(slot) = slot {
-        bogdy_hle::waited_done(slot);
-    }
-    match outcome {
-        None => fallback(),
-        Some(woken) => {
-            let (all, window) =
-                if woken { (&WAKE_HITS, &WINDOW_WAKE_HITS) } else { (&TIMEOUT_HITS, &WINDOW_TIMEOUT_HITS) };
-            all.fetch_add(1, Ordering::Relaxed);
-            window.fetch_add(1, Ordering::Relaxed);
-            core_report();
-        }
-    }
-}
-
-/// Every [`REPORT_EVERY_MS`]: the counters, and the next window's net.
-fn core_report() {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
-    let next = NEXT_REPORT_MS.load(Ordering::Relaxed);
-    if now < next
-        || NEXT_REPORT_MS.compare_exchange(next, now + REPORT_EVERY_MS, Ordering::Relaxed, Ordering::Relaxed).is_err()
-    {
-        return;
-    }
-    let wakes = WINDOW_WAKE_HITS.swap(0, Ordering::Relaxed);
-    let timeouts = WINDOW_TIMEOUT_HITS.swap(0, Ordering::Relaxed);
-    let net = net_ms(wakes, timeouts);
-    NET_MS.store(net, Ordering::Relaxed);
-    tracing::info!(
-        wake_hits = wakes,
-        timeout_hits = timeouts,
-        stored_wakes = bogdy_hle::stored_wakes(),
-        total_wake_hits = WAKE_HITS.load(Ordering::Relaxed),
-        total_timeout_hits = TIMEOUT_HITS.load(Ordering::Relaxed),
-        timeouts = TIMEOUTS.load(Ordering::Relaxed),
-        fast_hits = FAST_HITS.load(Ordering::Relaxed),
-        spin_hits = SPIN_HITS.load(Ordering::Relaxed),
-        fallbacks = FALLBACKS.load(Ordering::Relaxed),
-        net_ms = net,
-        "core waits: title fence wait, last 10 s (BOGDY_CORE_WAITS)"
-    );
 }
 
 /// Patches the title's constant buffer uploads in the image at `base` to
@@ -244,292 +216,6 @@ pub fn constant_uploads(blake3_hex: &str, base: usize) {
         "hook: {placed} of {} constant buffer uploads allocate on 256 bytes of the transient pool (bound in place)",
         hooks.constant_alignments.len()
     );
-}
-
-/// Whether the title is in its mode without an audio output, as the last
-/// [`audio_output_mode`] saw it.
-static AUDIO_NO_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Entered at `aud_engine_set_no_output_q(engine, on)`: says when the title
-/// gives up on an audio output, and when it has one again after that.
-unsafe extern "C" fn audio_output_mode(regs: *mut bogdy_loader::callhook::Regs) {
-    // SAFETY: the thunk passes its saved registers.
-    let on = unsafe { (*regs).rdx } & 0xFF != 0;
-    let was = AUDIO_NO_OUTPUT.swap(on, Ordering::Relaxed);
-    if on && !was && bogdy_hle::modules::lifecycle::ending() {
-        tracing::debug!("audio: the title let its audio output go (suspending to end)");
-    } else if on && !was {
-        tracing::warn!(
-            "audio: the title found no audio output it could use and runs without sound (it may stay silent until the playback device changes or the game restarts)"
-        );
-    } else if !on && was {
-        tracing::info!("audio: the title has an output again");
-    }
-}
-
-/// Points the early return of the title's audio mix, taken when it has no
-/// output stream, at the function's own exit that gives the stream
-/// manager's lock back, and says when the title runs without an output
-/// (`bogdy_game::hooks::AudioMixUnlock`), if it is a build we have them
-/// for. Without the first, once the title's setup of the playback device
-/// has failed the audio thread waits for the lock forever and the title
-/// breaks when an effect command buffer is full. Call before the title
-/// runs.
-pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
-    let Some(p) = bogdy_game::hooks::hooks(blake3_hex).and_then(|h| h.audio_mix_unlock.as_ref()) else {
-        tracing::warn!(
-            "hook: none for this build (audio mix lock): without a playback device the title's audio stalls and it breaks"
-        );
-        return;
-    };
-    let f = &p.no_output;
-    // SAFETY: the table is for this exact image (its hash), mapped at
-    // `base`, and no title code runs yet; `hook_entry` checks the prologue,
-    // which is whole instructions without a relative operand.
-    if let Err(e) = unsafe { bogdy_loader::callhook::hook_entry(base + f.rva, f.entry, audio_output_mode) } {
-        tracing::warn!("hook: audio output mode not watched: {e}");
-    }
-    // SAFETY: the table is for this exact image (its hash), mapped at
-    // `base`; a read of its code.
-    let tail = unsafe { std::slice::from_raw_parts((base + p.tail) as *const u8, p.tail_bytes.len()) };
-    if tail != p.tail_bytes {
-        tracing::warn!(
-            "hook: audio mix lock not patched: the unlocking exit at title+{:#x} is {tail:02x?}, expected {:02x?}",
-            p.tail,
-            p.tail_bytes
-        );
-        return;
-    }
-    let Some(new) = p.patched() else {
-        tracing::warn!("hook: audio mix lock not patched: the unlocking exit is out of a jump's reach");
-        return;
-    };
-    // SAFETY: as above, and no title code runs yet; a `je rel32` becomes
-    // one of the same length to another exit of the same function.
-    match unsafe { bogdy_loader::patch(base + p.rva, &p.bytes, &new) } {
-        Ok(()) => tracing::debug!("hook: the audio mix gives the stream lock back when it has no output stream"),
-        Err(e) => tracing::warn!("hook: audio mix lock at title+{:#x} not patched: {e}", p.rva),
-    }
-}
-
-/// Computes the 2 MiB-aligned UI memory pool size for two legacy UI surfaces
-/// of the title's UI size (3840x2160 at 16:9, `bogdy_hle::settings::ui_size_for`)
-/// plus two `w x h` RGBA8 64 KiB-tiled (`SW_64KB_D_X`, 128x128 px/tile)
-/// UI targets. The title asserts at `+0x247AF2D` that at most `0x1FFFFF` bytes
-/// remain unused in this pool (Issues #7 & #14).
-pub fn ui_pool_bytes_for(w: u32, h: u32) -> u32 {
-    // (The size the title uses: at 3840x2160 its stock 3840x2160 even with `BOGDY_UI_SIZE`,
-    // which only applies where the legacy UI size is written; V2.1 audit fix.)
-    ui_pool_bytes_with(w, h, bogdy_hle::settings::ui_size_used(w, h))
-}
-
-/// [`ui_pool_bytes_for`] with the title's UI size `(uw, uh)` given.
-fn ui_pool_bytes_with(w: u32, h: u32, (uw, uh): (u32, u32)) -> u32 {
-    let surface_64k = |sw: u32, sh: u32| -> u64 {
-        u64::from(sw.div_ceil(128)) * u64::from(sh.div_ceil(128)) * 65_536
-    };
-    let total = surface_64k(uw, uh) * 2 + surface_64k(w, h) * 2;
-    total.next_multiple_of(2 << 20) as u32
-}
-
-/// Patches the Series X (`+0x247AD4A`) and Series S (`+0x247AD45`) UI memory
-/// pool sizes in the retail build when a custom output resolution is requested,
-/// preventing the `+0x247AF2D` (`exit -2147483645`) assert at `System Init`.
-pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w, h): (u32, u32)) {
-    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
-    const UI_POOL_X: usize = 0x0247_AD4A; // mov ecx, 0x04000000 (64 MiB)
-    const UI_POOL_S: usize = 0x0247_AD45; // mov eax, 0x05200000 (82 MiB)
-    // Stock Series X @ 3840x2160 (legacy flag 0) and Stock Series S @ 1920x1080 need no patch.
-    if (!series_s && (w, h) == (3840, 2160)) || (series_s && (w, h) == (1920, 1080)) {
-        return;
-    }
-    if blake3_hex != RETAIL_BUILD {
-        // The pool's offsets are only known for the retail build: on any other
-        // executable a custom resolution can stop the title at System Init
-        // (`+0x247AF2D`, exit -2147483645).
-        tracing::warn!(
-            width = w,
-            height = h,
-            series_s,
-            build = %&blake3_hex[..blake3_hex.len().min(16)],
-            "hook: custom resolution on an executable other than the retail 1.0.2.1 (b99f876b...): the UI \
-             memory pool is NOT adjusted; custom resolutions are unsafe on this build (the title may stop at \
-             System Init, +0x247AF2D); use the console's stock resolution"
-        );
-        println!(
-            "resolution     WARNING: {w}x{h} on a non-retail executable is unsafe: the UI memory pool \
-             cannot be adjusted (use the stock resolution if the game stops at its start)"
-        );
-        return;
-    }
-    let pool = ui_pool_bytes_for(w, h);
-    let bytes = pool.to_le_bytes();
-    let (rva, expected, replacement) = if series_s {
-        (
-            UI_POOL_S,
-            [0xB8, 0x00, 0x00, 0x20, 0x05],
-            [0xB8, bytes[0], bytes[1], bytes[2], bytes[3]],
-        )
-    } else {
-        (
-            UI_POOL_X,
-            [0xB9, 0x00, 0x00, 0x00, 0x04],
-            [0xB9, bytes[0], bytes[1], bytes[2], bytes[3]],
-        )
-    };
-    // SAFETY: verified retail build hash and exact stock opcode bytes before patching.
-    match unsafe { bogdy_loader::patch(base + rva, &expected, &replacement) } {
-        Ok(()) => {
-            tracing::info!(
-                width = w,
-                height = h,
-                pool_mb = pool >> 20,
-                "hook: UI memory pool patched for custom resolution"
-            );
-            println!(
-                "resolution     UI memory pool adjusted to {} MiB for {w}x{h}",
-                pool >> 20
-            );
-        }
-        Err(e) => {
-            tracing::warn!("hook: UI pool at title+{rva:#x} not patched: {e}");
-        }
-    }
-}
-
-/// Puts the output size asked for into the retail build's own list of
-/// output modes (`.rdata` +0x615C0C0: five `{width, height, 60, 1}`
-/// entries, 1280x720 to 3840x2160, smallest first), from which the device
-/// config takes the mode for the output size. A size not in the list became
-/// a listed one: 3440x1440 2560x1440 (its UI targets 12.25 MiB short of the
-/// UI pool sized for 3440x1440, the `+0x247AF2D` assert, exit 0x80000003)
-/// and 5120x1440 3840x2160 (the pool too small, the assert at `+0x56A2AFD`).
-/// The size takes the place of the listed mode of its width (2560x1080
-/// 2560x1440's, 3840x1600 3840x2160's), else 1664x936's, the list kept in
-/// order. Call before the title runs.
-pub fn mode_list_for_resolution(blake3_hex: &str, base: usize, (w, h): (u32, u32)) {
-    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
-    const MODES: usize = 0x0615_C0C0;
-    const STOCK: [(u32, u32); 5] = [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160)];
-    if blake3_hex != RETAIL_BUILD || STOCK.contains(&(w, h)) {
-        return;
-    }
-    let entry = |(w, h): (u32, u32)| [w, h, 60, 1].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<u8>>();
-    let old: Vec<u8> = STOCK.into_iter().flat_map(entry).collect();
-    let out = STOCK.into_iter().find(|s| s.0 == w).unwrap_or((1664, 936));
-    let mut sizes: Vec<(u32, u32)> = STOCK.into_iter().filter(|&s| s != out).collect();
-    sizes.push((w, h));
-    sizes.sort_unstable();
-    let new: Vec<u8> = sizes.iter().copied().flat_map(entry).collect();
-    // SAFETY: the verified retail build's mode list, its bytes checked before the write; no
-    // title code runs yet.
-    match unsafe { bogdy_loader::patch(base + MODES, &old, &new) } {
-        Ok(()) => {
-            tracing::info!(width = w, height = h, "hook: the title's mode list takes the output size");
-            println!("resolution     the title's mode list takes {w}x{h} (in {}x{}'s place)", out.0, out.1);
-        }
-        Err(e) => tracing::warn!("hook: the title's mode list at title+{MODES:#x} not patched: {e}"),
-    }
-}
-
-/// Lets the retail build's per-object tint lookup (`+0x50EB750`) give up
-/// when the object is not in the table. The title probes the table's
-/// 16-slot groups until it finds the key and never stops at an empty slot,
-/// so a missing key spins its render worker forever and no frame begins
-/// again. That happens when an object is still in a view's draw list after
-/// its entry was removed, as when the house repairs task completes. The
-/// probe's step to the next group (`+0x50EB9D1`) jumps to int3 padding
-/// (`+0x55E824D`), which returns through the function's own exit
-/// (`+0x50EB910`) if the group has an empty slot and steps on otherwise.
-/// The object then draws without its tint. Call before the title runs.
-pub fn tint_lookup_exit(blake3_hex: &str, base: usize) {
-    const STEP: usize = 0x050E_B9D1;
-    const CAVE: usize = 0x055E_824D;
-    const EXIT: usize = 0x050E_B910;
-    const LOOP: usize = 0x050E_B80F;
-    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
-    // `BOGDY_TINT_FIX=0`: the title's lookup as it is.
-    if blake3_hex != RETAIL_BUILD || std::env::var("BOGDY_TINT_FIX").is_ok_and(|v| v.trim() == "0") {
-        return;
-    }
-    let rel = |from_end: usize, to: usize| ((to as i64 - from_end as i64) as i32).to_le_bytes();
-    let mut cave = vec![
-        0x4C, 0x8D, 0x1C, 0xC0, // lea r11, [rax + rax*8]
-        0x49, 0xC1, 0xE3, 0x04, // shl r11, 4
-        0xC4, 0xA1, 0x7A, 0x6F, 0x0C, 0x1A, // vmovdqu xmm1, [rdx + r11]
-        0xC5, 0x79, 0xD7, 0xD9, // vpmovmskb r11d, xmm1: one bit per empty (0x80) slot
-        0x45, 0x85, 0xDB, // test r11d, r11d
-        0x0F, 0x85, // jne EXIT
-    ];
-    cave.extend(rel(CAVE + cave.len() + 4, EXIT));
-    cave.extend([0xFF, 0xC0, 0xE9]); // inc eax; jmp LOOP
-    cave.extend(rel(CAVE + cave.len() + 4, LOOP));
-    let padding = vec![0xCC; cave.len()];
-    let mut step = vec![0xE9];
-    step.extend(rel(STEP + 5, CAVE));
-    step.extend([0x90, 0x90]);
-    let stock_step = [0xFF, 0xC0, 0xE9, 0x37, 0xFE, 0xFF, 0xFF]; // inc eax; jmp LOOP
-    // SAFETY: verified retail build hash, and no title code runs yet; both
-    // writes check the exact stock bytes first, and the padding is written
-    // before the jump into it.
-    let placed = unsafe {
-        bogdy_loader::patch(base + CAVE, &padding, &cave)
-            .and_then(|()| bogdy_loader::patch(base + STEP, &stock_step, &step))
-    };
-    match placed {
-        Ok(()) => tracing::info!("hook: tint lookup returns on a missing key"),
-        Err(e) => tracing::warn!("hook: tint lookup not patched: {e}"),
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn should_match_tint_lookup_stock_jump_to_its_loop() {
-    // The stock `inc eax; jmp LOOP` at +0x50EB9D1 (#553): its rel32 lands on LOOP.
-    let rel = i32::from_le_bytes([0x37, 0xFE, 0xFF, 0xFF]) as i64;
-    assert_eq!(0x050E_B9D1_i64 + 7 + rel, 0x050E_B80F);
-}
-#[cfg(test)]
-mod ui_pool_tests {
-    use super::{fence_reached, ui_pool_bytes_for, ui_pool_bytes_with};
-
-    #[test]
-    fn should_keep_net_short_when_timeouts_are_common() {
-        assert_eq!(super::net_ms(0, 0), 1);
-        assert_eq!(super::net_ms(63, 0), 1);
-        assert_eq!(super::net_ms(800, 101), 1);
-        assert_eq!(super::net_ms(800, 100), 4);
-        assert_eq!(super::net_ms(64, 0), 4);
-    }
-
-    #[test]
-    fn fence_wait_uses_the_titles_wrapping_comparison() {
-        assert!(fence_reached(42, 42));
-        assert!(!fence_reached(41, 42));
-        assert!(fence_reached(1, u64::MAX - 1));
-        assert!(!fence_reached(0x0080_0000_0000_0000, 0));
-    }
-
-    #[test]
-    fn ui_pool_matches_known_console_and_1440p_sizes() {
-        assert_eq!(ui_pool_bytes_for(1920, 1080), 0x0520_0000); // 82 MiB (exact Series S stock)
-        assert_eq!(ui_pool_bytes_for(2560, 1440), 0x05E0_0000); // 94 MiB (exact Darner 1440p)
-        assert_eq!(ui_pool_bytes_for(3840, 2160), 0x0800_0000); // 128 MiB (exact Darner 4K S)
-        assert_eq!(ui_pool_bytes_for(1664, 936), 0x04E0_0000); // 78 MiB
-        assert_eq!(ui_pool_bytes_for(1280, 720), 0x0480_0000); // 72 MiB
-        // Wider than 16:9: UI surfaces 5160x2160 and 7680x2160 (both ran without the assert).
-        assert_eq!(ui_pool_bytes_for(3440, 1440), 0x0800_0000); // 128 MiB
-        assert_eq!(ui_pool_bytes_for(5120, 1440), 0x0BC0_0000); // 188 MiB
-    }
-
-    #[test]
-    fn should_size_the_4k_ui_pool_for_3840x2160_whatever_bogdy_ui_size_says() {
-        // The title uses 3840x2160 at a 3840x2160 output: a 5120x2160 UI size there would leave
-        // more than 0x1FFFFF bytes unused (the +0x247AF2D assert).
-        assert_eq!(bogdy_hle::settings::ui_size_used(3840, 2160), (3840, 2160));
-        assert_eq!(ui_pool_bytes_with(3840, 2160, (3840, 2160)), 0x0800_0000);
-        assert!(ui_pool_bytes_with(3840, 2160, (5120, 2160)) > ui_pool_bytes_for(3840, 2160) + 0x1F_FFFF);
-    }
 }
 
 /// The write-combined heap's size given to the title in place of the
@@ -588,6 +274,20 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         return;
     };
     bogdy_hle::title_wc_heap(base + c.wc_heap_allocator);
+    install_wc_demand(c, base);
+    let target = crate::mods::ultrawide_target();
+    // Native and oversized ini runs can write these same capacity sites.
+    // Settle those before touching any site. A rejected patch falls back
+    // to the ordinary title path, a successful one owns all three pools.
+    if target.is_some_and(|t| !t.hosted) && bogdy_ultrawide::settle() {
+        tracing::info!("hook: VI-Ultrawide owns the render pools and back-buffer budget");
+        return;
+    }
+    let enlarged = enlarge_render_pools(c, base);
+    backbuffer_budget(c, base, enlarged, target.filter(|t| t.hosted));
+}
+
+fn install_wc_demand(c: &bogdy_game::hooks::Capacities, base: usize) {
     // The heap committed as it is used: both entries hooked, or the heap
     // stays the title's own commit (at the size patched below).
     let entries = [
@@ -619,6 +319,11 @@ pub fn capacities(blake3_hex: &str, base: usize) {
             }
         }
     }
+}
+
+/// Only a complete set of checked patches qualifies for Series S DLAA.
+/// Back buffers still need their own budget if any of these steps fail.
+fn enlarge_render_pools(c: &bogdy_game::hooks::Capacities, base: usize) -> bool {
     // SAFETY (every patch below): the table is for this exact image (its
     // hash), mapped at `base`; each patch replaces bytes it compares
     // first with as many, and no title code runs yet.
@@ -644,7 +349,7 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         Ok(table) => table,
         Err(e) => {
             tracing::warn!("hook: alias pool not enlarged: {e}");
-            return;
+            return false;
         }
     };
     // An instruction that addresses the table, aimed at `to`.
@@ -676,7 +381,7 @@ pub fn capacities(blake3_hex: &str, base: usize) {
                 let _ = unsafe { bogdy_loader::patch(base + rva, &new, &old) };
             }
         }
-        return;
+        return false;
     }
     let pages = c
         .alias_pages
@@ -704,6 +409,240 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         ALIAS_PAGES as usize >> 4,
         c.alias_pages.len()
     );
+    heap == c.wc_heap.len() && pages == c.alias_pages.len()
+}
+
+/// The budget of the block the title's back buffers are carved from, sized
+/// for this run's output. `tex_backbuffers_create_q`
+/// (title+0x247AD10; once, from the render thread's device init) hands a
+/// budget by console class to an allocation hook, which takes one block of
+/// that size and carves every back buffer from it; the title then breaks
+/// unless under 2 MiB of the block is left. So the budget is the use
+/// rounded up to 2 MiB, not a most: the stock Series X one (two 4K
+/// buffers) starts at no other output, and the stock Series S one (a
+/// 1080p set and the UI plane's 4K set) not at 4K, where the UI plane is
+/// off (issue: Series S with the 4K output a Series X run saved asserted
+/// at title+0x247AF2D).
+///
+/// Each set has two RGBA8 buffers in 128x128 tiles of 64 KiB. The title
+/// uses a 4K UI plane below 4K and none at 4K. With VI-Ultrawide applied
+/// the UI can have its own scale, and the leftover check is disabled.
+fn backbuffer_budget(
+    c: &bogdy_game::hooks::Capacities,
+    base: usize,
+    enlarged: bool,
+    target: Option<crate::mods::UltrawideTarget>,
+) {
+    let sites = c.backbuffer_budget;
+    let early = budget_now(bogdy_hle::settings::output_size(), target.is_some())
+        .map(|(w, h)| ((w, h), patch_backbuffer_budget(&sites, base, w, h, None)));
+    // The first settings apply settles any pending resolution. Patch each
+    // site once and only certify the actual output for Series S DLAA.
+    bogdy_hle::settings::on_output(move |w, h| {
+        let ((w, h), ui) = backbuffer_target((w, h), target, bogdy_ultrawide::settle);
+        let ready = match early {
+            Some((size, patched)) => patched && size == (w, h),
+            None => patch_backbuffer_budget(&sites, base, w, h, ui),
+        };
+        if enlarged && ready {
+            bogdy_hle::dlss::render_pools_ready(w, h);
+        }
+    });
+}
+
+/// Even a listed mode can be superseded by the Ultrawide toggle.
+fn budget_now(output: Option<(u32, u32)>, pending: bool) -> Option<(u32, u32)> {
+    output.filter(|&(w, h)| !pending && bogdy_game::settings::title_lists(w, h))
+}
+
+fn backbuffer_target(
+    title: (u32, u32),
+    pending: Option<crate::mods::UltrawideTarget>,
+    settle: impl FnOnce() -> bool,
+) -> ((u32, u32), Option<(u32, u32)>) {
+    match pending {
+        Some(target) if settle() => (target.output, Some(target.ui)),
+        _ => (title, None),
+    }
+}
+
+fn backbuffer_budget_for(w: u32, h: u32, ui: Option<(u32, u32)>) -> Option<u32> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let surface = |w: u32, h: u32| u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 0x10000;
+    let ui_plane = if ui.is_none() && (w, h) == (3840, 2160) {
+        0
+    } else {
+        let (ui_w, ui_h) = ui.unwrap_or_else(|| bogdy_game::settings::ui_plane(w, h));
+        2 * surface(ui_w, ui_h)
+    };
+    u32::try_from((ui_plane + 2 * surface(w, h)).next_multiple_of(0x20_0000)).ok()
+}
+
+/// The back-buffer block's budget patched for a `w` x `h` output, once a run.
+fn patch_backbuffer_budget(
+    sites: &[(usize, u8, u32); 2],
+    base: usize,
+    w: u32,
+    h: u32,
+    ui: Option<(u32, u32)>,
+) -> bool {
+    let Some(size) = backbuffer_budget_for(w, h, ui) else { return false };
+    let mut patched = 0;
+    for &(rva, opcode, stock) in sites {
+        let code = |n: u32| {
+            let mut code = [opcode; 5];
+            code[1..].copy_from_slice(&n.to_le_bytes());
+            code
+        };
+        // SAFETY: the table is for this exact image, mapped at `base`; the
+        // stock bytes are compared before the write; the back buffers'
+        // creation, the only code that runs these, has not run yet.
+        match unsafe { bogdy_loader::patch(base + rva, &code(stock), &code(size)) } {
+            Ok(()) => patched += 1,
+            Err(e) => tracing::warn!("hook: back-buffer budget at title+{rva:#x} not patched: {e}"),
+        }
+    }
+    tracing::info!(ultrawide_ui = ?ui, "hook: back-buffer block of {size:#x} bytes for a {w}x{h} output, {patched} of 2 budgets patched");
+    patched == sites.len()
+}
+
+type SlotEnsureFn = unsafe extern "system" fn(usize, u32, usize) -> usize;
+type RangeLockFn = unsafe extern "system" fn(usize);
+
+static SLOT_ENSURE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static RANGE_ALLOCATOR: std::sync::OnceLock<RangeAllocatorHook> = std::sync::OnceLock::new();
+
+struct RangeAllocatorHook {
+    object: usize,
+    lock: RangeLockFn,
+    unlock: RangeLockFn,
+    capacity: usize,
+    watermark: usize,
+    head_a: usize,
+    head_b: usize,
+    logged: AtomicBool,
+}
+
+impl RangeAllocatorHook {
+    /// The four free/alloc helpers take this same owner-counted lock. Holding
+    /// it across the original call also covers the initial size reads and the
+    /// tail call that consumes the slot. As in the helpers, the title must
+    /// return normally for the matching unlock to run.
+    unsafe fn ensure(&self, original: SlotEnsureFn, this: usize, size: u32, slot: usize) -> usize {
+        // SAFETY: the caller supplies the original arguments and the mapped
+        // allocator's functions, lock object and aligned globals. Snapshot
+        // under the lock, but leave all logging until after the unlock.
+        let (out, geometry) = unsafe {
+            (self.lock)(self.object);
+            let geometry = if self.logged.load(Ordering::Relaxed) {
+                None
+            } else {
+                self.logged.store(true, Ordering::Relaxed);
+                Some((
+                    (self.capacity as *const u32).read_volatile(),
+                    (self.watermark as *const u16).read_volatile(),
+                    (self.head_a as *const u16).read_volatile(),
+                    (self.head_b as *const u16).read_volatile(),
+                ))
+            };
+            let out = original(this, size, slot);
+            (self.unlock)(self.object);
+            (out, geometry)
+        };
+        if let Some((capacity, watermark, head_a, head_b)) = geometry {
+            if u32::from(head_a) + 2 == capacity && u32::from(head_b) + 1 == capacity {
+                tracing::info!(capacity, watermark, head_a, head_b, "hook: range allocator geometry");
+            } else {
+                tracing::warn!(capacity, watermark, head_a, head_b, "hook: unexpected range allocator list heads");
+            }
+        }
+        out
+    }
+}
+
+unsafe extern "system" fn slot_ensure_locked(this: usize, size: u32, slot: usize) -> usize {
+    let hook = RANGE_ALLOCATOR.get().expect("set before placing the slot detour");
+    // SAFETY: the loader publishes the displaced entry before enabling the
+    // detour. The caller is the title's slot ensure caller on this build.
+    unsafe {
+        let original = std::mem::transmute::<usize, SlotEnsureFn>(
+            SLOT_ENSURE_ORIGINAL.load(Ordering::Acquire),
+        );
+        hook.ensure(original, this, size, slot)
+    }
+}
+
+/// Serialize slot changes and reject the -1 link in the free-node test (#344).
+/// Ported code: see NOTICE.md.
+///
+/// # Safety
+/// `base` must map the image identified by `blake3_hex` for the lifetime
+/// of the title. Install before any thread can execute the patched code.
+pub unsafe fn range_allocator(blake3_hex: &str, base: usize) {
+    let Some(r) = bogdy_game::hooks::hooks(blake3_hex).and_then(|h| h.range_allocator) else {
+        tracing::debug!("hook: range allocator unavailable for this build");
+        return;
+    };
+    let f = r.slot_ensure;
+    let p = r.is_free_node_head;
+    // Check both sites and the native lock functions before enabling either
+    // change. The loader also compares the displaced bytes at each write.
+    for (rva, expected) in [
+        (f.rva, f.entry),
+        (p.rva, p.old),
+        (r.lock.rva, r.lock.entry),
+        (r.unlock.rva, r.unlock.entry),
+    ] {
+        // SAFETY: mapped code for this exact hash, before the title runs.
+        let actual =
+            unsafe { std::slice::from_raw_parts((base + rva) as *const u8, expected.len()) };
+        if actual != expected {
+            tracing::warn!("hook: range allocator code mismatch at title+{rva:#x}, skipping both hooks");
+            return;
+        }
+    }
+    // SAFETY: verified entry points for the title's recursive lock operations.
+    let (lock, unlock) = unsafe {
+        (
+            std::mem::transmute::<usize, RangeLockFn>(base + r.lock.rva),
+            std::mem::transmute::<usize, RangeLockFn>(base + r.unlock.rva),
+        )
+    };
+    let hook = RangeAllocatorHook {
+        object: base + r.lock_object,
+        lock,
+        unlock,
+        capacity: base + r.capacity,
+        watermark: base + r.watermark,
+        head_a: base + r.head_a,
+        head_b: base + r.head_b,
+        logged: AtomicBool::new(false),
+    };
+    if RANGE_ALLOCATOR.set(hook).is_err() {
+        tracing::warn!("hook: range allocator already initialized");
+        return;
+    }
+    // SAFETY: whole instructions with no relative operands or branch targets.
+    // No title thread runs until after the detour and patch are installed.
+    if let Err(error) = unsafe {
+        bogdy_loader::detour(
+            base + f.rva,
+            f.entry,
+            f.rip_relative,
+            slot_ensure_locked as *const () as usize,
+            &SLOT_ENSURE_ORIGINAL,
+        )
+    } {
+        tracing::warn!(%error, "hook: range allocator slot detour failed, skipping both hooks");
+        return;
+    }
+    // SAFETY: same mapped image, same-length compare and conditional branch.
+    match unsafe { bogdy_loader::patch(base + p.rva, p.old, p.new) } {
+        Ok(()) => tracing::info!("hook: range allocator slot lock and free-node guard installed"),
+        Err(error) => tracing::warn!(%error, "hook: range allocator slot lock installed, free-node guard failed"),
+    }
 }
 
 /// The title's functions as they were, for the detours below, and where
@@ -1111,8 +1050,8 @@ extern "system" fn readback_dest(item: *mut u8) -> u64 {
 /// image whose entries are not the code the table names, is an error that
 /// stops the run. Call before the title runs, and before
 /// [`streamed_final`], which follows it.
-/// `budget`: the pool budget the launch asked for in the title's place, in
-/// bytes (`bogdy_gpu::pager`, `lower_budget`).
+/// `budget`: the category-scaling target the launch asked for, in bytes
+/// (`bogdy_gpu::pager`). The native total pool is preserved for required loads.
 pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Result<(), String> {
     let Some(p) = bogdy_game::hooks::hooks(blake3_hex).and_then(|h| h.stream_pager) else {
         return Err("no table of the streaming pager's entry points for this build (stream pager): the layer serves \
@@ -1189,228 +1128,21 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
     // SAFETY: the title's record of the phase, which it is about to read.
     let id = unsafe { ((phase + PHASE_ID.load(Ordering::Relaxed)) as *const u32).read_unaligned() };
-    // `BOGDY_HEAVY_PHASES_FIRST` without the profiler: the phase timed only.
-    if !bogdy_tracy::ON {
-        let begun = heavy::begin(id);
-        let result = original(phase);
-        heavy::timed(id, begun);
-        return result;
-    }
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
     let _zone = bogdy_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
     let before = bogdy_hle::cardzones::title_records(names.map(|n| n.0));
-    let begun = heavy::begin(id);
     let result = original(phase);
-    heavy::timed(id, begun);
     bogdy_hle::cardzones::title_records(before);
     result
 }
 
-/// `BOGDY_HEAVY_PHASES_FIRST=1` (V2.1, default off): the recording threads
-/// take the heaviest queued render phase of a run first, two a frame.
-///
-/// Port of luannzin/port-gellhorn release 0.8.5 (c4dd2f22, GPL-3.0): their
-/// trace had one recording thread run 30 ms unbroken and lighting (16.9 ms)
-/// begin 15.7 ms into the frame; A/B 40.9 -> 36.9 ms with two moved a frame
-/// (every heavy one first measured only -1.1 ms: the light jobs first keep
-/// the sender fed). The lists are still sent in the title's order
-/// (`frame_run_render_phases` waits for the jobs in order); only which job a
-/// thread records first changes. The queue's take is a call site checked
-/// byte for byte against this build's before it is changed.
-mod heavy {
-    use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
-
-    /// The clock phases are timed on, once the switch is on.
-    pub(super) static CLOCK: OnceLock<std::time::Instant> = OnceLock::new();
-    /// Per phase number, the µs a call of it records: an average that
-    /// follows the last eight calls or so.
-    pub(super) static COST: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
-    /// The phase that begins the frame's draws.
-    pub(super) const FRAME_BEGINS: u32 = 62;
-    /// A job that records this long (µs) or longer is taken before the
-    /// lighter ones queued ahead of it.
-    pub(super) const HEAVY_US: u32 = 8000;
-    /// Jobs moved to the front a frame, at most (two measured best).
-    pub(super) const MOST_A_FRAME: u32 = 2;
-    /// Jobs moved since the frame's draws began.
-    static MOVED: AtomicU32 = AtomicU32::new(0);
-    /// The lock call as it was, and the queue's ring, read index and count
-    /// in the image.
-    pub(super) static TAKE_LOCK: AtomicUsize = AtomicUsize::new(0);
-    pub(super) static QUEUE: OnceLock<(usize, usize, usize)> = OnceLock::new();
-    /// Since the last line: frames, jobs moved, takes looked at, takes with
-    /// the queue's numbers out of range (left alone), µs of the moved jobs.
-    static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-    static LAST_LINE_NS: AtomicU64 = AtomicU64::new(0);
-    static SAID_ODD: AtomicBool = AtomicBool::new(false);
-
-    /// The phase's start on [`CLOCK`] (ns), if phases are timed.
-    pub(super) fn begin(id: u32) -> Option<u64> {
-        let clock = CLOCK.get()?;
-        let now = clock.elapsed().as_nanos() as u64;
-        if id == FRAME_BEGINS {
-            MOVED.store(0, Relaxed);
-            COUNTS[0].fetch_add(1, Relaxed);
-            let last = LAST_LINE_NS.load(Relaxed);
-            if now.saturating_sub(last) >= 10_000_000_000 && LAST_LINE_NS.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
-                line();
-            }
-        }
-        Some(now)
-    }
-
-    /// The phase `id` begun at `begun` has recorded: its cost follows.
-    pub(super) fn timed(id: u32, begun: Option<u64>) {
-        let (Some(begun), Some(clock)) = (begun, CLOCK.get()) else { return };
-        let Some(cost) = COST.get(id as usize) else { return };
-        let us = ((clock.elapsed().as_nanos() as u64).saturating_sub(begun) / 1000).min(u64::from(u32::MAX / 8)) as u32;
-        let old = cost.load(Relaxed);
-        cost.store(if old == 0 { us } else { (old * 7 + us) / 8 }, Relaxed);
-    }
-
-    /// In place of the lock call before a recording thread takes the next
-    /// phase job: the lock (its arguments passed on as they came), then, up
-    /// to [`MOST_A_FRAME`] a frame, the heaviest queued job of the run moved
-    /// to the front ([`heaviest_first`]).
-    pub(super) extern "system" fn take_locked(a: usize, b: usize, c: usize, d: usize) -> u64 {
-        // SAFETY: the function the call named, as `render_phases` read it.
-        let original: extern "system" fn(usize, usize, usize, usize) -> u64 =
-            unsafe { std::mem::transmute(TAKE_LOCK.load(std::sync::atomic::Ordering::Acquire)) };
-        let result = original(a, b, c, d);
-        if MOVED.load(Relaxed) < MOST_A_FRAME
-            && let Some(&(ring, read, count)) = QUEUE.get()
-        {
-            COUNTS[2].fetch_add(1, Relaxed);
-            // SAFETY: the title's queue, under its lock, just taken.
-            let (read, count) = unsafe { ((read as *const i32).read_volatile(), (count as *const i32).read_volatile()) };
-            if !(0..128).contains(&read) || !(0..=128).contains(&count) {
-                COUNTS[3].fetch_add(1, Relaxed);
-                if !SAID_ODD.swap(true, Relaxed) {
-                    tracing::warn!(read, count, "render phases: the phase queue's numbers are out of range; left in the title's order (said once)");
-                }
-            } else if let Some(us) = unsafe { heaviest_first(ring as *mut usize, read, count) } {
-                // SAFETY (above): the ring of 128 under its lock, jobs with
-                // their numbers at +8.
-                MOVED.fetch_add(1, Relaxed);
-                COUNTS[1].fetch_add(1, Relaxed);
-                COUNTS[4].fetch_add(u64::from(us), Relaxed);
-            }
-        }
-        result
-    }
-
-    /// Of the `count` jobs queued after index `read` of the 128 at `ring`, up
-    /// to the first null (a run's end), the one whose phase records longest
-    /// goes first, if it is [`HEAVY_US`] or more; the others keep their
-    /// order. Its cost (µs) if one moved. A job whose number is past the
-    /// table stops the look.
-    ///
-    /// # Safety
-    /// `ring` is the queue's ring of 128 job pointers, held under its lock;
-    /// a job not null has its phase number at +8.
-    pub(super) unsafe fn heaviest_first(ring: *mut usize, read: i32, count: i32) -> Option<u32> {
-        let slot = |j: usize| (i64::from(read) + 1 + j as i64).rem_euclid(128) as usize;
-        // SAFETY: by contract.
-        let job = |j: usize| unsafe { ring.add(slot(j)).read() };
-        let (mut best, mut most) = (0, 0);
-        for j in 0..count.clamp(0, 128) as usize {
-            let at = job(j);
-            if at == 0 {
-                break;
-            }
-            // SAFETY: by contract.
-            let id = unsafe { ((at + 8) as *const u32).read_unaligned() };
-            let Some(cost) = COST.get(id as usize) else { break };
-            let c = cost.load(Relaxed);
-            if c > most {
-                (best, most) = (j, c);
-            }
-        }
-        if best == 0 || most < HEAVY_US {
-            return None;
-        }
-        let heavy = job(best);
-        for j in (0..best).rev() {
-            // SAFETY: by contract.
-            unsafe { ring.add(slot(j + 1)).write(job(j)) };
-        }
-        // SAFETY: by contract.
-        unsafe { ring.add(slot(0)).write(heavy) };
-        Some(most)
-    }
-
-    /// The counts since the last line, per frame.
-    fn line() {
-        let c = COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
-        let frames = c[0].max(1) as f64;
-        let mut top: Vec<(usize, u32)> = COST.iter().enumerate().map(|(i, c)| (i, c.load(Relaxed))).filter(|x| x.1 > 0).collect();
-        top.sort_by_key(|x| std::cmp::Reverse(x.1));
-        let top: Vec<String> = top.iter().take(4).map(|(id, us)| format!("{id}: {:.1} ms", *us as f64 / 1000.0)).collect();
-        tracing::info!(
-            "render phases (BOGDY_HEAVY_PHASES_FIRST) per frame over {} frames: {:.2} heavy jobs moved first ({:.1} ms of \
-             recording each, on average), {:.1} takes looked at, {:.2} left alone for out-of-range queue numbers; the \
-             heaviest phases now: {}",
-            c[0],
-            c[1] as f64 / frames,
-            c[4] as f64 / 1000.0 / c[1].max(1) as f64,
-            c[2] as f64 / frames,
-            c[3] as f64 / frames,
-            top.join(", "),
-        );
-    }
-}
-
-/// The heaviest queued job of the run goes first, the others keep their
-/// order, a run's end (a null job) bounds the look, and a light one stays
-/// where it is. [port-gellhorn 0.8.5's test, GPL-3.0]
-#[cfg(test)]
-#[test]
-fn heaviest_first_takes_the_heavy_job_of_the_run_first() {
-    use std::sync::atomic::Ordering::Relaxed;
-    // Jobs with phase numbers 200 to 204 at +8; 203 the heaviest, 204
-    // behind a null.
-    let jobs: Vec<[u32; 4]> = (200..205).map(|id| [0, 0, id, 0]).collect();
-    let at = |i: usize| jobs[i].as_ptr() as usize;
-    for (id, us) in [(200, 100), (201, 9000), (202, 50), (203, 12_000), (204, 90_000)] {
-        heavy::COST[id].store(us, Relaxed);
-    }
-    let mut ring = [0usize; 128];
-    // Taken up to index 125: the queue wraps past 127.
-    let queued = [at(0), at(1), at(2), at(3), 0, at(4)];
-    for (j, &job) in queued.iter().enumerate() {
-        ring[(126 + j) % 128] = job;
-    }
-    // SAFETY: a ring of 128 and jobs with their numbers at +8.
-    assert_eq!(unsafe { heavy::heaviest_first(ring.as_mut_ptr(), 125, 6) }, Some(12_000));
-    assert_eq!([ring[126], ring[127], ring[0], ring[1], ring[2], ring[3]], [at(3), at(0), at(1), at(2), 0, at(4)]);
-    // Nothing heavy ahead of the run's end: the order stays.
-    heavy::COST[203].store(10, Relaxed);
-    heavy::COST[201].store(10, Relaxed);
-    let before = ring;
-    // SAFETY: as above.
-    assert_eq!(unsafe { heavy::heaviest_first(ring.as_mut_ptr(), 125, 6) }, None);
-    assert_eq!(ring, before);
-}
-
-/// `BOGDY_HEAVY_PHASES_FIRST` (default off).
-fn heavy_phases_first() -> bool {
-    bogdy_core::switches::var("BOGDY_HEAVY_PHASES_FIRST").is_some_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"))
-}
-
-/// Detours the title's call of a render phase in the image at `base`, if it
-/// is a build we have it for: in a build that is a profiler's client the
-/// zones of the card's time are grouped by the phase whose work they are;
-/// with `BOGDY_HEAVY_PHASES_FIRST=1` each phase's time is kept and the
-/// recording threads take the heaviest queued phase first ([`heavy`]). Call
-/// before the title runs.
+/// In a build that is a profiler's client: detours the title's call of a
+/// render phase in the image at `base`, if it is a build we have it for,
+/// so the zones of the card's time are grouped by the phase whose work
+/// they are. Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    let ordered = heavy_phases_first();
-    if !(bogdy_tracy::ON || ordered) {
+    if !bogdy_tracy::ON {
         return;
-    }
-    if ordered {
-        let _ = heavy::CLOCK.set(std::time::Instant::now());
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
     let Some(phases) = bogdy_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases) else {
@@ -1435,44 +1167,7 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
     // `base`, and no title code runs yet.
     match unsafe { bogdy_loader::detour(base + f.rva, f.entry, f.rip_relative, phase_invoke as *const () as usize, &PHASE_INVOKE) } {
         Ok(()) => tracing::debug!("hook: frame_render_phase_invoke at title+{:#x} (render phases)", f.rva),
-        Err(e) => {
-            tracing::warn!("hook: frame_render_phase_invoke at title+{:#x} not placed: {e}; {WITHOUT} (render phases)", f.rva);
-            if ordered {
-                tracing::warn!("render phases: taken in the title's order (BOGDY_HEAVY_PHASES_FIRST=1 needs the phases timed)");
-            }
-            return;
-        }
-    }
-    if !ordered {
-        return;
-    }
-    let Some(q) = phases.queue else {
-        tracing::warn!("hook: none for this build (the phase queue): phases are taken in the title's order (BOGDY_HEAVY_PHASES_FIRST=1)");
-        return;
-    };
-    let site = base + q.take_lock.rva;
-    let b = q.take_lock.bytes;
-    let rel = i32::from_le_bytes([b[1], b[2], b[3], b[4]]);
-    heavy::TAKE_LOCK.store((site + 5).wrapping_add_signed(rel as isize), Ordering::Release);
-    // SAFETY: the table is for this exact image (its hash), mapped at `base`;
-    // `call_site` compares the call's five bytes first and refuses otherwise;
-    // no title code runs yet.
-    match unsafe { bogdy_loader::call_site(site, &q.take_lock.bytes, heavy::take_locked as *const () as usize) } {
-        Ok(()) => {
-            let _ = heavy::QUEUE.set((base + q.ring, base + q.read, base + q.count));
-            tracing::info!(
-                "render phases: the recording threads take the heaviest queued phase first, {} a frame, {} ms or more \
-                 (BOGDY_HEAVY_PHASES_FIRST=1; port-gellhorn 0.8.5; the queue's take at title+{:#x})",
-                heavy::MOST_A_FRAME,
-                heavy::HEAVY_US / 1000,
-                q.take_lock.rva
-            );
-        }
-        Err(e) => tracing::warn!(
-            "hook: the phase queue's take at title+{:#x} not placed: {e}; phases are taken in the title's order \
-             (BOGDY_HEAVY_PHASES_FIRST=1)",
-            q.take_lock.rva
-        ),
+        Err(e) => tracing::warn!("hook: frame_render_phase_invoke at title+{:#x} not placed: {e}; {WITHOUT} (render phases)", f.rva),
     }
 }
 
@@ -1504,7 +1199,11 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
     match unsafe { bogdy_loader::detour(base + f.rva, f.entry, f.rip_relative, phases_created as *const () as usize, &PHASES_CREATE) } {
-        Ok(()) => tracing::debug!("hook: frame_render_phases_create at title+{:#x} (held until every pipeline is made)", f.rva),
+        Ok(()) => {
+            // Only a successfully installed loading barrier can replace the menu input hold.
+            bogdy_gpu::pipeline::render_phase_wait_installed();
+            tracing::info!("pipelines: menu input enabled during startup, waiting at render phases");
+        }
         Err(e) => tracing::warn!("hook: frame_render_phases_create at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
     }
 }
@@ -1514,9 +1213,7 @@ static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 
 /// In place of `frame_game_state_ingame_tick_q(state)`: the function,
 /// between the driver's sleep with the start of a frame's simulation and
-/// that simulation's end (`bogdy_gpu::reflex`); AMD Anti-Lag 2's wait
-/// (`bogdy_gpu::antilag`, off unless asked for) last, just before the tick
-/// reads the pads.
+/// that simulation's end (`bogdy_gpu::reflex`).
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
@@ -1552,7 +1249,7 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
 /// before the title runs.
 pub fn reflex(blake3_hex: &str, base: usize) {
     let hooks = bogdy_game::hooks::hooks(blake3_hex);
-    const NO_TICK: &str = "Reflex's markers have no simulation and its sleep is not called, and AMD Anti-Lag 2 stays off";
+    const NO_TICK: &str = "Reflex's markers have no simulation and its sleep is not called";
     const NO_POST: &str = "no present carries its tick's frame number, and a change of upscaler waits for the next start";
     let places = [
         ("frame_game_state_ingame_tick_q", hooks.and_then(|h| h.ingame_tick), ingame_ticking as *const () as usize, &INGAME_TICK, NO_TICK),
@@ -1589,9 +1286,6 @@ static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2]
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-/// Re-read the block's byte once the lock is held (`BOGDY_GLOBAL_TABLE_RECHECK`,
-/// default on; `=0` keeps every waiter's bind inside the lock, as in V1.5).
-static GLOBAL_TABLE_RECHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 thread_local! {
     /// This thread is inside a bind that holds the lock (a block's setter
     /// may bind another block).
@@ -1619,12 +1313,10 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
     let index = block as u32 as usize;
-    let written = || {
-        index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
-            // SAFETY: the title's array of a byte per block, in its image.
-            && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0
-    };
-    if written() || GLOBAL_TABLE_INSIDE.get() {
+    let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
+        // SAFETY: the title's array of a byte per block, in its image.
+        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
+    if written || GLOBAL_TABLE_INSIDE.get() {
         return original(context, block);
     }
     let held = match GLOBAL_TABLE_LOCK.try_lock() {
@@ -1642,20 +1334,15 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
             GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
         }
     };
-    // `BOGDY_GLOBAL_TABLE_RECHECK` (default on): a thread that got the lock
-    // after another one wrote this block's table finds the byte set, as
-    // the lock-free path above would, and binds without holding the lock,
-    // so late arrivals pass one by one instead of each running the bind
-    // inside it. The byte is set after the last entry is written, and the
-    // lock's acquire orders this read after the writer's release.
-    if GLOBAL_TABLE_RECHECK.load(Ordering::Relaxed) && written() {
-        drop(held);
-        return original(context, block);
-    }
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    // Lists written down (`BOGDY_DEFER_LISTS`): the tables the rewrite writes
+    // are kept from the draws being translated until it ends. Under the lock
+    // above: one rewrite at a time takes the tables' locks.
+    let drained = bogdy_hle::thin_drain();
     GLOBAL_TABLE_INSIDE.set(true);
     let result = original(context, block);
     GLOBAL_TABLE_INSIDE.set(false);
+    drop(drained);
     drop(held);
     result
 }
@@ -1678,9 +1365,6 @@ pub fn global_tables(blake3_hex: &str, base: usize) {
         tracing::warn!("hook: none for this build (global tables): {WITHOUT}");
         return;
     };
-    let recheck = !std::env::var("BOGDY_GLOBAL_TABLE_RECHECK").is_ok_and(|v| v.trim() == "0");
-    GLOBAL_TABLE_RECHECK.store(recheck, Ordering::Relaxed);
-    tracing::debug!("global tables: re-check after the lock {}", if recheck { "on" } else { "off (BOGDY_GLOBAL_TABLE_RECHECK=0)" });
     GLOBAL_TABLE_WRITTEN[0].store(base + tables.written, Ordering::Relaxed);
     GLOBAL_TABLE_WRITTEN[1].store(tables.blocks, Ordering::Relaxed);
     let binds = [
@@ -2084,6 +1768,9 @@ static UPSCALER_CAPS: AtomicUsize = AtomicUsize::new(0);
 /// its Series S branch (0x40), read after the call (it fills them on first
 /// use), while the settings have DLSS or FSR as the title last took them
 /// (`bogdy_gpu::dlss` `answers`). FidelityFX is then answered by that.
+/// Conversely, when the title picks 7 (Series S's `FFX_FSR4`) while neither
+/// DLSS nor FSR is answering, fall back to 6 (native TAAU) so unsupported
+/// Xbox FSR4 ACO shaders do not fail or stall pipeline compilation.
 extern "system" fn upscaler_mode_picked() -> u32 {
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was, which takes nothing and returns the mode in eax.
@@ -2091,7 +1778,13 @@ extern "system" fn upscaler_mode_picked() -> u32 {
     let picked = original();
     // SAFETY: the title's global, a byte in its mapped image.
     let caps = unsafe { (UPSCALER_CAPS.load(Ordering::Relaxed) as *const u8).read_volatile() };
-    let answered = if picked == 6 && caps & 0x40 != 0 && bogdy_hle::dlss::answers() { 7 } else { picked };
+    let answered = if picked == 6 && caps & 0x40 != 0 && bogdy_hle::dlss::answers() {
+        7
+    } else if picked == 7 && !bogdy_hle::dlss::answers() {
+        6
+    } else {
+        picked
+    };
     bogdy_hle::dlss::mode_picked(picked, answered);
     answered
 }
@@ -2185,12 +1878,12 @@ extern "system" fn reset_sizes() {
 /// In place of `frame_upscaler_fsr_render_size`: the function itself, then
 /// a render size of ours over its results. On a device that is not a
 /// Series S the function gives the output size, which no state of the
-/// title renders at (its own upscaler renders at 0.6667 of the output on
-/// both consoles, its Series S branch here too) and whose render targets
-/// the title's write-combined heap has no room for.
-/// The render size on the path DLSS or FSR answers is the part of the output size
-/// the settings ask for, on the title's grid (`bogdy_gpu::dlss`
-/// `render_size`); the title's own on its consoles is 0.6667, DLSS Quality.
+/// title's own renders at (its own upscaler renders at 0.6667 of the output
+/// on both consoles, its Series S branch here too).
+/// Scaled sizes use whole 16-pixel tiles. Native DLAA uses the exact
+/// output size (see `bogdy_gpu::dlss::render_size`).
+/// Series S DLAA is gated on the confirmed render pools and output above.
+/// A break at +0x2219650 can also happen at lower scales (issue #485).
 extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32, out_width: i32, out_height: i32) -> i32 {
     type Original = extern "system" fn(usize, *mut i32, *mut i32, i32, i32) -> i32;
     // SAFETY: what the detour stored before this could be reached: the
@@ -2265,6 +1958,27 @@ pub fn upscaler_mode(base: usize, mode: &bogdy_game::hooks::UpscalerMode) -> boo
             bogdy_hle::dlss::not_used("a hook of the title's upscaler was not placed");
             false
         }
+    }
+}
+
+/// Detours `frame_upscaler_pick_mode` alone when neither DLSS nor FSR is
+/// active, so Series S (`FFX_FSR4`) falls back cleanly to the title's native
+/// TAAU (6).
+pub fn upscaler_fallback(base: usize, mode: &bogdy_game::hooks::UpscalerMode) {
+    UPSCALER_CAPS.store(base + mode.caps, Ordering::Relaxed);
+    let f = &mode.pick;
+    let entry = upscaler_mode_picked as *const () as usize;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    match unsafe { bogdy_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &PICK_MODE) } {
+        Ok(()) => tracing::debug!(
+            "hook: frame_upscaler_pick_mode at title+{:#x} (Series S TAAU fallback)",
+            f.rva
+        ),
+        Err(e) => tracing::warn!(
+            "upscaler: frame_upscaler_pick_mode at title+{:#x} not placed: {e}",
+            f.rva
+        ),
     }
 }
 
@@ -2382,8 +2096,8 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
 
 /// In place of `tex_stream_band_from_thresholds(d2, thresholds, n, scale)`:
 /// the title's band (`bogdy_game::hooks` `Hooks::stream_band` has its
-/// rule), less the levels the texture detail asks for
-/// (`bogdy_hle::cardmem::texture_drop`), at least 0.
+/// rule), less the levels the texture detail or the streaming pressure asks
+/// for (`bogdy_hle::cardmem::band_drop`), at least 0.
 ///
 /// The title asks for a texture's levels by band, one mip level a band, 3
 /// the finest, from its distance against thresholds four times apart (two
@@ -2408,7 +2122,9 @@ extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f
         thresholds.iter().position(|&t| t > x).unwrap_or(n as usize)
     };
     let band = 3u32.saturating_sub(i as u32);
-    band.saturating_sub(bogdy_hle::cardmem::texture_drop())
+    // The player's texture detail, or the streaming pressure's thinning by
+    // distance where that asks for more (`bogdy_hle::cardmem::band_drop`).
+    band.saturating_sub(bogdy_hle::cardmem::band_drop(band))
 }
 
 /// Replaces the title's band choice of streamed textures in the image at
@@ -2596,6 +2312,54 @@ pub fn settings(blake3_hex: &str, base: usize) {
     bogdy_hle::settings::hooked(m, live);
 }
 
+/// Leaves out the darker vignette when aiming or moving fast in the image at `base` when the
+/// `aim_vignette` option asks (`bogdy_game::hooks::AimVignette`), if it is a build we have it
+/// for: the `jne rel8` ahead of each of the exposure spot meter's two blocks becomes a
+/// `jmp rel8`. Both guards are compared before either is written. Call before the title runs.
+///
+/// Ported code: see NOTICE.md.
+pub fn aim_vignette(blake3_hex: &str, base: usize) {
+    use bogdy_game::settings::ScreenEffect;
+    if bogdy_hle::settings::screen_effect_kept(ScreenEffect::AimVignette) {
+        return;
+    }
+    let Some(p) = bogdy_game::hooks::hooks(blake3_hex).and_then(|h| h.aim_vignette.as_ref()) else {
+        tracing::warn!("hook: none for this build (aim and speed vignette): the aim_vignette option does nothing");
+        return;
+    };
+    for (rva, bytes) in p.guards {
+        // SAFETY: the table is for this exact image (its hash), mapped at `base`; a read of
+        // its code.
+        let found = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, bytes.len()) };
+        if found != bytes {
+            tracing::warn!(
+                "hook: aim and speed vignette not left out: title+{rva:#x} is {found:02x?}, expected {bytes:02x?}"
+            );
+            return;
+        }
+    }
+    let [aim, fast] = p.jumps();
+    let [(_, a), (_, f)] = p.guards;
+    let jne = |g: &[u8]| [g[g.len() - 2], g[g.len() - 1]];
+    let jmp = |g: &[u8]| [0xEB, g[g.len() - 1]];
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, both guards
+    // compared above, and no title code runs yet; each write is a whole `jne rel8` made a
+    // `jmp rel8` with the same displacement, and the second's failure puts the first back.
+    let done = unsafe {
+        bogdy_loader::patch(base + aim, &jne(a), &jmp(a)).and_then(|()| {
+            bogdy_loader::patch(base + fast, &jne(f), &jmp(f)).inspect_err(|_| {
+                let _ = bogdy_loader::patch(base + aim, &jmp(a), &jne(a));
+            })
+        })
+    };
+    match done {
+        Ok(()) => tracing::info!(
+            "hook: aim and speed vignette left out (aim_vignette): jne -> jmp at title+{aim:#x} and title+{fast:#x}"
+        ),
+        Err(e) => tracing::warn!("hook: aim and speed vignette not left out: {e}"),
+    }
+}
+
 /// The title's camera selector as it was, the accessor of the object that
 /// holds the view mode, and the mode's offset in it
 /// (`bogdy_game::hooks::FirstPerson`).
@@ -2660,230 +2424,6 @@ extern "C" fn first_person_select() {
     )
 }
 
-/// Holds the title's world LOD scale at the value the layer's `lod_scale`
-/// option asked for (`bogdy_game::hooks::LodScale`): the title's LOD
-/// start-up stores 1.0 over it and a subsystem init 0.0, so the setting was
-/// ignored about 40 s into a run. The check rides on the settings manager
-/// update's condition (every frame in the world); without that hook, a
-/// thread every half second. Port of larpcity/larp 58a733cb (#1937,
-/// GPL-3.0). Call before the title runs, after `settings`.
-pub fn lod_scale(blake3_hex: &str, base: usize) {
-    const WITHOUT: &str = "the title's LOD start-up wins after it runs";
-    let Some(r) = bogdy_game::hooks::hooks(blake3_hex).and_then(|h| h.lod_scale.as_ref()) else {
-        tracing::warn!("hook: none for this build (lod scale hold): {WITHOUT}");
-        return;
-    };
-    bogdy_hle::settings::lod_scale_at(base + r.scale);
-    if bogdy_hle::settings::live() {
-        return;
-    }
-    tracing::info!("settings: the update's condition is not watched: object detail distance held by a thread");
-    let started = std::thread::Builder::new().name("bogdy-lod".to_owned()).spawn(|| loop {
-        bogdy_hle::settings::lod_scale_once();
-        std::thread::sleep(std::time::Duration::from_millis(500));
-    });
-    if let Err(error) = started {
-        tracing::warn!("settings: object detail distance is not held, its thread did not start: {error}");
-    }
-}
-
-/// The LOD scales (`bogdy_game::hooks::LodScales`) that follow the object
-/// detail distance: trees and props.
-const TREE_LOD_INDICES: [usize; 8] = [0, 11, 12, 13, 14, 15, 16, 17];
-/// The LOD scale of the far city skyline.
-const SKYLINE_LOD_INDEX: usize = 29;
-/// Where the multipliers lie in the hook's page, after its code.
-const LOD_TABLE_AT: usize = 0x800;
-
-/// A multiplier switch: unset (or `1`) is `None`, nothing touched; a value
-/// out of `0..=16` is said and ignored.
-fn lod_mult(name: &str) -> Option<f32> {
-    let raw = bogdy_core::switches::var(name)?;
-    match raw.trim().parse::<f32>() {
-        Ok(v) if v.is_finite() && (0.0..=16.0).contains(&v) => (v != 1.0).then_some(v),
-        _ => {
-            tracing::warn!("{name}={raw}: not a multiplier from 0 to 16; ignored");
-            None
-        }
-    }
-}
-
-/// `BOGDY_LOD_SCALE_MULTS=11:1.25,12:1.25` (V2.1 trees, default unset): a
-/// multiplier for single LOD scales by index (`0..=31`, each `0..=16`), to
-/// find which of the title's scales is the far-tree (imposter) distance
-/// without moving the near mesh's, which `BOGDY_TREE_LOD_MULT` (all eight at
-/// once) made flicker. Entries out of range or malformed are said and
-/// ignored; a multiplier of 1 is dropped.
-fn lod_mult_list(name: &str) -> Vec<(usize, f32)> {
-    let Some(raw) = bogdy_core::switches::var(name) else { return Vec::new() };
-    parse_lod_mult_list(name, &raw)
-}
-
-fn parse_lod_mult_list(name: &str, raw: &str) -> Vec<(usize, f32)> {
-    let mut out = Vec::new();
-    for part in raw.split([',', ';']).map(str::trim).filter(|p| !p.is_empty()) {
-        let parsed = part.split_once(':').and_then(|(i, m)| Some((i.trim().parse::<usize>().ok()?, m.trim().parse::<f32>().ok()?)));
-        match parsed {
-            Some((i, m)) if i < 32 && m.is_finite() && (0.0..=16.0).contains(&m) => {
-                if m != 1.0 {
-                    out.push((i, m));
-                }
-            }
-            _ => tracing::warn!("{name}: `{part}` is not index:multiplier (index 0..=31, multiplier 0..=16); ignored"),
-        }
-    }
-    out
-}
-
-/// `BOGDY_LOD_SCALES_LOG=1` (V2.1 trees, default off, reads only): every 5 s
-/// one `lod scales` line with the title's 32 per-frame LOD scales (f32 at
-/// `block`, as the title leaves them after the multipliers), so the index of
-/// each scale is told by how it moves with `lod_scale` and the object
-/// detail setting.
-fn lod_scales_log(block: usize, mults: [f32; 32]) {
-    let started = std::thread::Builder::new().name("bogdy-lod-log".to_owned()).spawn(move || loop {
-        std::thread::sleep(std::time::Duration::from_secs(5));
-        // SAFETY: `block` is the title's table of 32 f32 in its mapped image (the hook's
-        // table names this exact build); a plain read of floats, torn at worst.
-        let now: Vec<String> =
-            (0..32).map(|i| format!("{i}={:.3}", unsafe { std::ptr::read_volatile((block + 4 * i) as *const f32) })).collect();
-        tracing::info!("lod scales (index=value, after our multipliers {:?}): {}", mults.iter().enumerate().filter(|(_, m)| **m != 1.0).collect::<Vec<_>>(), now.join(" "));
-    });
-    if let Err(e) = started {
-        tracing::warn!("BOGDY_LOD_SCALES_LOG: its thread did not start: {e}");
-    }
-}
-
-/// The code put after the title's last LOD scale store (`s`, image at
-/// `base`) at `at`: that store; `ymm0` kept on the stack; each scale whose
-/// multiplier is not 1 multiplied by it (the 32 f32 at `at` +
-/// [`LOD_TABLE_AT`]); `ymm0` back; a jump to the title's next instruction.
-/// No flags change (`lea`, moves, `vmulss`).
-fn lod_scales_code(at: usize, base: usize, s: &bogdy_game::hooks::LodScales, mults: &[f32; 32]) -> Vec<u8> {
-    let back = base + s.store + s.store_bytes.len();
-    let disp = i32::from_le_bytes([s.store_bytes[4], s.store_bytes[5], s.store_bytes[6], s.store_bytes[7]]);
-    let stored = back.wrapping_add_signed(disp as isize);
-    let mut c: Vec<u8> = Vec::with_capacity(LOD_TABLE_AT + 128);
-    // An instruction whose last 4 bytes are a displacement to `target`
-    // from its end.
-    let rel = |c: &mut Vec<u8>, op: &[u8], target: usize| {
-        c.extend_from_slice(op);
-        let end = at + c.len() + 4;
-        c.extend_from_slice(&((target as i64 - end as i64) as i32).to_le_bytes());
-    };
-    rel(&mut c, &[0xC5, 0xFA, 0x11, 0x35], stored); // vmovss [stored], xmm6 (the title's store)
-    c.extend_from_slice(&[0x48, 0x8D, 0x64, 0x24, 0xE0]); // lea rsp, [rsp - 32]
-    c.extend_from_slice(&[0xC5, 0xFE, 0x7F, 0x04, 0x24]); // vmovdqu [rsp], ymm0
-    for (i, &m) in mults.iter().enumerate() {
-        if m == 1.0 {
-            continue;
-        }
-        let scale = base + s.block + 4 * i;
-        rel(&mut c, &[0xC5, 0xFA, 0x10, 0x05], scale); // vmovss xmm0, [scale]
-        rel(&mut c, &[0xC5, 0xFA, 0x59, 0x05], at + LOD_TABLE_AT + 4 * i); // vmulss xmm0, xmm0, [mult]
-        rel(&mut c, &[0xC5, 0xFA, 0x11, 0x05], scale); // vmovss [scale], xmm0
-    }
-    c.extend_from_slice(&[0xC5, 0xFE, 0x6F, 0x04, 0x24]); // vmovdqu ymm0, [rsp]
-    c.extend_from_slice(&[0x48, 0x8D, 0x64, 0x24, 0x20]); // lea rsp, [rsp + 32]
-    rel(&mut c, &[0xE9], back); // jmp back
-    assert!(c.len() <= LOD_TABLE_AT, "the LOD scales' code runs into its table");
-    c.resize(LOD_TABLE_AT, 0xCC);
-    for m in mults {
-        c.extend_from_slice(&m.to_le_bytes());
-    }
-    c
-}
-
-/// `BOGDY_TREE_LOD_MULT=<x>` (trees and props, scales 0 and 11-17) and
-/// `BOGDY_SKYLINE_LOD_MULT=<x>` (the far skyline, scale 29), default unset:
-/// the title's 32 per-frame LOD scales (`bogdy_game::hooks::LodScales`)
-/// multiplied right after the title works them out, in the image at `base`,
-/// if it is a build we have them for and the store there is the one the
-/// table names. Unset: nothing is placed. In-process version of the
-/// victory-rx580 project's WORLD menu (GPL-3.0). Call before the title runs.
-pub fn lod_scales(blake3_hex: &str, base: usize) {
-    let (trees, skyline) = (lod_mult("BOGDY_TREE_LOD_MULT"), lod_mult("BOGDY_SKYLINE_LOD_MULT"));
-    let each = lod_mult_list("BOGDY_LOD_SCALE_MULTS");
-    let log = bogdy_core::switches::var("BOGDY_LOD_SCALES_LOG").is_some_and(|v| v.trim() == "1");
-    if trees.is_none() && skyline.is_none() && each.is_empty() && !log {
-        return;
-    }
-    const WITHOUT: &str = "the LOD multipliers do nothing";
-    let Some(s) = bogdy_game::hooks::hooks(blake3_hex).and_then(|h| h.lod_scales.as_ref()) else {
-        tracing::warn!("hook: none for this build (LOD scales): {WITHOUT}");
-        return;
-    };
-    let mut mults = [1.0f32; 32];
-    if let Some(m) = trees {
-        TREE_LOD_INDICES.iter().for_each(|&i| mults[i] = m);
-    }
-    if let Some(m) = skyline {
-        mults[SKYLINE_LOD_INDEX] = m;
-    }
-    // V2.1 trees: single scales by index (after the group switches, which they override).
-    for &(i, m) in &each {
-        mults[i] = m;
-    }
-    if log {
-        lod_scales_log(base + s.block, mults);
-    }
-    if trees.is_none() && skyline.is_none() && each.is_empty() {
-        return;
-    }
-    // SAFETY: the table is for this exact image (its hash), mapped at `base`;
-    // `jump_stub` compares the store's bytes first; no title code runs yet;
-    // the code keeps every register and flag the title's code goes on with.
-    match unsafe { bogdy_loader::jump_stub(base + s.store, &s.store_bytes, |at| lod_scales_code(at, base, s, &mults)) } {
-        Ok(at) => tracing::info!(
-            trees = trees.unwrap_or(1.0),
-            skyline = skyline.unwrap_or(1.0),
-            "hook: the title's LOD scales at title+{:#x} multiplied each frame (code at {at:#x}; BOGDY_TREE_LOD_MULT, \
-             BOGDY_SKYLINE_LOD_MULT)",
-            s.block
-        ),
-        Err(e) => tracing::warn!("hook: the LOD scales' store at title+{:#x} not placed: {e}; {WITHOUT}", s.store),
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn should_parse_single_lod_scale_multipliers() {
-    assert_eq!(parse_lod_mult_list("x", "11:1.25, 12:1.5;3:1"), vec![(11, 1.25), (12, 1.5)]);
-    assert!(parse_lod_mult_list("x", "40:2,5:99,a:b,7").is_empty());
-}
-
-#[cfg(test)]
-#[test]
-fn lod_scales_code_stores_multiplies_and_jumps_back() {
-    let s = bogdy_game::hooks::LodScales {
-        store: 0x3E5_7A75,
-        store_bytes: [0xC5, 0xFA, 0x11, 0x35, 0xAB, 0x66, 0x30, 0x06],
-        block: 0x0A15_E100,
-    };
-    let (base, at) = (0x1_4000_0000usize, 0x1_3FFF_0000usize);
-    let rel = |code: &[u8], end: usize| {
-        let d = i32::from_le_bytes([code[end - 4], code[end - 3], code[end - 2], code[end - 1]]);
-        (at + end).wrapping_add_signed(d as isize)
-    };
-    // Nothing multiplied: the store, ymm0 kept and back, the jump.
-    let code = lod_scales_code(at, base, &s, &[1.0; 32]);
-    assert_eq!(&code[..4], &[0xC5, 0xFA, 0x11, 0x35]);
-    assert_eq!(rel(&code, 8), base + 0x0A15_E128, "the title's own store, to scale 10");
-    assert_eq!(code[18..28], [0xC5, 0xFE, 0x6F, 0x04, 0x24, 0x48, 0x8D, 0x64, 0x24, 0x20]);
-    assert_eq!(code[28], 0xE9);
-    assert_eq!(rel(&code, 33), base + 0x3E5_7A7D, "back after the replaced store");
-    // Skyline 0.5: one load, multiply and store of scale 29, its multiplier in the table.
-    let mut mults = [1.0f32; 32];
-    mults[SKYLINE_LOD_INDEX] = 0.5;
-    let code = lod_scales_code(at, base, &s, &mults);
-    assert_eq!(rel(&code, 26), base + 0x0A15_E100 + 4 * 29);
-    assert_eq!(rel(&code, 34), at + LOD_TABLE_AT + 4 * 29);
-    assert_eq!(rel(&code, 42), base + 0x0A15_E100 + 4 * 29);
-    assert_eq!(code[LOD_TABLE_AT + 4 * 29..LOD_TABLE_AT + 4 * 30], 0.5f32.to_le_bytes());
-    assert_eq!(code[52], 0xE9);
-    assert_eq!(rel(&code, 57), base + 0x3E5_7A7D);
-}
-
 /// Detours the title's camera selector in the image at `base`, if it is a
 /// build we have it for: the `first_person` option (the settings file, the
 /// menu's row, F7) then switches the title's first-person view. Call
@@ -2901,8 +2441,35 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     match unsafe {
         bogdy_loader::detour(base + f.rva, f.entry, f.rip_relative, first_person_select as *const () as usize, &FIRST_PERSON_SELECT)
     } {
-        Ok(()) => tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva),
+        Ok(()) => {
+            tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva);
+            // SAFETY: same idle, hash-identified image as the selector above.
+            unsafe { crate::first_person_fov::install(blake3_hex, base) };
+        }
         Err(e) => tracing::warn!("hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing", f.rva),
+    }
+}
+
+/// Ported code (see NOTICE.md): removes the title's limit on the camera's turn between two frames, which
+/// made the motion vectors of fast turns far too short (`BOGDY_TURN_LIMIT=1`
+/// leaves the clamp in place). Call before the title runs.
+pub fn turn_limit(blake3_hex: &str, base: usize) {
+    let Some(l) = bogdy_game::hooks::hooks(blake3_hex).and_then(|h| h.turn_limit) else {
+        tracing::warn!("hook: none for this build (turn limit): the motion vectors of fast turns stay short");
+        return;
+    };
+    if bogdy_core::switch::on("BOGDY_TURN_LIMIT") {
+        tracing::info!("hook: the title's limit on the camera's turn between frames is left (BOGDY_TURN_LIMIT)");
+        return;
+    }
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet; the bytes are checked before they are changed.
+    match unsafe { bogdy_loader::patch(base + l.rva, l.old, l.new) } {
+        Ok(()) => tracing::info!("hook: motion vectors follow the camera through fast turns (title+{:#x})", l.rva),
+        Err(e) => tracing::warn!(
+            "hook: the turn limit at title+{:#x} not patched: {e}; the motion vectors of fast turns stay short",
+            l.rva
+        ),
     }
 }
 
@@ -3290,6 +2857,7 @@ pub fn speech(blake3_hex: &str, base: usize) {
         }
     }
 }
+
 static ORIG_PED_DESIRED_SCALE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_PED_DENSITY: AtomicUsize = AtomicUsize::new(0);
 static ORIG_PED_SCENARIO_DENSITY: AtomicUsize = AtomicUsize::new(0);
@@ -3328,18 +2896,15 @@ pop_density_hook!(vehicle_parked_density_hook, ORIG_VEHICLE_PARKED_DENSITY, HOOK
 fn install_population_group(
     specs: &[(&str, &bogdy_game::hooks::Function, usize, &AtomicUsize)],
     mut place: impl FnMut(&str, &bogdy_game::hooks::Function, usize, &AtomicUsize) -> bool,
-) -> bool {
-    let mut placed = 0usize;
-    for &(name, f, hook, slot) in specs {
-        if place(name, f, hook, slot) {
-            placed += 1;
-        }
-    }
-    placed == specs.len()
+) -> usize {
+    specs
+        .iter()
+        .take_while(|&&(name, f, hook, slot)| place(name, f, hook, slot))
+        .count()
 }
 
 /// Detours the title's population density getters in the image at `base` so
-/// the crowd and traffic density sliders adjust ambient spawns live.
+/// the crowd and traffic density sliders adjust ambient spawns live (upstream #2563).
 pub fn population(blake3_hex: &str, base: usize) {
     let Some(p) = bogdy_game::hooks::hooks(blake3_hex).and_then(|h| h.population.as_ref()) else {
         tracing::warn!("hook: none for this build (population): crowd/traffic sliders do nothing");
@@ -3368,15 +2933,155 @@ pub fn population(blake3_hex: &str, base: usize) {
         ("vehicle density", &p.vehicle_density, vehicle_density_hook as *const () as usize, &ORIG_VEHICLE_DENSITY),
         ("vehicle parked density", &p.vehicle_parked_density, vehicle_parked_density_hook as *const () as usize, &ORIG_VEHICLE_PARKED_DENSITY),
     ];
-    let crowd_ok = install_population_group(&crowd_specs, &mut place);
-    let traffic_ok = install_population_group(&traffic_specs, &mut place);
+    let crowd_placed = install_population_group(&crowd_specs, &mut place);
+    let traffic_placed = install_population_group(&traffic_specs, &mut place);
+    let (crowd_ok, traffic_ok) = (crowd_placed == crowd_specs.len(), traffic_placed == traffic_specs.len());
     if !crowd_ok {
-        tracing::warn!("hook: crowd population hooks incomplete; crowd_density stays locked at 1.0");
+        tracing::warn!(
+            "hook: crowd population hooks incomplete ({crowd_placed} of {} placed); crowd_density stays at 1.0",
+            crowd_specs.len()
+        );
     }
     if !traffic_ok {
-        tracing::warn!("hook: traffic population hooks incomplete; traffic_density stays locked at 1.0");
+        tracing::warn!(
+            "hook: traffic population hooks incomplete ({traffic_placed} of {} placed); traffic_density stays at 1.0",
+            traffic_specs.len()
+        );
     }
     bogdy_hle::population::mark_hooked(crowd_ok, traffic_ok);
     bogdy_hle::population::set_hook_targets(&HOOK_CROWD_CAP, &HOOK_CROWD, &HOOK_TRAFFIC);
 }
 
+#[cfg(test)]
+mod range_allocator_tests {
+    use super::*;
+
+    #[test]
+    fn slot_lock_spans_the_original_call_and_preserves_its_arguments_and_result() {
+        #[derive(Debug, PartialEq)]
+        enum Event {
+            Lock(usize),
+            Ensure(usize, u32, usize),
+            Unlock(usize),
+        }
+        static EVENTS: std::sync::Mutex<Vec<Event>> = std::sync::Mutex::new(Vec::new());
+        extern "system" fn lock(object: usize) {
+            EVENTS.lock().unwrap().push(Event::Lock(object));
+        }
+        extern "system" fn original(this: usize, size: u32, slot: usize) -> usize {
+            EVENTS.lock().unwrap().push(Event::Ensure(this, size, slot));
+            usize::MAX - 1
+        }
+        extern "system" fn unlock(object: usize) {
+            EVENTS.lock().unwrap().push(Event::Unlock(object));
+        }
+
+        let capacity = 5603_u32;
+        let (watermark, head_a, head_b) = (2800_u16, 5601_u16, 5602_u16);
+        let hook = RangeAllocatorHook {
+            object: 0x42,
+            lock,
+            unlock,
+            capacity: std::ptr::addr_of!(capacity) as usize,
+            watermark: std::ptr::addr_of!(watermark) as usize,
+            head_a: std::ptr::addr_of!(head_a) as usize,
+            head_b: std::ptr::addr_of!(head_b) as usize,
+            logged: AtomicBool::new(false),
+        };
+        for size in [u32::MAX, 0] {
+            // SAFETY: the mock functions accept these arguments, and the four
+            // globals above remain live and aligned throughout both calls.
+            let result = unsafe { hook.ensure(original, 11, size, 22) };
+            assert_eq!(result, usize::MAX - 1);
+            assert!(hook.logged.load(Ordering::Relaxed));
+            let events = std::mem::take(&mut *EVENTS.lock().unwrap());
+            assert_eq!(events, [Event::Lock(0x42), Event::Ensure(11, size, 22), Event::Unlock(0x42)]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod backbuffer_budget_tests {
+    use super::{backbuffer_budget_for, backbuffer_target, budget_now};
+    use crate::mods::UltrawideTarget;
+
+    #[test]
+    fn only_listed_sizes_are_budgeted_before_the_title_runs() {
+        // Listed: the environment's size is the run's.
+        assert_eq!(budget_now(Some((1920, 1080)), false), Some((1920, 1080)));
+        assert_eq!(budget_now(Some((3840, 2160)), false), Some((3840, 2160)));
+        // 16:10: waits for the first settings apply, which takes 2560x1440
+        // when the any-resolution patches did not go in.
+        assert_eq!(budget_now(Some((2560, 1600)), false), None);
+        assert_eq!(budget_now(Some((3840, 2400)), false), None);
+        assert_eq!(budget_now(None, false), None);
+        assert_eq!(budget_now(Some((1920, 1080)), true), None);
+        assert_eq!(budget_now(Some((3840, 2160)), true), None);
+    }
+
+    #[test]
+    fn budgets_match_the_title_at_every_listed_output() {
+        // Series X stock (two 4K buffers) and Series S stock (1080p + the UI plane's 4K set).
+        assert_eq!(backbuffer_budget_for(3840, 2160, None), Some(0x0400_0000));
+        assert_eq!(backbuffer_budget_for(1920, 1080, None), Some(0x0520_0000));
+        assert_eq!(backbuffer_budget_for(2560, 1440, None), Some(0x05E0_0000));
+        assert_eq!(backbuffer_budget_for(1664, 936, None), Some(0x04E0_0000));
+        assert_eq!(backbuffer_budget_for(1280, 720, None), Some(0x0480_0000));
+        assert_eq!(backbuffer_budget_for(0, 0, None), None);
+    }
+
+    #[test]
+    fn budgets_at_16_10_hold_the_larger_ui_plane() {
+        // The output's two buffers and the UI plane's two at 3840x2400, or
+        // 3878x2424 (31x19 tiles) with the native-scale pause map adjustment.
+        assert_eq!(backbuffer_budget_for(2560, 1600, None), Some(0x0680_0000));
+        assert_eq!(backbuffer_budget_for(1920, 1200, None), Some(0x05A0_0000));
+        assert_eq!(backbuffer_budget_for(3840, 2400, None), Some(0x0920_0000));
+    }
+
+    #[test]
+    fn only_applied_patches_override_the_title_and_its_dlaa_size() {
+        let title = (2560, 1440);
+        let pending = Some(UltrawideTarget { output: (3440, 1440), ui: (6450, 2700), hosted: true });
+        assert_eq!(backbuffer_target(title, pending, || true), ((3440, 1440), Some((6450, 2700))));
+        assert_eq!(backbuffer_target(title, pending, || false), (title, None));
+        assert_eq!(backbuffer_target(title, None, || panic!("no patcher")), (title, None));
+    }
+
+    #[test]
+    fn budgets_include_the_actual_ultrawide_ui_and_tile_padding() {
+        for (w, h, expected) in [
+            (5120, 2160, 0x0B20_0000), // 5171x2182 UI after the pause map adjustment
+            (5160, 2160, 0x0B40_0000),
+            (3440, 1440, 0x0800_0000),
+            (5120, 1440, 0x0BC0_0000),
+            (2560, 1080, 0x06C0_0000),
+            (2560, 1600, 0x0680_0000),
+        ] {
+            let ui = bogdy_ultrawide::ui_size((w, h));
+            assert_eq!(ui, bogdy_game::settings::ui_plane(w, h));
+            assert_eq!(backbuffer_budget_for(w, h, Some(ui)), Some(expected), "{w}x{h}");
+        }
+        assert_eq!(backbuffer_budget_for(3440, 1440, Some((6450, 2700))), Some(0x0B60_0000));
+        assert_eq!(backbuffer_budget_for(3840, 2160, Some((3840, 2160))), Some(0x0800_0000));
+    }
+
+    #[test]
+    fn the_ui_plane_is_the_size_bogdy_ultrawide_lays_the_ui_out_at() {
+        let def = bogdy_game::settings::SETTINGS
+            .iter()
+            .find(|s| s.key == "resolution")
+            .unwrap();
+        for c in def.choices {
+            let (w, h) = bogdy_game::settings::size_of(c.value);
+            if !bogdy_game::settings::title_lists(w, h) {
+                assert_eq!(
+                    bogdy_game::settings::ui_plane(w, h),
+                    bogdy_ultrawide::ui_size((w, h)),
+                    "{}",
+                    c.text
+                );
+            }
+        }
+    }
+}

@@ -747,11 +747,20 @@ fn asked(most: usize) -> Option<usize> {
         return (most > BUILT).then_some(most);
     };
     match text.trim().parse::<usize>() {
-        Ok(n) if n == BUILT => None,
-        Ok(n) if (BUILT + 1..=most).contains(&n) => Some(n),
-        _ => {
-            tracing::warn!("recording threads: BOGDY_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}");
+        Ok(n) if n <= BUILT => {
+            if n < BUILT {
+                tracing::warn!("recording threads: BOGDY_SUBRENDER_WORKERS={text} is below {BUILT}; clamping to {BUILT}");
+            }
             None
+        }
+        Ok(n) if n > most => {
+            tracing::warn!("recording threads: BOGDY_SUBRENDER_WORKERS={text} exceeds max {most}; clamping to {most}");
+            (most > BUILT).then_some(most)
+        }
+        Ok(n) => Some(n),
+        Err(_) => {
+            tracing::warn!("recording threads: BOGDY_SUBRENDER_WORKERS={text} is not a number ({BUILT} to {most}); using {most}");
+            (most > BUILT).then_some(most)
         }
     }
 }
@@ -764,19 +773,13 @@ fn asked(most: usize) -> Option<usize> {
 pub fn recording_threads(blake3_hex: &str, base: usize) {
     let Some(s) = bogdy_game::hooks::hooks(blake3_hex).and_then(|h| h.subrender) else {
         tracing::warn!("hook: none for this build (recording threads); the title keeps its {BUILT}");
-        bogdy_hle::v12::note("SUBRENDER_WORKERS", format!("{BUILT} (no hook for this build)"));
         return;
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
-    let Some(threads) = asked((BUILT + s.added.len().min(bogdy_loader::MAX_ADDED)).min(8)) else {
-        bogdy_hle::v12::note("SUBRENDER_WORKERS", format!("{BUILT} (the title's own)"));
-        return;
-    };
-    bogdy_hle::v12::note("SUBRENDER_WORKERS", threads.to_string());
+    let Some(threads) = asked((BUILT + s.added.len().min(bogdy_loader::MAX_ADDED)).min(8)) else { return };
     let added = &s.added[..threads - BUILT];
     let Some(tls) = bogdy_loader::title_tls_index() else {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");
-        bogdy_hle::v12::note("SUBRENDER_WORKERS", format!("{BUILT} (TLS index not known)"));
         return;
     };
     let highest = *s.added.iter().max().unwrap_or(&0);

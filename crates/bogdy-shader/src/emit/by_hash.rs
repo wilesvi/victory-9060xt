@@ -11,7 +11,8 @@
 //!   consulted from [`crate::native::NativeProgram::patched_code`], which every translation
 //!   path builds its IR from). What follows – IR, structurisation, lowering – then treats the
 //!   program like any other. The key is the length and FNV-1a of the code, the only bytes
-//!   that path holds.
+//!   that path holds. Code replaced to keep more in LDS than the title's build of the program
+//!   allocates gets its LDS by the same key ([`LDS_BYTES`]).
 //! - Lowering rules ([`Rules`], [`TABLE`]): what the lowering does differently for the
 //!   program ([`rules`], entered in `emit` for every form tried). The key is the first 8
 //!   bytes of the BLAKE3 hash of the container's `DXIL` part (the console code and its stage
@@ -60,8 +61,11 @@ const S_NOP: u32 = 0xBF80_0000;
 
 /// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
 /// order: a program may have several, each a stretch of its own.
-fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
-    let (len, fnv) = (code.len(), code_key(code));
+pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
+    code_rules_for(code.len(), code_key(code))
+}
+
+fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
     CODE.iter()
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
@@ -85,6 +89,22 @@ pub fn code_key(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
     })
+}
+
+/// Shared memory required by replacement code on every host, keyed by the same
+/// (length, FNV-1a) as CODE. The last field is the allocation in bytes.
+const LDS_BYTES: &[(usize, u64, u32)] = include!("by_hash/lds_bytes.rs");
+
+fn lds_rule(len: usize, fnv: u64) -> Option<u32> {
+    LDS_BYTES.iter().find(|e| e.0 == len && e.1 == fnv).map(|e| e.2)
+}
+
+/// Only hash candidates. This runs once per lowering attempt, on the original code.
+pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
+    if !LDS_BYTES.iter().any(|e| e.0 == code.len()) {
+        return cs.lds_bytes();
+    }
+    lds_rule(code.len(), code_key(code)).unwrap_or_else(|| cs.lds_bytes())
 }
 
 /// What is overridden for one program. The default overrides nothing.
@@ -258,65 +278,8 @@ pub(super) fn idle_lds_reads(c: &Container) -> bool {
 }
 
 fn idle_lds_reads_of(h: u64) -> bool {
-    IDLE_LDS_READS.contains(&h) && !(v13_rules() && V14_IDLE_LDS_READS.contains(&h))
+    IDLE_LDS_READS.contains(&h)
 }
-
-/// `BOGDY_V14_SHADER_RULES=0` (V1.4 FINAL, for the V1.3 -> V1.4 heavy-scene
-/// bisect): the rules by hash V1.4 added (ce759e73, bfb586b8: the tiled shadow
-/// variants as lane pairs, shadow masks, deferred fallback, gather and
-/// vbuffer probe walks wave-wide) are left out, so those programs translate
-/// as in V1.3 (8a22fbc). Their cache keys follow ([`rules_for`] reads the same
-/// lookups). Default on: those are correctness fixes; `0` is a bisect aid only.
-fn v13_rules() -> bool {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OFF.get_or_init(|| std::env::var("BOGDY_V14_SHADER_RULES").is_ok_and(|v| v.trim() == "0"))
-}
-
-/// The [`WHOLE`] entries V1.4 added.
-const V14_WHOLE: [u64; 19] = [
-    0xbc76_c37f_9fa3_672b,
-    0x12b0_005a_30bc_18a9,
-    0x65de_113e_23fa_4fdd,
-    0x466e_c41d_3f9d_24c0,
-    0x56f3_bf2d_9388_e5a7,
-    0x31d7_0320_7b51_549a,
-    0x240c_b516_c1af_0bc3,
-    0x1d44_a723_bdeb_bf27,
-    0xb4b0_4272_3270_7598,
-    0xabd7_a221_0689_8c66,
-    0xab54_55fc_6abb_804f,
-    0xd7db_5773_1ada_919b,
-    0x40bc_5fd0_52ac_fdf4,
-    0xf8f7_1293_0c60_6707,
-    0x294e_7cdd_91eb_d1f1,
-    0xb271_1644_ca55_66cc,
-    0x0903_8027_4598_5664,
-    0xa893_b565_f109_94b2,
-    0x55d2_bce9_1ec9_abcc,
-];
-
-/// The [`IDLE_LDS_READS`] entries V1.4 added.
-const V14_IDLE_LDS_READS: [u64; 4] = [
-    0xbc76_c37f_9fa3_672b,
-    0x12b0_005a_30bc_18a9,
-    0x5dc3_b259_8662_2949,
-    0x6f22_5b64_1c5b_0708,
-];
-
-/// The [`STRIPPED_GONE`] entries V1.4 removed (V1.3 had them).
-const V13_STRIPPED_GONE: [u64; 11] = [
-    0xd7db_5773_1ada_919b,
-    0xab54_55fc_6abb_804f,
-    0x31d7_0320_7b51_549a,
-    0x56f3_bf2d_9388_e5a7,
-    0x804b_342c_b4b9_d1e9,
-    0xabd7_a221_0689_8c66,
-    0x1d44_a723_bdeb_bf27,
-    0xb4b0_4272_3270_7598,
-    0x240c_b516_c1af_0bc3,
-    0x466e_c41d_3f9d_24c0,
-    0x65de_113e_23fa_4fdd,
-];
 
 /// Programs that are one console wave per group and keep wave-uniform data in VGPRs: the
 /// lowering asks [`super::alike`] what every lane of the console wave holds alike and which
@@ -381,6 +344,14 @@ const ORDERED_VIEWS: &[u64] = include!("by_hash/ordered_views.rs");
 /// the driver refuses: with the entries.
 const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 
+/// Programs whose scalar buffer reads (`s_buffer_load_dword*`) of a table's SRV at an offset
+/// the code computes must stop at the title's view (`Lower::smem`): each such entry is taken
+/// as a slot alone (`HostShader::slot_views`), so the host binds a raw view with the title's
+/// bounds and D3D12 gives zero past it, as the console's range check does. Elsewhere the
+/// entry may be served from the whole-heap view (`BYTES_IN_HEAP`), which keeps the view's
+/// start but not its end. What the program reads past its view: with the entries.
+const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -400,6 +371,10 @@ pub(super) struct Lowering {
     pub ordered_views: bool,
     /// [`EXCHANGED_ADDS`].
     pub exchanged_adds: bool,
+    /// [`BOUNDED_SCALAR_READS`].
+    pub bounded_scalar_reads: bool,
+    /// Table view containing a scalar unsigned UAV: user-data index and table dword.
+    pub uint_buffer: Option<(u8, u32)>,
 }
 
 /// The lowering details of the program in `c`.
@@ -417,7 +392,26 @@ fn lowering_of(h: u64) -> Lowering {
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
+        bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
+        // The shadow and raster classifiers access packed tile flags through R32_UINT.
+        // On for AMD hosts, off for others (BOGDY_CLASSIFIER_UINT=1 / =0 decides): with it
+        // on the tiled shadows broke on the RTX 5060 (the scene lost most of its shadows),
+        // while AMD builds that draw shaded areas and tiles right run with it on.
+        uint_buffer: (classifier_uint()
+            && matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272))
+            .then_some((4, 480)),
     }
+}
+
+/// Whether the classifiers' packed tile flags are typed R32_UINT
+/// (`BOGDY_CLASSIFIER_UINT`, `1` on, `0` off): unset, on for an AMD host (read at each
+/// call, after the host device says its vendor), see [`lowering_of`].
+fn classifier_uint() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        std::env::var("BOGDY_CLASSIFIER_UINT").ok().map(|v| !matches!(v.trim(), "0" | "off"))
+    });
+    asked.unwrap_or_else(super::host_is_amd)
 }
 
 thread_local! {
@@ -432,6 +426,8 @@ thread_local! {
             own_barriers: None,
             ordered_views: false,
             exchanged_adds: false,
+            bounded_scalar_reads: false,
+            uint_buffer: None,
         }) };
 }
 
@@ -467,13 +463,35 @@ pub(super) fn current_lowering() -> Lowering {
 /// another form with it and stays as it was.
 pub(super) const STRIPPED_GONE: &[u64] = include!("by_hash/stripped_gone.rs");
 
+/// Programs of [`STRIPPED_GONE`] whose stripped forms also leave out the cautious half of the
+/// stall guard (`ir::loops_open`): the tiled shadow programs, which keep skips to it and fall
+/// to the approximate local-waves form with them (5 each in the first three). Their marks already end every loop
+/// of a region for a wave with no lane left. Keyed by hash so that the water program the guard
+/// was written for (CS_TransmissionVolumetrics_Tiled, dark 8 x 8 slabs without it) keeps it.
+pub(super) const LOOPS_OPEN: &[u64] = &[
+    0xd7db57731ada919b, // CS_ShadowRenderTiledCascadesAlphaPPPC
+    0xb4b0427232707598, // CS_ShadowRenderTiledMiscHairPPPC
+    0xabd7a22106898c66, // CS_ShadowRenderTiledMiscHairAlphaPPPC
+    0xf133e35efed2a48a, // CS_ShadowRenderTiledCascadesAlphaCBPPPC
+    0x20b78ee12ecdb57d, // CS_ShadowRenderTiledCascadesCBPPPC
+    0xce79e9eba7ae0348, // CS_ShadowRenderTiledCascadesPPPC
+    0xfa0bd10a35bfef3c, // CS_ShadowRenderTiledMiscAlphaPPPC
+    0x922e1d0ee1e19a85, // CS_ShadowRenderTiledCascadesAlphaCB
+    0xbe6ce5d849d51127, // CS_ShadowRenderTiledCascadesCB
+];
+
+/// Whether the program in `c` is one of [`LOOPS_OPEN`].
+pub(super) fn loops_open(c: &Container) -> bool {
+    LOOPS_OPEN.contains(&hash(c))
+}
+
 /// Whether the program in `c` is one of [`STRIPPED_GONE`].
 pub(super) fn stripped_gone(c: &Container) -> bool {
     stripped_gone_of(hash(c))
 }
 
 fn stripped_gone_of(h: u64) -> bool {
-    STRIPPED_GONE.contains(&h) || (v13_rules() && V13_STRIPPED_GONE.contains(&h))
+    STRIPPED_GONE.contains(&h)
 }
 
 /// The hash `c` is known by, as a number (its 16 hex digits).
@@ -488,9 +506,6 @@ pub(super) fn rule(c: &Container) -> Option<Rule> {
 }
 
 fn rule_of(h: u64) -> Option<Rule> {
-    if v13_rules() && V14_WHOLE.contains(&h) {
-        return None;
-    }
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
 }
 
@@ -512,21 +527,9 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     };
     let h = hash(&c);
     let mut f = Feed(blake3::Hasher::new());
-    let mut any = false;
-    // [`CODE`], by the code of the program `translate` builds from
-    // (`NativeProgram::patched_code`), on this host
-    let program = super::translated_program(&c).ok();
-    for rule in program.iter().flat_map(|p| code_rules(&p.code)) {
-        let Code { len, fnv, from, to, words, every_host } = rule;
-        f.u64(1);
-        f.usize(*len);
-        f.u64(*fnv);
-        f.usize(*from);
-        f.usize(*to);
-        f.list(words, |f, &w| f.u32(w));
-        f.bool(*every_host);
-        any = true;
-    }
+    // Hash the stored code once for both the replacements and their LDS allocation.
+    let mut any = super::translated_program(&c)
+        .is_ok_and(|p| feed_code(&mut f, p.code.len(), code_key(&p.code)));
     // [`TABLE`], by the code's key
     let r = rules(&c);
     if r != Rules::default() {
@@ -556,8 +559,10 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     // the lowering lists
     let l = lowering_of(h);
     if l != Lowering::default() {
-        let Lowering { alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds } =
-            l;
+        let Lowering {
+            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
+            bounded_scalar_reads, uint_buffer,
+        } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
             f.bool(on);
@@ -571,6 +576,16 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         }
         f.bool(ordered_views);
         f.bool(exchanged_adds);
+        if let Some((user_data, dword)) = uint_buffer {
+            f.u64(8);
+            f.u64(u64::from(user_data));
+            f.u32(dword);
+        }
+        // Only when on, so that the digest of every program the list does not name stays
+        // as it was.
+        if bounded_scalar_reads {
+            f.u64(9);
+        }
         any = true;
     }
     if idle_lds_reads_of(h) {
@@ -584,6 +599,28 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
+}
+
+fn feed_code(f: &mut Feed, len: usize, fnv: u64) -> bool {
+    let mut any = false;
+    for rule in code_rules_for(len, fnv) {
+        let Code { len, fnv, from, to, words, every_host } = rule;
+        f.u64(1);
+        f.usize(*len);
+        f.u64(*fnv);
+        f.usize(*from);
+        f.usize(*to);
+        f.list(words, |f, &w| f.u32(w));
+        f.bool(*every_host);
+        any = true;
+    }
+    // [`LDS_BYTES`], by the same code
+    if let Some(bytes) = lds_rule(len, fnv) {
+        f.u64(10);
+        f.u32(bytes);
+        any = true;
+    }
+    any
 }
 
 /// The encoding [`rules_for`] digests: every number as 8 bytes little-endian, a list with its
@@ -634,24 +671,55 @@ impl Feed {
 }
 
 #[cfg(test)]
-mod tests {
+mod reflection_tests;
+
+#[cfg(test)]
+mod loops_open_tests {
     use super::*;
 
-    /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
-    /// twice only the first entry would be read, and a list that names one twice holds a copy
-    /// meant for another program. ([`CODE`] may hold several stretches of one program's code.)
-    /// The tables are grouped by program family, not sorted; lookups and [`rules_for`] do not
-    /// depend on the order.
+    /// The nine tiled shadow programs that leave the cautious stall guard out.
+    const SHADOWS: [u64; 9] = [
+        0xd7db57731ada919b,
+        0xb4b0427232707598,
+        0xabd7a22106898c66,
+        0xf133e35efed2a48a,
+        0x20b78ee12ecdb57d,
+        0xce79e9eba7ae0348,
+        0xfa0bd10a35bfef3c,
+        0x922e1d0ee1e19a85,
+        0xbe6ce5d849d51127,
+    ];
+
+    /// CS_TV_Tiled, the water program the cautious guard was written for.
+    const WATER: u64 = 0x5dc3b25986622949;
+
     #[test]
-    fn should_name_only_entries_of_the_tables_in_the_v13_rule_lists() {
-        assert!(V14_WHOLE.iter().all(|h| WHOLE.iter().any(|e| e.0 == *h)));
-        assert!(V14_IDLE_LDS_READS.iter().all(|h| IDLE_LDS_READS.contains(h)));
-        assert!(V13_STRIPPED_GONE.iter().all(|h| !STRIPPED_GONE.contains(h)));
+    fn the_table_holds_the_nine_shadow_programs_and_nothing_else() {
+        let mut table = LOOPS_OPEN.to_vec();
+        table.sort_unstable();
+        let mut shadows = SHADOWS.to_vec();
+        shadows.sort_unstable();
+        assert_eq!(table, shadows);
+    }
+
+    #[test]
+    fn every_shadow_program_is_also_stripped_gone() {
+        // The table only narrows STRIPPED_GONE: a program outside it never reaches the guard.
+        for h in SHADOWS {
+            assert!(stripped_gone_of(h), "{h:#018x}");
+        }
+    }
+
+    #[test]
+    fn the_water_program_keeps_the_cautious_guard() {
+        // It is stripped like the shadows, so only this table keeps the guard on for it.
+        assert!(stripped_gone_of(WATER));
+        assert!(!LOOPS_OPEN.contains(&WATER));
     }
 
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 12] = [
+        let tables: [(&str, Vec<u64>); 14] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -663,7 +731,9 @@ mod tests {
             ("CHOSEN_SAMPLERS", CHOSEN_SAMPLERS.to_vec()),
             ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
+            ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
+            ("LOOPS_OPEN", LOOPS_OPEN.to_vec()),
         ];
         for (name, table) in tables {
             let mut seen = std::collections::HashSet::new();
@@ -673,6 +743,43 @@ mod tests {
                 .map(|h| format!("{h:016x}"))
                 .collect();
             assert!(twice.is_empty(), "{name} names {twice:?} more than once");
+        }
+    }
+
+    /// The decoration blur's two programs, and no other, read their table's SRV with bounds.
+    #[test]
+    fn bounded_scalar_reads_name_the_decoration_blur_only() {
+        for h in [0xfd67_a8f1_ed9d_bd52, 0x99c7_7b68_6a2d_332c] {
+            let on = Lowering { bounded_scalar_reads: true, ..Lowering::default() };
+            assert_eq!(lowering_of(h), on, "{h:016x}");
+        }
+        assert!(!lowering_of(0xfd67_a8f1_ed9d_bd53).bounded_scalar_reads);
+        assert_eq!(BOUNDED_SCALAR_READS.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod tiled_shadow_tests {
+    use super::stripped_gone_of;
+
+    #[test]
+    fn tiled_shadows_keep_distinct_routes_and_guarded_fallbacks() {
+        let paired = [
+            0xab5455fc6abb804f, 0x31d703207b51549a, 0x1d44a723bdebbf27,
+            0x65de113e23fa4fdd, 0x466ec41d3f9d24c0, 0x56f3bf2d9388e5a7,
+            0x240cb516c1af0bc3, 0xb4b0427232707598, 0xabd7a22106898c66,
+            0xd7db57731ada919b, 0x804b342cb4b9d1e9, // existing MiscCB route
+        ];
+        for h in paired {
+            assert_eq!(super::rule_of(h), Some(super::Rule::LanePairs), "{h:016x}");
+            assert!(stripped_gone_of(h), "missing guarded fallback: {h:016x}");
+        }
+        // The six #432 routes, plus the translated fallback for plain Cascades.
+        for h in [0xf133e35efed2a48a, 0x20b78ee12ecdb57d, 0xce79e9eba7ae0348,
+                  0xfa0bd10a35bfef3c, 0x922e1d0ee1e19a85, 0xbe6ce5d849d51127,
+                  0x191ecaed66eea3b1] {
+            assert_eq!(super::rule_of(h), None, "{h:016x}");
+            assert!(stripped_gone_of(h), "missing guarded form: {h:016x}");
         }
     }
 }

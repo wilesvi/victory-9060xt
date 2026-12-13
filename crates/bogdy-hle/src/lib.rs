@@ -11,60 +11,52 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
-/// Asserts a struct's size and field offsets against the Xbox console ABI.
-#[cfg(test)]
-macro_rules! assert_layout {
-    ($t:ty, $size:expr, { $($field:ident: $offset:expr),* $(,)? }) => {{
-        assert_eq!(::core::mem::size_of::<$t>(), $size, "size of {}", stringify!($t));
-        $(
-            assert_eq!(
-                ::core::mem::offset_of!($t, $field),
-                $offset,
-                "{}.{}",
-                stringify!($t),
-                stringify!($field)
-            );
-        )*
-    }};
-}
-
-pub mod cpureport;
+// VIctory Bogdy V2.1: Discord Rich Presence (VICTORY_DISCORD_PRESENCE).
 pub mod discord;
 pub mod firstperson;
 mod host;
-pub mod population;
-pub mod mousehook;
+pub mod joinwake;
 pub mod modules;
+pub mod mouselook;
+// VIctory Bogdy V2.2: BOGDY_NO_SPEED_DROP.
+pub mod speeddrop;
+// VIctory Bogdy: Bogdy Menu's (F2) hold of the input (apps/bogdy menu_exports).
+pub mod menu_hold;
+
+/// Whether the layer's own settings menu has the input (Bogdy Menu then refuses to open).
+pub fn engine_menu_open() -> bool {
+    modules::gameinput::f10_open()
+}
+pub mod native_actions;
+pub mod population;
 mod registry;
 pub mod rainrange;
-pub mod vehicle;
 pub mod runtime;
-pub mod mapmouse;
-pub mod menu_hold;
 pub mod settings;
+// Ported from upstream v1.3.0 (#3179): rescues the title's spatial audio setup when the
+// default endpoint refuses it, which otherwise leaves the game silent.
+pub mod spatial_fallback;
+pub mod vehicle;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
 pub use bogdy_gpu::bvh;
-pub use bogdy_gpu::device_removed_summary;
 pub use bogdy_gpu::cardmem;
 pub use bogdy_gpu::cardzones;
 pub use bogdy_gpu::dlss;
 pub use bogdy_gpu::dlssfg;
+pub use bogdy_gpu::rr;
 pub use bogdy_gpu::ffx;
 pub use bogdy_gpu::fsr;
+pub use bogdy_gpu::xess;
+pub use bogdy_gpu::xefg;
 pub use bogdy_gpu::sharpen;
 pub use bogdy_gpu::console;
-pub use bogdy_gpu::unsupported;
 pub use bogdy_gpu::copyback;
 pub use bogdy_gpu::descriptor::translate_as_host;
 pub use bogdy_gpu::reflex;
-/// VIctory Bogdy V2.0: the card's real vendor (NVIDIA paths, AMD unchanged).
-pub use bogdy_gpu::vendor;
-pub use bogdy_gpu::{fence::wait_on_address, opt_fence_wait};
-/// V2.1 core W2 (`BOGDY_CORE_WAITS`): waited fence qwords woken by landed writes.
-pub use bogdy_gpu::{core_waits, fence::{stored_wakes, waited_begin, waited_done}};
 pub use bogdy_gpu::antilag;
+pub use bogdy_gpu::nvprofile;
 pub use modules::xmem::alias_pool_pages;
 pub use bogdy_gpu::title_wc_heap;
 pub use bogdy_gpu::wcdemand;
@@ -77,11 +69,12 @@ pub use bogdy_gpu::slotfree;
 pub use bogdy_gpu::tableslots;
 pub use bogdy_gpu::rootsize;
 pub use bogdy_gpu::pager;
-pub use bogdy_gpu::v12;
 pub use bogdy_gpu::pieces;
 pub use bogdy_gpu::streamed;
 pub use bogdy_gpu::tablefill;
 pub use bogdy_gpu::texevents;
+pub use bogdy_gpu::fence::wait_on_address;
+pub use bogdy_gpu::list::thin_drain;
 pub use bogdy_gpu::wcheap;
 
 use bogdy_loader::{ImportResolver, Provenance, Resolution};

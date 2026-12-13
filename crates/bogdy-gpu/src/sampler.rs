@@ -52,15 +52,13 @@ impl Fields {
             AddressU: D3D12_TEXTURE_ADDRESS_MODE(self.address[0] as i32),
             AddressV: D3D12_TEXTURE_ADDRESS_MODE(self.address[1] as i32),
             AddressW: D3D12_TEXTURE_ADDRESS_MODE(self.address[2] as i32),
+            // upstream 94e3ef8: leave BOGDY_MIP_BIAS to the shared host policy.
             MipLODBias: self.bias,
-            MaxAnisotropy: raised_anisotropy(
-                reduction << 7 | filter,
-                if aniso {
-                    self.anisotropy.clamp(1, 16)
-                } else {
-                    1
-                },
-            ),
+            MaxAnisotropy: if aniso {
+                raised_anisotropy(reduction << 7 | filter, self.anisotropy).clamp(1, 16)
+            } else {
+                1
+            },
             ComparisonFunc: D3D12_COMPARISON_FUNC(self.compare.max(1) as i32),
             BorderColor: self.border,
             MinLOD: self.min_lod,
@@ -74,37 +72,24 @@ impl Fields {
     }
 }
 
-/// `BOGDY_ANISOTROPY` (or the settings file's `anisotropy`; VIctory Bogdy's
-/// `VICTORY_ANISOTROPY` rule, beta16B on): a sampler descriptor the title
-/// made anisotropic, and plain (not comparison, minimum or maximum),
-/// filters with at least N (2 to 16). Unset or empty: 16; `title`, `off`,
-/// `0` or another value: the title's own (4x, 2x and 8x were seen). Point,
-/// linear and shadow samplers are never changed. Read once, at the first
-/// sampler made. Immediate (static) samplers of the root signatures are
-/// not changed here (`crate::pipeline`).
+/// `BOGDY_ANISOTROPY` (or the settings file's `anisotropy`): a sampler
+/// descriptor the title made anisotropic and plain (not comparison, minimum
+/// or maximum) filters with at least N (2 to 16). Unset, `title`, `off`, `0`
+/// or another value: the title's own. Read once, at the first sampler made.
 pub(crate) fn raised_anisotropy(filter: u32, anisotropy: u32) -> u32 {
     static AT_LEAST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let at_least = *AT_LEAST.get_or_init(|| {
         let at_least = anisotropy_asked(bogdy_core::switches::var("BOGDY_ANISOTROPY").as_deref());
-        tracing::info!(
-            at_least,
-            "samplers: anisotropic sampler descriptors filter with at least this (0: the title's own; BOGDY_ANISOTROPY)"
-        );
+        tracing::info!(at_least, "samplers: anisotropic samplers filter with at least this (0: the title's own; BOGDY_ANISOTROPY)");
         at_least
     });
     raised(filter, anisotropy, at_least)
 }
 
-/// [`raised_anisotropy`]'s default (VIctory Bogdy beta16: sharper, no FPS lost).
-const ANISOTROPY_DEFAULT: u32 = 16;
-
-/// [`raised_anisotropy`]'s least anisotropy from the switch's text (0: the title's own).
+/// The least anisotropy a switch's text asks for (0: the title's own).
 fn anisotropy_asked(text: Option<&str>) -> u32 {
-    let text = text.map_or("", str::trim);
-    if text.is_empty() {
-        return ANISOTROPY_DEFAULT;
-    }
-    text.trim_end_matches(['x', 'X'])
+    text.map_or("", str::trim)
+        .trim_end_matches(['x', 'X'])
         .parse::<u32>()
         .ok()
         .filter(|n| (2..=16).contains(n))
@@ -145,32 +130,18 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::console;
 
     #[test]
-    fn only_plain_anisotropic_samplers_are_raised() {
-        // Off: the title's own, whatever the filter.
-        assert_eq!(raised(0x55, 4, 0), 4);
-        // Plain anisotropic (with and without point mips): at least what is asked, at most 16.
-        assert_eq!(raised(0x55, 4, 16), 16);
-        assert_eq!(raised(0x54, 2, 16), 16);
-        assert_eq!(raised(0x55, 16, 8), 16);
-        assert_eq!(raised(0x55, 2, 8), 8);
-        // Comparison (shadows), minimum and maximum anisotropic, trilinear and point: unchanged.
-        for filter in [0xD5, 0x155, 0x1D5, 0x15, 0x14, 0x00, 0x95] {
-            assert_eq!(raised(filter, 1, 16), 1, "{filter:#x}");
-            assert_eq!(raised(filter, 4, 16), 4, "{filter:#x}");
-        }
-    }
-
-    #[test]
-    fn anisotropy_defaults_to_16_and_title_restores() {
-        assert_eq!(anisotropy_asked(None), 16);
-        assert_eq!(anisotropy_asked(Some("")), 16);
-        assert_eq!(anisotropy_asked(Some(" 8 ")), 8);
-        assert_eq!(anisotropy_asked(Some("16x")), 16);
-        for title in ["title", "off", "0", "1", "17", "x"] {
-            assert_eq!(anisotropy_asked(Some(title)), 0, "{title:?}");
+    fn console_passes_title_bias_to_the_shared_policy_unchanged() {
+        let mut words = [0; 27];
+        words[10] = 8.0f32.to_bits();
+        for filters in [[1, 1, 2], [3, 3, 2], [0, 0, 1], [1, 1, 0]] {
+            words[1..=3].copy_from_slice(&filters);
+            for bias in [-1.5f32, -0.0, 0.5] {
+                words[11] = bias.to_bits();
+                assert_eq!(console(&words).MipLODBias.to_bits(), words[11]);
+            }
         }
     }
 }

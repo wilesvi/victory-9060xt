@@ -71,7 +71,7 @@ pub fn stage_name(stage: HwStage) -> Option<&'static str> {
 }
 
 /// A resource bound by register, as `PSV0` lists it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 struct Binding {
     /// PSV resource type: 1 sampler, 2 CBV, 3 to 5 SRV (typed, raw,
     /// structured), 6 to 9 UAV (the same, and structured with a counter).
@@ -132,6 +132,27 @@ impl std::fmt::Display for Binding {
     }
 }
 
+/// A replacement filename's 16 lowercase hexadecimal digits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ReplacementHash(u64);
+
+impl ReplacementHash {
+    fn parse(hash: &str) -> Option<Self> {
+        if hash.len() != 16 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return None;
+        }
+        u64::from_str_radix(hash, 16).ok().map(Self)
+    }
+}
+
+impl std::fmt::Display for ReplacementHash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:016x}", self.0)
+    }
+}
+
+type ReplacementKey = (ReplacementHash, &'static str);
+
 /// A usable file of the folder.
 struct File {
     path: PathBuf,
@@ -149,10 +170,55 @@ struct File {
     interface: Option<Interface>,
 }
 
+// #585 (KleynArt): compiling the old flat tiled-shadow shader can exhaust
+// system memory on Blackwell with the 616-620 Windows drivers (#552, #576).
+const SHADOW: ReplacementKey = (ReplacementHash(0x191e_caed_66ee_a3b1), "compute");
+
+// #939 (ly05010419, upstream #5603): only bypass the Blackwell workaround
+// for the known structured -O3 build (DXC 1.8.2502.11, cs_6_6, -Qstrip_reflect).
+// load() validates the container and recalculates this digest. Older packs,
+// custom replacements and other compiler outputs keep the guarded path.
+const STRUCTURED_SHADOW: [u8; 16] = [
+    0x81, 0xe6, 0xd9, 0xbc, 0xb4, 0xe0, 0x88, 0x58, 0x03, 0xea, 0x12, 0x92, 0xe8, 0x74, 0x84, 0xa3,
+];
+
+fn structured_shadow(bytes: &[u8]) -> bool {
+    bytes.len() == 40_636 && bytes[4..20] == STRUCTURED_SHADOW
+}
+
+/// Called with the selected DXGI adapter, before preparation or gameplay workers start.
+pub(crate) fn needs_shadow_od(vendor: u32, wine: bool, name: &str, umd: impl FnOnce() -> Option<u64>) -> bool {
+    if vendor != 0x10de || wine {
+        return false;
+    }
+    let name = name.to_ascii_uppercase();
+    let mut words = name.split_ascii_whitespace();
+    let blackwell = words.clone().any(|word| word == "BLACKWELL")
+        || (!words.clone().any(|word| matches!(word, "ADA" | "QUADRO"))
+            && words.any(|word| word == "RTX")
+            && words.next().is_some_and(|model| {
+                let digits = model.strip_suffix("TI").or_else(|| model.strip_suffix('D')).unwrap_or(model);
+                matches!(digits.as_bytes(), [b'5', b'0', b'1'..=b'9', b'0'..=b'9'])
+            }));
+    if !blackwell {
+        return false;
+    }
+    // DXGI 32.0.16.1692 corresponds to NVIDIA 616.92.
+    umd().is_some_and(|version| {
+        let build = ((version >> 16) & 0xffff) as u32;
+        let revision = (version & 0xffff) as u32;
+        revision < 10_000 && (61600..62100).contains(&((build % 10) * 10_000 + revision))
+    })
+}
+
+struct Replacements {
+    files: HashMap<ReplacementKey, File>,
+    // The folder opens before adapter selection. Only the affected host reads this file.
+    shadow_od: OnceLock<Option<File>>,
+}
+
 /// The usable files of the folder, or why the folder was not read.
-static FOLDER: OnceLock<Result<HashMap<(String, &'static str), File>, String>> = OnceLock::new();
-/// The folder [`FOLDER`] was read from.
-static DIR: OnceLock<PathBuf> = OnceLock::new();
+static FOLDER: OnceLock<Result<Replacements, String>> = OnceLock::new();
 
 /// Programs replaced; files refused (when the folder was read, or at a
 /// program's first use); files whose program does not translate.
@@ -163,7 +229,7 @@ static UNTRANSLATED: AtomicU64 = AtomicU64::new(0);
 static WITHOUT: AtomicU64 = AtomicU64::new(0);
 
 /// The programs whose replacement in use picks structures from the view heap, by hash.
-static HEAP: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static HEAP: std::sync::Mutex<Vec<ReplacementHash>> = std::sync::Mutex::new(Vec::new());
 
 /// What `<hash>.<stage>.interface` declares, one per line (`#` begins a comment):
 /// - `user <index> group-base`: user-data dword `index` is the number of the first thread
@@ -185,28 +251,109 @@ struct Interface {
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
-    files().get(&(hash.to_owned(), stage))
+    let key = (ReplacementHash::parse(hash)?, stage);
+    files().active(key, crate::host::shadow_od())
 }
 
 /// Reads the folder, once. Called at the start of `bogdy run` and
 /// `translate`, before any program is translated; each stops on the error,
 /// which names the folders looked for.
 pub fn open() -> Result<(), String> {
-    FOLDER
-        .get_or_init(|| {
-            folder().and_then(|dir| {
-                let _ = DIR.set(dir.clone());
-                read(&dir)
-            })
-        })
-        .as_ref()
-        .map(|_| ())
-        .map_err(Clone::clone)
+    FOLDER.get_or_init(|| folder().and_then(|dir| read(&dir))).as_ref().map(|_| ()).map_err(Clone::clone)
 }
 
 /// The usable files, read by [`open`] at the start.
-fn files() -> &'static HashMap<(String, &'static str), File> {
+fn files() -> &'static Replacements {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
+}
+
+/// A deterministic digest of every active shader replacement (bytes, `.views`,
+/// and `.interface`), for the pipeline warm manifest (`pipeline::manifest`).
+pub(crate) fn identity() -> [u8; 32] {
+    match FOLDER.get() {
+        Some(Ok(files)) => files.identity(crate::host::shadow_od()),
+        _ => *blake3::hash(b"no shader replacements").as_bytes(),
+    }
+}
+
+impl Replacements {
+    fn needs_sidecar(&self, key: ReplacementKey, guarded: bool) -> bool {
+        key == SHADOW && guarded && self.files.get(&key).is_some_and(|base| !structured_shadow(&base.bytes))
+    }
+
+    /// All lookups (including untranslated programs) and the warm manifest
+    /// must agree. A missing or refused sidecar never falls back to -O3.
+    fn active(&self, key: ReplacementKey, use_od: bool) -> Option<&File> {
+        let base = self.files.get(&key)?;
+        if !self.needs_sidecar(key, use_od) {
+            return Some(base);
+        }
+        self.shadow_od
+            .get_or_init(|| {
+                let path = base.path.parent()?.join("nvidia-od").join(base.path.file_name()?);
+                match load(&path) {
+                    Ok((_, mut od)) if od.bytes != base.bytes => {
+                        od.views.clone_from(&base.views);
+                        od.interface.clone_from(&base.interface);
+                        od.heap = base.heap;
+                        tracing::info!(file = %path.display(), "Blackwell 616-620: using -Od shadow replacement");
+                        Some(od)
+                    }
+                    result => {
+                        let why = result.err().unwrap_or_else(|| "identical to the optimized shader".to_owned());
+                        tracing::warn!(file = %path.display(), %why, "Blackwell 616-620: skipping shadow replacement");
+                        None
+                    }
+                }
+            })
+            .as_ref()
+    }
+
+    fn identity(&self, use_od: bool) -> [u8; 32] {
+        let mut hash = blake3::Hasher::new();
+        let mut keys: Vec<_> = self.files.keys().copied().collect();
+        keys.sort_unstable_by_key(|k| (k.0.0, k.1));
+        hash.update(&(keys.len() as u64).to_le_bytes());
+        for key in keys {
+            let file = self.active(key, use_od);
+            if self.needs_sidecar(key, use_od) {
+                hash.update(b"nvidia-od");
+                hash.update(&[u8::from(file.is_some())]);
+            }
+            let Some(file) = file else { continue };
+            hash.update(&key.0.0.to_le_bytes());
+            hash.update(&(key.1.len() as u64).to_le_bytes());
+            hash.update(key.1.as_bytes());
+            hash.update(&(file.bytes.len() as u64).to_le_bytes());
+            hash.update(&file.bytes);
+            hash.update(&[u8::from(file.heap)]);
+            hash.update(&(file.views.len() as u64).to_le_bytes());
+            for v in &file.views {
+                hash.update(&v.slot.to_le_bytes());
+                hash.update(&v.dword.to_le_bytes());
+                hash.update(&[u8::from(v.positions)]);
+            }
+            match &file.interface {
+                Some(iface) => {
+                    hash.update(&[1]);
+                    hash.update(&[u8::from(iface.group_base.is_some())]);
+                    hash.update(&iface.group_base.unwrap_or(0).to_le_bytes());
+                    hash.update(&[u8::from(iface.strides)]);
+                    hash.update(&(iface.samplers.len() as u64).to_le_bytes());
+                    for (words, cmp) in &iface.samplers {
+                        for w in words {
+                            hash.update(&w.to_le_bytes());
+                        }
+                        hash.update(&[u8::from(*cmp)]);
+                    }
+                }
+                None => {
+                    hash.update(&[0]);
+                }
+            }
+        }
+        *hash.finalize().as_bytes()
+    }
 }
 
 /// The replacements' folder: `BOGDY_SHADER_REPLACE` when set, else the
@@ -219,8 +366,10 @@ fn folder() -> Result<PathBuf, String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("no replacement shaders: the executable's folder is not known ({e})"))?;
     let at = exe.parent().unwrap_or(Path::new("."));
+    // The adapter picker is available before device creation, including offline preparation.
+    let set = if crate::vendor::card_vendor() == Some(crate::vendor::AMD) { "shader-replace-amd" } else { "shader-replace" };
     let looked: Vec<PathBuf> =
-        [Some(at), at.parent().and_then(Path::parent)].into_iter().flatten().map(|d| d.join("shader-replace")).collect();
+        [Some(at), at.parent().and_then(Path::parent)].into_iter().flatten().map(|d| d.join(set)).collect();
     looked.iter().find(|d| d.is_dir()).cloned().ok_or_else(|| {
         let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
         format!(
@@ -230,7 +379,14 @@ fn folder() -> Result<PathBuf, String> {
     })
 }
 
-fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
+include!("retired_shaders.rs");
+
+/// Whether `name` (`<hash>.<stage>.<extension>`) belongs to a retired replacement.
+fn retired(name: &str) -> bool {
+    RETIRED.iter().any(|r| name.strip_prefix(r).is_some_and(|rest| rest.starts_with('.')))
+}
+
+fn read(dir: &Path) -> Result<Replacements, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
     let entries = std::fs::read_dir(dir)
@@ -242,6 +398,10 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
     for path in paths {
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()).filter(|n| retired(n)) {
+            tracing::info!(file = %path.display(), "shader replacement {name} is retired; the translation is used");
+            continue;
+        }
         match load(&path) {
             Ok((key, file)) => {
                 files.insert(key, file);
@@ -312,16 +472,15 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         refused,
         "shader replacements: folder read"
     );
-    Ok(files)
+    Ok(Replacements { files, shadow_od: OnceLock::new() })
 }
 
 /// The (hash, stage name, stage) a file of the folder is for, by its name:
 /// `<16 lower-case hex digits>.<stage><suffix>`.
-fn key(name: &str, suffix: &str) -> Option<(String, &'static str, ShaderKind)> {
-    name.strip_suffix(suffix)
-        .and_then(|stem| stem.split_once('.'))
-        .filter(|(hash, _)| hash.len() == 16 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
-        .and_then(|(hash, stage)| STAGES.iter().find(|s| s.0 == stage).map(|s| (hash.to_owned(), s.0, s.1)))
+fn key(name: &str, suffix: &str) -> Option<(ReplacementHash, &'static str, ShaderKind)> {
+    let (hash, stage) = name.strip_suffix(suffix)?.split_once('.')?;
+    let hash = ReplacementHash::parse(hash)?;
+    STAGES.iter().find(|s| s.0 == stage).map(|s| (hash, s.0, s.1))
 }
 
 /// The structure views a `.views` file declares: one per line, `<k> <root
@@ -424,7 +583,7 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
 
 /// A file of the folder: its key (hash, stage) and contents, or why it is
 /// refused.
-fn load(path: &Path) -> Result<((String, &'static str), File), String> {
+fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let Some((hash, stage, kind)) = key(name, ".dxil") else {
         return Err(
@@ -608,247 +767,10 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
-/// The shadow replacement NVIDIA's 616.00..621.00 drivers run out of memory
-/// compiling (MiniXS `NVIDIA_SHADOW_REPLACE`, upstream issue #249).
-const NVIDIA_OOM_SHADOW: &str = "191ecaed66eea3b1";
-
-/// VIctory Bogdy V2.0: whether [`NVIDIA_OOM_SHADOW`]'s replacement is left
-/// for the translated program: only on an NVIDIA card, on drivers
-/// 616.00..621.00 unless `BOGDY_NVIDIA_SHADOW_REPLACE=1` (`=0` skips it on any
-/// NVIDIA driver). Never on AMD or any other card, nor without a host device
-/// (`crate::vendor::nvidia_driver` is `None` there, and the switch is not read).
-fn skip_nvidia_shadow_now() -> bool {
-    let Some(version) = crate::vendor::nvidia_driver() else {
-        return false;
-    };
-    let skip = skip_nvidia_shadow(version, std::env::var("BOGDY_NVIDIA_SHADOW_REPLACE").ok().as_deref());
-    if skip {
-        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if !SAID.swap(true, Relaxed) {
-            tracing::warn!(
-                hash = NVIDIA_OOM_SHADOW,
-                driver = format_args!("{}.{:02}", version / 100, version % 100),
-                "shader replacement skipped on this NVIDIA driver (its compiler runs out of memory on it); the \
-                 translated program runs (BOGDY_NVIDIA_SHADOW_REPLACE=1 forces the replacement)"
-            );
-        }
-    }
-    skip
-}
-
-/// VIctory Bogdy V2.0: whether the ray-tracing replacements are taken from
-/// their NVIDIA build, every ray traced opaque (`nvidia-opaque\`, built by
-/// `apps/bogdy/build.rs`): their non-opaque candidate walks hang NVIDIA
-/// cards (DXGI_ERROR_DEVICE_HUNG; idea: upstream #3813, verified there on an RTX
-/// 4080). Only with an NVIDIA host device (native Windows), unless
-/// `BOGDY_OPAQUE_RAYS=0`; never on AMD or any other card.
-fn opaque_rays_now() -> bool {
-    static NOW: OnceLock<bool> = OnceLock::new();
-    if crate::vendor::nvidia_driver().is_none() {
-        return false;
-    }
-    *NOW.get_or_init(|| {
-        let on = opaque_rays(true, std::env::var("BOGDY_OPAQUE_RAYS").ok().as_deref());
-        tracing::info!(
-            on,
-            "NVIDIA: ray-tracing replacements traced with opaque rays (BOGDY_OPAQUE_RAYS=0 turns it off)"
-        );
-        on
-    })
-}
-
-/// [`opaque_rays_now`]'s rule: on an NVIDIA card unless switched off.
-fn opaque_rays(nvidia: bool, switch: Option<&str>) -> bool {
-    nvidia && !matches!(switch.map(|s| s.trim().to_ascii_lowercase()).as_deref(), Some("0" | "off"))
-}
-
-/// The NVIDIA builds that load, read once at their first use.
-static OPAQUE: OnceLock<HashMap<(String, &'static str), File>> = OnceLock::new();
-
-/// Program `hash`'s NVIDIA build when it is to run instead of `file`: on an
-/// NVIDIA card, when there is one and it binds exactly what `file` binds.
-fn opaque_build(hash: &str, stage: &str, file: &File) -> Option<&'static File> {
-    if !opaque_rays_now() {
-        return None;
-    }
-    let builds = OPAQUE.get_or_init(|| {
-        let Some(dir) = DIR.get().map(|d| d.join("nvidia-opaque")) else {
-            return HashMap::new();
-        };
-        let mut builds = HashMap::new();
-        let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "dxil"))
-            .collect();
-        paths.sort();
-        for path in paths {
-            match load(&path) {
-                Ok((key, build)) => {
-                    builds.insert(key, build);
-                }
-                Err(why) => tracing::warn!(file = %path.display(), "NVIDIA opaque-ray build refused: {why}"),
-            }
-        }
-        tracing::info!(folder = %dir.display(), builds = builds.len(), "NVIDIA opaque-ray builds read");
-        builds
-    });
-    let build = builds.get(&(hash.to_owned(), STAGES.iter().find(|s| s.0 == stage)?.0))?;
-    if build.bindings != file.bindings {
-        tracing::warn!(hash, stage, "NVIDIA opaque-ray build binds otherwise than its program: not used");
-        return None;
-    }
-    tracing::info!(hash, stage, file = %build.path.display(), "NVIDIA: replacement taken with opaque rays");
-    Some(build)
-}
-/// Largest DXIL (bytes) of the compact structured `-O3` build of [`NVIDIA_OOM_SHADOW`] that
-/// compiles on Blackwell 616..620 drivers without the `ptxas` out-of-memory (larp #5603
-/// 9e7b1c3c: ~41 KB structured against ~173 KB flat); a larger build keeps the skip.
-const STRUCTURED_O3_MAX_BYTES: usize = 80_000;
-
-/// V2.1: whether the NVIDIA-only set (`<replacement folder>\nvidia\<hash>.<stage>.dxil`, builds
-/// of replacements that bind what the main folder's file binds) is used: only with an NVIDIA
-/// host device (native Windows) and `BOGDY_NVIDIA_REPLACE=1`. Off by default; never on AMD or
-/// any other card (`crate::vendor::nvidia_driver` is `None` there and nothing else is read).
-fn nvidia_set_now() -> bool {
-    static NOW: OnceLock<bool> = OnceLock::new();
-    if crate::vendor::nvidia_driver().is_none() {
-        return false;
-    }
-    *NOW.get_or_init(|| {
-        let on = nvidia_set_switch(std::env::var("BOGDY_NVIDIA_REPLACE").ok().as_deref());
-        tracing::info!(on, "NVIDIA: the NVIDIA-only replacement set, shader-replace/nvidia (BOGDY_NVIDIA_REPLACE=1)");
-        on
-    })
-}
-
-/// [`nvidia_set_now`]'s rule for the switch's text: opt-in.
-fn nvidia_set_switch(switch: Option<&str>) -> bool {
-    matches!(switch.map(|s| s.trim().to_ascii_lowercase()).as_deref(), Some("1" | "on" | "true" | "yes"))
-}
-
-/// The NVIDIA-only set's builds, read once at their first use.
-static NVIDIA_SET: OnceLock<HashMap<(String, &'static str), File>> = OnceLock::new();
-
-fn nvidia_set() -> &'static HashMap<(String, &'static str), File> {
-    NVIDIA_SET.get_or_init(|| {
-        let Some(dir) = DIR.get().map(|d| d.join("nvidia")) else {
-            return HashMap::new();
-        };
-        let mut builds = HashMap::new();
-        let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "dxil"))
-            .collect();
-        paths.sort();
-        for path in paths {
-            match load(&path) {
-                Ok((key, build)) => {
-                    builds.insert(key, build);
-                }
-                Err(why) => tracing::warn!(file = %path.display(), "NVIDIA-only replacement refused: {why}"),
-            }
-        }
-        tracing::info!(folder = %dir.display(), builds = builds.len(), "NVIDIA-only replacements read");
-        builds
-    })
-}
-
-/// The NVIDIA-only build for `hash` of `stage` when it is to run instead of `file`'s: there is
-/// one and it binds exactly what the main folder's file binds.
-fn nvidia_set_build(hash: &str, stage: &str, file: &File) -> Option<&'static File> {
-    if !nvidia_set_now() {
-        return None;
-    }
-    let build = nvidia_set().get(&(hash.to_owned(), STAGES.iter().find(|s| s.0 == stage)?.0))?;
-    if build.bindings != file.bindings {
-        tracing::warn!(hash, stage, "NVIDIA-only replacement binds otherwise than the main one: not used");
-        return None;
-    }
-    tracing::info!(hash, stage, file = %build.path.display(), bytes = build.bytes.len(), "NVIDIA: replacement taken from the NVIDIA-only set");
-    Some(build)
-}
-
-/// Whether [`NVIDIA_OOM_SHADOW`] has a compact structured build in the NVIDIA-only set that
-/// binds as the main file does: then the Blackwell-driver skip is not taken (larp #5603).
-fn compact_shadow_ready(hash: &str, stage: &str) -> bool {
-    if !nvidia_set_now() {
-        return false;
-    }
-    let (Some(main), Some(build)) = (file(hash, stage), nvidia_set().get(&(hash.to_owned(), "compute"))) else {
-        return false;
-    };
-    build.bytes.len() <= STRUCTURED_O3_MAX_BYTES && build.bindings == main.bindings
-}
-
-/// [`skip_nvidia_shadow_now`]'s rule for an NVIDIA driver `version`
-/// (hundredths) and the switch's text.
-fn skip_nvidia_shadow(version: u32, switch: Option<&str>) -> bool {
-    match switch.map(str::trim) {
-        Some("1") => false,
-        Some("0") => true,
-        _ => (61600..62100).contains(&version),
-    }
-}
-
-#[cfg(test)]
-mod nvidia_shadow_tests {
-    use super::{nvidia_set_switch, opaque_rays, skip_nvidia_shadow};
-
-    #[test]
-    fn should_use_the_nvidia_only_set_only_when_asked() {
-        assert!(!nvidia_set_switch(None));
-        assert!(!nvidia_set_switch(Some("0")));
-        assert!(!nvidia_set_switch(Some("")));
-        assert!(nvidia_set_switch(Some(" 1 ")));
-        assert!(nvidia_set_switch(Some("ON")));
-    }
-
-    #[test]
-    fn should_never_use_the_nvidia_only_set_without_an_nvidia_host_device() {
-        assert!(!super::nvidia_set_now());
-        assert!(!super::compact_shadow_ready("191ecaed66eea3b1", "compute"));
-    }
-
-    #[test]
-    fn should_trace_opaque_only_on_nvidia_unless_switched_off() {
-        assert!(opaque_rays(true, None));
-        assert!(opaque_rays(true, Some("1")));
-        assert!(!opaque_rays(true, Some(" 0 ")));
-        assert!(!opaque_rays(true, Some("OFF")));
-        assert!(!opaque_rays(false, None));
-        assert!(!opaque_rays(false, Some("1")));
-    }
-
-    #[test]
-    fn should_skip_only_on_the_affected_nvidia_drivers_unless_switched() {
-        assert!(skip_nvidia_shadow(61600, None));
-        assert!(skip_nvidia_shadow(62099, None));
-        assert!(!skip_nvidia_shadow(61599, None));
-        assert!(!skip_nvidia_shadow(62100, None));
-        assert!(!skip_nvidia_shadow(61620, Some("1")));
-        assert!(skip_nvidia_shadow(58000, Some(" 0 ")));
-    }
-
-    #[test]
-    fn should_never_skip_without_an_nvidia_host_device() {
-        // No NVIDIA device made (AMD, tests): the driver version is unknown.
-        assert!(!super::skip_nvidia_shadow_now());
-    }
-}
-
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
-    if stage == "compute" && hash == NVIDIA_OOM_SHADOW && skip_nvidia_shadow_now() && !compact_shadow_ready(hash, stage) {
-        return None;
-    }
     let file = file(hash, stage)?;
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
@@ -880,14 +802,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         return None;
     }
     *host = with;
-    // VIctory Bogdy V2.0: on an NVIDIA card, the build tracing every ray opaque
-    // where there is one (`nvidia-opaque\`); every other card runs the file's.
-    // V2.1 (`BOGDY_NVIDIA_REPLACE=1`, NVIDIA host device only): a build of the NVIDIA-only set
-    // (`nvidia\`) comes first. Switch off, or any other card: `nvidia_set_build` is `None` before
-    // any folder is read and this line does what it did.
-    host.dxil = nvidia_set_build(hash, stage, file)
-        .or_else(|| opaque_build(hash, stage, file))
-        .map_or_else(|| file.bytes.clone(), |b| b.bytes.clone());
+    host.dxil = file.bytes.clone();
     // The replacement's own code says how it reads its views: no place is
     // shown an unsigned twin for it (`crate::halves`).
     host.half_views.clear();
@@ -907,9 +822,10 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     host.lds_meetings = [0; 2];
     REPLACED.fetch_add(1, Relaxed);
     if file.heap {
+        let hash = ReplacementHash::parse(hash).expect("file validated the replacement hash");
         let mut heap = HEAP.lock().unwrap_or_else(|e| e.into_inner());
-        if !heap.iter().any(|h| h == hash) {
-            heap.push(hash.to_owned());
+        if !heap.contains(&hash) {
+            heap.push(hash);
         }
     }
     tracing::info!(
@@ -927,6 +843,11 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         "shader replaced"
     );
     Some(&file.path)
+}
+
+/// Whether the folder has a usable replacement for program `hash` of `stage`.
+pub fn has(hash: &str, stage: &str) -> bool {
+    file(hash, stage).is_some()
 }
 
 /// Program `hash` of `stage` does not translate: said if the folder has a
@@ -1062,7 +983,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
 /// Whether the replacement in use for program `hash` picks structures from
 /// the view heap (its `.views` file's `heap` line).
 pub fn heap_structures(hash: &str) -> bool {
-    HEAP.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|h| h == hash)
+    ReplacementHash::parse(hash).is_some_and(|hash| HEAP.lock().unwrap_or_else(|e| e.into_inner()).contains(&hash))
 }
 
 /// Programs replaced, files refused and files for programs that do not
@@ -1085,4 +1006,169 @@ pub(crate) fn report() {
          from the layout), files refused (when the folder was read or at the program's first use), files for \
          programs that do not translate"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{File, ReplacementHash, Replacements, SHADOW, key, needs_shadow_od, retired};
+    use std::sync::OnceLock;
+
+    #[test]
+    fn shadow_guard_requires_native_blackwell_and_an_affected_driver() {
+        let name = "NVIDIA GeForce RTX 5070 Ti";
+        let umd = |revision: u64| (32u64 << 48) | (16u64 << 16) | revision;
+        for (revision, expected) in [(1599, false), (1600, true), (1692, true), (2099, true), (2100, false)] {
+            assert_eq!(needs_shadow_od(0x10de, false, name, || Some(umd(revision))), expected);
+        }
+        assert!(!needs_shadow_od(0x10de, false, name, || None));
+        assert!(!needs_shadow_od(0x10de, false, name, || Some((15 << 16) | 9144)));
+        assert!(!needs_shadow_od(0x10de, true, name, || panic!("Wine")));
+        assert!(!needs_shadow_od(0x1002, false, name, || panic!("AMD")));
+        for other in ["RTX 4090", "Quadro RTX 5000", "RTX 5000 Ada Generation", "RTX 500", "RTX 50000"] {
+            assert!(!needs_shadow_od(0x10de, false, other, || panic!("{other}")));
+        }
+        for model in ["RTX 5060 Ti", "RTX 5070TI", "RTX 5090 Laptop GPU", "RTX PRO 6000 Blackwell"] {
+            assert!(needs_shadow_od(0x10de, false, model, || Some(umd(1692))));
+        }
+    }
+
+    // Packaging checks file names and digests. Also run both actual files
+    // through the runtime parser and selector for the system in #894.
+    #[test]
+    #[ignore = "requires an unpacked Windows release (BOGDY_SHADER_REPLACE)"]
+    fn packaged_shadow_variant_for_blackwell_616_92() {
+        let dir = std::env::var_os("BOGDY_SHADER_REPLACE").map(std::path::PathBuf::from).unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist/bogdy-win64/shader-replace")
+        });
+        let replacements = super::read(&dir).expect("read packaged shader replacements");
+        let selected = |revision| {
+            let umd = (32u64 << 48) | (16u64 << 16) | revision;
+            needs_shadow_od(0x10de, false, "NVIDIA GeForce RTX 5060 Ti", || Some(umd))
+        };
+        let name = "191ecaed66eea3b1.compute.dxil";
+        let guarded = replacements.active(SHADOW, selected(1692));
+        let normal = replacements.active(SHADOW, selected(2147)).expect("load standard shader");
+        assert_eq!(normal.path, dir.join(name));
+        // Pin both DXC 1.8.2502.11 release fixtures independently of the
+        // selection logic. A stale allowlist must fail the structured case.
+        match normal.bytes.len() {
+            40_636 => {
+                assert_eq!(normal.bytes[4..20], 0x81e6d9bcb4e0885803ea1292e87484a3u128.to_be_bytes());
+                assert_eq!(guarded.expect("structured shader").path, normal.path);
+                assert_eq!(replacements.identity(selected(1692)), replacements.identity(selected(2147)));
+                assert!(replacements.shadow_od.get().is_none());
+            }
+            173_416 => {
+                assert_eq!(normal.bytes[4..20], 0xdb878502998aab18dab0af2f90bd33b4u128.to_be_bytes());
+                // v0.6.3 shipped the flat shader without a sidecar. Exercise
+                // both that layout and the later guarded package.
+                let sidecar = dir.join("nvidia-od").join(name);
+                if sidecar.try_exists().unwrap() {
+                    let guarded = guarded.expect("load distinct legacy sidecar");
+                    assert_eq!(guarded.path, sidecar);
+                    assert_eq!(guarded.bytes.len(), 513_544);
+                    assert_eq!(guarded.bytes[4..20], 0xbf21455fd9183d724ac2c858e484a221u128.to_be_bytes());
+                } else {
+                    assert!(guarded.is_none());
+                }
+                assert_ne!(replacements.identity(selected(1692)), replacements.identity(selected(2147)));
+                check_rejected_shadow_variants(&normal.bytes, name);
+            }
+            size => panic!("unexpected shadow fixture ({size} bytes), verify compiler version"),
+        }
+    }
+
+    fn check_rejected_shadow_variants(legacy: &[u8], name: &str) {
+        let dir = std::env::temp_dir().join(format!("bogdy-shadow-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(dir.join("nvidia-od")).unwrap();
+        std::fs::write(dir.join(name), legacy).unwrap();
+        let mut skipped = None;
+        for bytes in [None, Some(legacy), Some(&b"not DXIL"[..])] {
+            if let Some(data) = bytes {
+                std::fs::write(dir.join("nvidia-od").join(name), data).unwrap();
+            }
+            let files = super::read(&dir).unwrap();
+            assert!(files.active(SHADOW, true).is_none());
+            assert_eq!(files.active(SHADOW, false).unwrap().bytes, legacy);
+            let identity = files.identity(true);
+            assert_ne!(identity, files.identity(false));
+            assert_eq!(*skipped.get_or_insert(identity), identity);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn shadow_lookup_and_manifest_use_only_the_selected_variant() {
+        let file = |byte| File {
+            path: std::env::temp_dir()
+                .join(format!("missing-shadow-{}", std::process::id()))
+                .join("191ecaed66eea3b1.compute.dxil"),
+            bytes: vec![byte],
+            digest_set: false,
+            bindings: vec![],
+            views: vec![],
+            heap: false,
+            interface: None,
+        };
+        let pixel = (SHADOW.0, "pixel");
+        let other = (ReplacementHash(42), "compute");
+        let folder = |base, od: Option<u8>| Replacements {
+            files: [(SHADOW, file(base)), (pixel, file(3)), (other, file(4))].into(),
+            shadow_od: od.map_or_else(OnceLock::new, |byte| OnceLock::from(Some(file(byte)))),
+        };
+        let mut structured = folder(1, None);
+        let base = structured.files.get_mut(&SHADOW).unwrap();
+        base.bytes.resize(40_636, 0);
+        base.bytes[4..20].copy_from_slice(&0x81e6d9bcb4e0885803ea1292e87484a3u128.to_be_bytes());
+        assert!(std::ptr::eq(
+            structured.active(SHADOW, true).unwrap(),
+            structured.active(SHADOW, false).unwrap()
+        ));
+        assert_eq!(structured.identity(true), structured.identity(false));
+        assert!(structured.shadow_od.get().is_none());
+        structured.files.get_mut(&SHADOW).unwrap().bytes[4] ^= 1;
+        assert!(structured.active(SHADOW, true).is_none());
+        assert_ne!(structured.identity(true), structured.identity(false));
+
+        let ready = folder(1, Some(2));
+        let missing = folder(1, None);
+        assert_eq!(ready.active(SHADOW, false).unwrap().bytes, [1]);
+        assert_eq!(ready.active(SHADOW, true).unwrap().bytes, [2]);
+        assert_eq!(ready.active(pixel, true).unwrap().bytes, [3]);
+        assert_eq!(ready.active(other, true).unwrap().bytes, [4]);
+        assert_eq!(missing.active(SHADOW, false).unwrap().bytes, [1]);
+        assert_eq!(ready.identity(false), missing.identity(false));
+        assert!(missing.shadow_od.get().is_none());
+        assert!(missing.active(SHADOW, true).is_none());
+        assert!(matches!(missing.shadow_od.get(), Some(None)));
+        assert_ne!(ready.identity(true), ready.identity(false));
+        assert_ne!(ready.identity(true), missing.identity(true));
+        assert_ne!(missing.identity(true), missing.identity(false));
+        assert_eq!(ready.identity(true), folder(5, Some(2)).identity(true));
+        assert_ne!(ready.identity(true), folder(1, Some(5)).identity(true));
+    }
+
+    #[test]
+    fn retired_replacements_match_whole_names_only() {
+        assert!(retired("adc5c689b0552cc2.mesh.dxil"));
+        assert!(retired("b7a81f5b96f4ca93.mesh.views"));
+        assert!(retired("6697dff15287e544.compute.dxil"));
+        assert!(!retired("6697dff15287e544.pixel.dxil"));
+        assert!(!retired("adc5c689b0552cc2.meshx.dxil"));
+        assert!(!retired("adc5c689b0552cc2.pixel.dxil"));
+        assert!(!retired("0000caed66eea3b1.compute.dxil"));
+    }
+
+    #[test]
+    fn replacement_hash_preserves_the_filename_format() {
+        let (hash, stage, _) = key("0000caed66eea3b1.compute.dxil", ".dxil").unwrap();
+        assert_eq!(hash, ReplacementHash(0x0000_caed_66ee_a3b1));
+        assert_eq!(hash.to_string(), "0000caed66eea3b1");
+        assert_eq!(stage, "compute");
+        for invalid in ["0000CAED66EEA3B1", "0000caed66eea3", "0000caed66eea3bZ"] {
+            assert!(ReplacementHash::parse(invalid).is_none());
+        }
+    }
 }

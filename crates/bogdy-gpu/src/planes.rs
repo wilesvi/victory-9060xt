@@ -10,12 +10,11 @@
 //! it passes is the constant 0, 0, 1, 1) whatever its size, and the
 //! console's display lays them over each other.
 //!
-//! Here the window's back buffer is the screen: every plane is drawn over
-//! all of it, stretched if it is of another size, in the order the title
-//! gives them, the first as it is and each later one blended over what is
-//! there by its alpha. The blend takes the plane's colours as already
-//! weighted by its alpha (one, one minus alpha): that is what blending
-//! interface elements into a cleared target leaves in it.
+//! The window's back buffer has the first plane's resolution. Later planes
+//! are sampled over the full buffer and blended in the order the title
+//! gives them, so a 4K interface scales to a 1080p scene. The interface is
+//! premultiplied by its alpha when drawn into its cleared target, so the
+//! composition uses blend factors one and one minus source alpha.
 //!
 //! Not read in the title: the blend its own one-plane path uses for the
 //! same picture, and the order under an HDR output mode, where `frame_end`
@@ -32,9 +31,9 @@ const SOURCE: &str = r#"
 Texture2D<float4> plane : register(t0);
 SamplerState stretch : register(s0);
 cbuffer Params : register(b0) {
-    float exposure_mul;
     float paper_white_nits;
     uint flags;
+    float exposure_mul;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -46,31 +45,34 @@ Corner corner(uint i : SV_VertexID) {
     c.at = float4(c.uv.x * 2.0 - 1.0, 1.0 - c.uv.y * 2.0, 0.0, 1.0);
     return c;
 }
+float3 linear_to_pq(float3 nits) {
+    float3 y = saturate(nits / 10000.0);
+    float3 p = pow(y, 0.1593017578125);
+    return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
+}
 float3 pq_to_linear(float3 pq) {
     float3 p = pow(max(pq, 0.0), 1.0 / 78.84375);
     float3 num = max(p - 0.8359375, 0.0);
     float3 den = max(18.8515625 - 18.6875 * p, 1e-6);
     return pow(num / den, 1.0 / 0.1593017578125) * 10000.0;
 }
-float3 linear_to_pq(float3 nits) {
-    float3 y = saturate(nits / 10000.0);
-    float3 p = pow(y, 0.1593017578125);
-    return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
-}
 float4 texel(Corner c) : SV_Target {
     float4 col = plane.Sample(stretch, c.uv);
-    // flags & 2: SDR UI plane over HDR10 PQ back buffer
+    // flags & 2: SDR UI plane over HDR10 PQ back buffer (un-premultiply before sRGB->PQ, then re-premultiply)
     if ((flags & 2u) != 0u) {
         float alpha = saturate(col.a);
-        float3 lin709 = pow(saturate(col.rgb / max(alpha, 1e-4)), 2.2);
+        float3 straight = col.rgb / max(alpha, 1e-4);
+        float3 lin709 = pow(saturate(straight), 2.2);
         float3 lin2020 = float3(
             0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
             0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
             0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
         );
         col.rgb = linear_to_pq(lin2020 * paper_white_nits) * alpha;
+        col.a = alpha;
         return col;
     }
+    // The first plane with an exposure offset (`BOGDY_EXPOSURE`).
     if (exposure_mul != 1.0) {
         if ((flags & 1u) != 0u) {
             col.rgb = linear_to_pq(pq_to_linear(col.rgb) * exposure_mul);
@@ -83,34 +85,36 @@ float4 texel(Corner c) : SV_Target {
 }
 "#;
 
-/// Live exposure offset in EV (`BOGDY_EXPOSURE`, -2.0 to +2.0, 0.0 = off), stored as f32 bits.
-static EXPOSURE_EV: AtomicU32 = AtomicU32::new(0);
-
-/// Sets the live exposure offset in EV (clamped to `-2.0..=2.0`, 0.0 = off).
-pub fn ask_exposure(ev: f64) {
-    let clamped = if ev.is_finite() { (ev as f32).clamp(-2.0, 2.0) } else { 0.0 };
-    EXPOSURE_EV.store(clamped.to_bits(), Ordering::Relaxed);
-}
-
-/// Current exposure offset in EV.
+/// The exposure offset in EV (`BOGDY_EXPOSURE` through
+/// `bogdy_core::switches`, the F10 row's value: -2.0 to +2.0, 0 off).
+/// Applied to the first plane, which is then drawn instead of copied.
 pub fn exposure_ev() -> f32 {
-    f32::from_bits(EXPOSURE_EV.load(Ordering::Relaxed))
+    parse_exposure(bogdy_core::switches::var("BOGDY_EXPOSURE").as_deref())
 }
 
-/// Whether a non-zero exposure offset is currently active.
+/// `BOGDY_EXPOSURE`'s text as EV: a number (an optional `ev` suffix),
+/// clamped to -2..=2; anything else 0.
+pub fn parse_exposure(text: Option<&str>) -> f32 {
+    let Some(t) = text else { return 0.0 };
+    let t = t.trim().trim_end_matches(|c: char| c.eq_ignore_ascii_case(&'e') || c.eq_ignore_ascii_case(&'v')).trim();
+    match t.parse::<f32>() {
+        Ok(v) if v.is_finite() => v.clamp(-2.0, 2.0),
+        _ => 0.0,
+    }
+}
+
+/// Whether an exposure offset other than 0 is asked for.
 pub(crate) fn exposure_active() -> bool {
     exposure_ev().abs() > 1e-4
 }
 
-/// Status string for the F10 settings menu.
+/// The F10 row's status: the offset and its factor while one is active.
 pub fn exposure_status() -> String {
     let ev = exposure_ev();
     if ev.abs() <= 1e-4 {
         String::new()
     } else {
-        let sign_ev = format!("{ev:+.2}");
-        let mul = format!("{:.2}", ev.exp2());
-        bogdy_core::i18n::format("status.exposure_active", &[&sign_ev, &mul])
+        format!("Exposure {ev:+.2} EV (x{:.2}).", ev.exp2())
     }
 }
 
@@ -293,107 +297,6 @@ impl Pass {
 /// what `back` holds (`blend`) or in place of it. The draw sets the list's
 /// descriptor heap, root signature, pipeline, target, viewport, scissor
 /// and topology and puts none of them back. False if nothing was drawn.
-/// Computes an aspect-preserving viewport inside `buf` (`[buf_w, buf_h]`) for a window
-/// client size `win` (`[win_w, win_h]`) so DWM's stretch onto 16:10 (`1920x1200`),
-/// 21:9 (`3440x1440`), or 32:9 (`5120x1440`) monitors produces unstretched square pixels
-/// with black letterbox/pillarbox bars (Issue #22). Returns `None` when the aspect ratio
-/// already matches within 1% (all 16:9 monitors) or when `BOGDY_STRETCH=1` is set.
-#[cfg(test)]
-fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<D3D12_VIEWPORT> {
-    aspect_viewport_in(buf, win, buf)
-}
-
-/// As [`aspect_viewport_for`], for a picture of `content`'s aspect in a
-/// buffer of `buf` that the window of `win` shows stretched: the buffer may
-/// have another aspect than the picture (a swap chain sized to the window,
-/// `crate::host`'s `BOGDY_SWAPCHAIN_WINDOW`). The viewport's width over its
-/// height, in buffer pixels, is the picture's aspect undone by the stretch.
-fn aspect_viewport_in(buf: [u32; 2], win: [u32; 2], content: [u32; 2]) -> Option<D3D12_VIEWPORT> {
-    if buf[0] == 0 || buf[1] == 0 || win[0] == 0 || win[1] == 0 || content[0] == 0 || content[1] == 0 {
-        return None;
-    }
-    let buf_ar = buf[0] as f32 / buf[1] as f32;
-    let win_ar = win[0] as f32 / win[1] as f32;
-    let content_ar = content[0] as f32 / content[1] as f32;
-    let need = content_ar * buf_ar / win_ar;
-    if (need - buf_ar).abs() / buf_ar < 0.01 {
-        return None;
-    }
-    let (bw, bh) = (buf[0] as f32, buf[1] as f32);
-    let (x, y, w, h) = if need > buf_ar {
-        // Taller monitor (e.g. 1920x1200 16:10): letterbox top & bottom.
-        let h = bw / need;
-        (0.0, (bh - h) * 0.5, bw, h)
-    } else {
-        // Wider monitor (e.g. 3440x1440 21:9, 5120x1440 32:9): pillarbox left & right.
-        let w = bh * need;
-        ((bw - w) * 0.5, 0.0, w, bh)
-    };
-    Some(D3D12_VIEWPORT {
-        TopLeftX: x,
-        TopLeftY: y,
-        Width: w,
-        Height: h,
-        MinDepth: 0.0,
-        MaxDepth: 1.0,
-    })
-}
-
-pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
-    static STRETCH: OnceLock<bool> = OnceLock::new();
-    if *STRETCH.get_or_init(|| std::env::var("BOGDY_STRETCH").is_ok_and(|v| v.trim() == "1")) {
-        return None;
-    }
-    let win = crate::host::shown_client_size()?;
-    let content = match CONTENT.load(Ordering::Relaxed) {
-        0 => buf,
-        v => [(v >> 32) as u32, v as u32],
-    };
-    aspect_viewport_in(buf, win, content)
-}
-
-/// The size of the title's picture as presented (its first plane), whose
-/// aspect the window shows: set at each present (`crate::host`); 0 until then,
-/// when the buffer's own aspect is taken. A plane laid over it with another
-/// aspect is shown at its own, centred in it ([`fit_plane`]).
-static CONTENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// The title presents a picture of `size` (its first plane).
-pub(crate) fn set_content(size: [u32; 2]) {
-    CONTENT.store((u64::from(size[0]) << 32) | u64::from(size[1]), Ordering::Relaxed);
-}
-
-/// The part of `vp`, where the picture is shown at its own aspect
-/// (`CONTENT`'s), in which a plane of `plane`'s size is shown at its own:
-/// centred, the whole height (a narrower plane, as the title's 16:9 UI over
-/// a 21:9 picture) or the whole width (a wider one). `vp` itself if the two
-/// aspects are within 1% of each other or either is unknown.
-pub(crate) fn fit_plane(vp: D3D12_VIEWPORT, plane: [u32; 2]) -> D3D12_VIEWPORT {
-    let content = match CONTENT.load(Ordering::Relaxed) {
-        0 => return vp,
-        v => [(v >> 32) as u32, v as u32],
-    };
-    fit_plane_in(vp, content, plane)
-}
-
-fn fit_plane_in(vp: D3D12_VIEWPORT, content: [u32; 2], plane: [u32; 2]) -> D3D12_VIEWPORT {
-    if content.contains(&0) || plane.contains(&0) {
-        return vp;
-    }
-    let content_ar = content[0] as f32 / content[1] as f32;
-    let plane_ar = plane[0] as f32 / plane[1] as f32;
-    if (plane_ar - content_ar).abs() / content_ar < 0.01 {
-        return vp;
-    }
-    if plane_ar < content_ar {
-        let w = vp.Width * plane_ar / content_ar;
-        D3D12_VIEWPORT { TopLeftX: vp.TopLeftX + (vp.Width - w) * 0.5, Width: w, ..vp }
-    } else {
-        let h = vp.Height * content_ar / plane_ar;
-        D3D12_VIEWPORT { TopLeftY: vp.TopLeftY + (vp.Height - h) * 0.5, Height: h, ..vp }
-    }
-}
-
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
@@ -405,15 +308,12 @@ pub(crate) fn record(
     blend: bool,
 ) -> bool {
     let target = host.rtv(0, Some(back), None);
-    record_to(host, list, target, size, format, plane, viewed, blend, aspect_viewport(size))
+    record_to(host, list, target, size, format, plane, viewed, blend)
 }
 
-/// As [`record`], into a render target view the caller made of the back
-/// buffer and with the scene's viewport the caller took (`None`: the whole
-/// output): for a list of another thread's (AMD's swap chain's present
-/// callback, `crate::fsrfg`), which must not share the host's views and
-/// draws with the viewport of the frame it was prepared with, not the one of
-/// the moment (iceboerg00/larp-amd a4d98c24, GPL-3.0).
+/// As [`record`], into the render target view `target` (of a heap of the
+/// caller's: AMD's frame generation swap chain records from its own thread,
+/// which must not share the host's views).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_to(
     host: &crate::host::Host,
@@ -424,7 +324,6 @@ pub(crate) fn record_to(
     plane: &ID3D12Resource,
     viewed: DXGI_FORMAT,
     blend: bool,
-    viewport: Option<D3D12_VIEWPORT>,
 ) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
@@ -449,35 +348,19 @@ pub(crate) fn record_to(
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
         let hdr = crate::hdr::hdr_active();
+        let flags: u32 = if hdr && blend { 2 } else if hdr { 1 } else { 0 };
         let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
-        let paper_white = crate::hdr::paper_white();
-        let flags: u32 = if hdr && blend {
-            2
-        } else if hdr {
-            1
-        } else {
-            0
-        };
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
+        let constants = [crate::hdr::paper_white().to_bits(), flags, exposure_mul.to_bits()];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
-        let mut vp = viewport.unwrap_or(D3D12_VIEWPORT {
+        list.OMSetRenderTargets(1, Some(&target), false, None);
+        list.RSSetViewports(&[D3D12_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
             Width: size[0] as f32,
             Height: size[1] as f32,
             MinDepth: 0.0,
             MaxDepth: 1.0,
-        });
-        if blend {
-            // A plane laid over the picture: at its own aspect.
-            let of = plane.GetDesc();
-            vp = fit_plane(vp, [of.Width as u32, of.Height]);
-        }
-        if !blend && viewport.is_some() {
-            list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
-        }
-        list.OMSetRenderTargets(1, Some(&target), false, None);
-        list.RSSetViewports(&[vp]);
+        }]);
         list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
         list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
         list.DrawInstanced(3, 1, 0, 0);
@@ -487,54 +370,14 @@ pub(crate) fn record_to(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::parse_exposure;
 
     #[test]
-    fn a_16_9_plane_over_a_21_9_picture_is_centred_at_its_own_aspect() {
-        let whole = D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: 3440.0, Height: 1440.0, MinDepth: 0.0, MaxDepth: 1.0 };
-        let ui = fit_plane_in(whole, [3440, 1440], [3840, 2160]);
-        assert!((ui.Width - 2560.0).abs() < 0.5 && (ui.TopLeftX - 440.0).abs() < 0.5);
-        assert_eq!((ui.TopLeftY, ui.Height), (0.0, 1440.0));
-        // The same aspect: the whole picture.
-        let same = fit_plane_in(whole, [3840, 2160], [3840, 2160]);
-        assert_eq!((same.TopLeftX, same.Width), (0.0, 3440.0));
-        // A 32:9 picture letterboxed in a 21:9 buffer: the UI keeps the picture's height.
-        let lb = D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 236.25, Width: 3440.0, Height: 967.5, MinDepth: 0.0, MaxDepth: 1.0 };
-        let ui = fit_plane_in(lb, [5120, 1440], [3840, 2160]);
-        assert!((ui.Height - 967.5).abs() < 0.5 && (ui.Width - 1720.0).abs() < 0.5 && (ui.TopLeftX - 860.0).abs() < 0.5);
-        // A wider plane over a 16:9 picture: the whole width, centred vertically.
-        let w169 = D3D12_VIEWPORT { Width: 3840.0, Height: 2160.0, ..whole };
-        let wide = fit_plane_in(w169, [3840, 2160], [3440, 1440]);
-        assert!((wide.Width - 3840.0).abs() < 0.5 && (wide.Height - 1607.4).abs() < 0.5);
-    }
-
-    #[test]
-    fn aspect_viewport_matches_16_9_and_letterboxes_16_10_and_21_9() {
-        assert!(aspect_viewport_for([3840, 2160], [1920, 1080]).is_none());
-        assert!(aspect_viewport_for([3840, 2160], [2560, 1440]).is_none());
-        // 1920x1200 (16:10): letterboxed vertically so displayed image is 1920x1080
-        let vp = aspect_viewport_for([3840, 2160], [1920, 1200]).unwrap();
-        assert_eq!(vp.TopLeftX, 0.0);
-        assert!((vp.Height - 1944.0).abs() < 0.5);
-        assert!((vp.TopLeftY - 108.0).abs() < 0.5);
-        // 3440x1440 (21:9): pillarboxed horizontally so displayed image is 2560x1440
-        let uw = aspect_viewport_for([3840, 2160], [3440, 1440]).unwrap();
-        assert_eq!(uw.TopLeftY, 0.0);
-        assert!((uw.Width - 2857.67).abs() < 1.0);
-    }
-
-    #[test]
-    fn should_box_the_picture_when_the_buffer_has_the_windows_size() {
-        // A 16:9 picture in a swap chain of the window's size: no stretch.
-        assert!(aspect_viewport_in([2560, 1440], [2560, 1440], [3840, 2160]).is_none());
-        // 21:9 window and buffer: pillarboxed to 2560x1440 in the middle.
-        let uw = aspect_viewport_in([3440, 1440], [3440, 1440], [3840, 2160]).unwrap();
-        assert_eq!(uw.TopLeftY, 0.0);
-        assert!((uw.Width - 2560.0).abs() < 1.0);
-        assert!((uw.TopLeftX - 440.0).abs() < 1.0);
-        // 16:10 window and buffer: letterboxed to 1920x1080.
-        let tall = aspect_viewport_in([1920, 1200], [1920, 1200], [2560, 1440]).unwrap();
-        assert!((tall.Height - 1080.0).abs() < 1.0);
-        assert!((tall.TopLeftY - 60.0).abs() < 1.0);
+    fn should_clamp_and_parse_exposure_when_given_text() {
+        assert_eq!(parse_exposure(None), 0.0);
+        assert_eq!(parse_exposure(Some("0.5")), 0.5);
+        assert_eq!(parse_exposure(Some("-1.0 EV")), -1.0);
+        assert_eq!(parse_exposure(Some("+9")), 2.0);
+        assert_eq!(parse_exposure(Some("off")), 0.0);
     }
 }

@@ -227,8 +227,10 @@ pub fn nvidia_arch() -> Option<NvArch> {
 /// The NVIDIA driver's version (hundredths: 616.20 is 61620) of the host
 /// device's card, set when the device is made on an NVIDIA card under
 /// Windows; never set on any other card.
+#[allow(dead_code)] // VIctory Bogdy: ported from V2.1, not wired on the upstream base yet
 static NVIDIA_DRIVER: OnceLock<u32> = OnceLock::new();
 
+#[allow(dead_code)] // VIctory Bogdy: ported from V2.1, not wired on the upstream base yet
 pub(crate) fn nvidia_driver_found(version: u32) {
     let _ = NVIDIA_DRIVER.set(version);
 }
@@ -236,12 +238,14 @@ pub(crate) fn nvidia_driver_found(version: u32) {
 /// V2.1: the default of a change that is on for every card but NVIDIA's: the card is not
 /// NVIDIA's (AMD, Intel, unknown). NVIDIA keeps V2.0's behaviour until a tester's log says the
 /// change helps there; the change's own switch (`=1`) still turns it on.
+#[allow(dead_code)] // VIctory Bogdy: ported from V2.1, not wired on the upstream base yet
 pub(crate) fn not_nvidia() -> bool {
     card_vendor() != Some(NVIDIA)
 }
 
 /// [`NVIDIA_DRIVER`]: `None` until an NVIDIA host device is made, and on
 /// every other card.
+#[allow(dead_code)] // VIctory Bogdy: ported from V2.1, not wired on the upstream base yet
 pub(crate) fn nvidia_driver() -> Option<u32> {
     NVIDIA_DRIVER.get().copied()
 }
@@ -266,6 +270,12 @@ pub fn card() -> Option<Card> {
 /// and where no card is known: everything gated on it stays as before there.
 pub fn is_nvidia() -> bool {
     card_vendor() == Some(NVIDIA)
+}
+
+/// The game runs on an AMD card ([`card_vendor`]): the F10 menu shows the
+/// AMD-only rows (FSR version, FSR HUD-less, Anti-Lag 2) only then.
+pub fn is_amd() -> bool {
+    card_vendor() == Some(AMD)
 }
 
 /// `BOGDY_GPU_VENDOR=AMD|NVIDIA|INTEL`: the vendor whose card the adapter

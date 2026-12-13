@@ -5,7 +5,9 @@
 //! (`bogdy_shader::emit::rules_for`), so a changed translator never serves
 //! an old translation, one that did not change keeps its translations
 //! through a rebuild, and a rule by hash edited, added or removed translates
-//! again only the programs it applies to. Entries go through
+//! again only the programs it applies to. The screen effects the screen effect
+//! options leave out of a program are part of its key too, and only of the
+//! keys of the programs they change ([`postfx_key`]). Entries go through
 //! `bogdy-pipeline`'s content-addressed cache, which writes them
 //! atomically; an entry that does not read back is translated again.
 //!
@@ -18,7 +20,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use bogdy_pipeline::{Cache, Converter};
-use bogdy_shader::emit::{HostShader, StaticSampler, UserData};
+use bogdy_shader::emit::{HostShader, StaticSampler, Strips, UserData};
 use bogdy_shader::resource::RootIndexedView;
 use bogdy_shader::{HwStage, RootType};
 
@@ -41,24 +43,159 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
+/// Probes the host D3D12 device so view-heap limits and host wave width
+/// match `bogdy run` before offline cache warming (`prepare-shaders`).
+pub fn prepare_host_for_cache() {
+    let _ = crate::host::offline_host();
+    crate::descriptor::host::probe_view_limit();
+}
+
+/// Offline pipeline compilation must use the same adapter and translation
+/// settings as gameplay, including on hybrid laptops. WARP remains an
+/// explicit option for offline validation only.
+pub fn pipeline_host() -> Result<bogdy_shader::emit::host::Host, String> {
+    if std::env::var_os("BOGDY_WARP").is_some_and(|v| v == "1") {
+        return bogdy_shader::emit::host::Host::new();
+    }
+    let host = crate::host::offline_host().ok_or("no compatible D3D12 hardware adapter")?;
+    crate::descriptor::host::probe_view_limit();
+    // SAFETY: the offline creator synchronously submits the supplied
+    // descriptor to its own device, just like the runtime creator.
+    Ok(unsafe {
+        bogdy_shader::emit::host::Host::with_creator(
+            host.device.clone(),
+            crate::pipeline::host::compiler_guard::offline,
+        )
+    })
+}
+
+/// Translates `container` through the disk shader cache using the exact same
+/// cache key as `bogdy run`.
+pub fn warm_container(container: &[u8]) -> Result<HostShader, String> {
+    host_shader(container)
+}
+
+/// Shaders found in the disk cache and newly translated during this process.
+pub fn stats() -> (u64, u64) {
+    counts()
+}
+
 /// What identifies this translator: the BLAKE3 of its sources
 /// (`bogdy_shader::sources`: the rules by hash are not among them, each
 /// program's key takes its own, [`cached`]), of this file (the entries' encoding), of
 /// the package version, and of the translation settings it runs with (the loop limit, the view heap's null slot and the
 /// end of the title's slots there, the clean-up passes, and every
 /// `BOGDY_` switch a translation reads, `bogdy_shader::SWITCHES`).
+/// Feeds a Rust source file into `hash` with comments (`//...`, `/*...*/`) and
+/// inconsequential whitespace stripped so comment-only edits never invalidate
+/// the translated shader cache.
+fn hash_source_normalized(hash: &mut blake3::Hasher, source: &str) {
+    let bytes = source.as_bytes();
+    let mut norm = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut in_str = false;
+    let mut in_char = false;
+    let mut block_depth = 0usize;
+    let mut last_ws = true;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if block_depth > 0 {
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+            } else if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                i += 2;
+                if block_depth == 0 && !last_ws {
+                    norm.push(b' ');
+                    last_ws = true;
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_str {
+            norm.push(b);
+            if b == b'\\' && i + 1 < bytes.len() {
+                norm.push(bytes[i + 1]);
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            last_ws = false;
+            i += 1;
+            continue;
+        }
+        if in_char {
+            norm.push(b);
+            if b == b'\\' && i + 1 < bytes.len() {
+                norm.push(bytes[i + 1]);
+                i += 2;
+                continue;
+            }
+            if b == b'\'' {
+                in_char = false;
+            }
+            last_ws = false;
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            if !last_ws {
+                norm.push(b' ');
+                last_ws = true;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+        } else if b == b'\'' && i + 2 < bytes.len() && (bytes[i + 1] == b'\\' || bytes[i + 2] == b'\'') {
+            in_char = true;
+        }
+        norm.push(b);
+        last_ws = false;
+        i += 1;
+    }
+    while norm.last() == Some(&b' ') {
+        norm.pop();
+    }
+    hash.update(&(norm.len() as u64).to_le_bytes());
+    hash.update(&norm);
+}
+
+// Shared by the translation cache and the warm pipeline manifest.
+// Include the *effective* kill policy, which varies by Radeon generation
+// even when the environment is identical (upstream 48f5910).
+pub(crate) fn hash_amd_settings(hash: &mut blake3::Hasher) {
+    if bogdy_shader::emit::host_is_amd() {
+        hash.update(b"amd");
+        if let Some(value) = bogdy_shader::emit::kills_go_on_key() {
+            hash.update(b"BOGDY_KILLS_GO_ON=");
+            hash.update(value.as_bytes());
+            hash.update(&[0]);
+        }
+    }
+}
+
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
-        let own = [include_str!("shader_cache.rs")];
-        build_key(bogdy_shader::sources().iter().copied().chain(own))
-    })
-}
-
-/// [`build`]'s key, from `sources` (the translator's sources and this file) and the
-/// translation settings as they stand now.
-fn build_key<'a>(sources: impl IntoIterator<Item = &'a str>) -> [u8; 32] {
-    {
         let limit = bogdy_shader::emit::loop_limit();
         if limit != bogdy_shader::emit::DEFAULT_LOOP_LIMIT {
             tracing::info!(
@@ -67,11 +204,9 @@ fn build_key<'a>(sources: impl IntoIterator<Item = &'a str>) -> [u8; 32] {
             );
         }
         let mut hash = blake3::Hasher::new();
-        for source in sources {
-            hash.update(&(source.len() as u64).to_le_bytes());
-            hash.update(source.as_bytes());
+        for source in bogdy_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
+            hash_source_normalized(&mut hash, source);
         }
-        hash.update(env!("CARGO_PKG_VERSION").as_bytes());
         hash.update(&limit.to_le_bytes());
         // So are the view heap's null slot (it differs by host GPU) and the
         // null slot that ends the title's slots there (it follows from the
@@ -81,30 +216,17 @@ fn build_key<'a>(sources: impl IntoIterator<Item = &'a str>) -> [u8; 32] {
         hash.update(&bogdy_shader::emit::view_heap_limit().to_le_bytes());
         hash.update(&bogdy_shader::emit::view_title_limit().to_le_bytes());
         // And whether the host runs waves of 32 (wave64 programs are made
-        // for them then) and whether AMD BVH atomic fences are active.
-        hash.update(&[
-            u8::from(bogdy_shader::emit::host_uses_wave32()),
-            u8::from(bogdy_shader::emit::bvh_fences_enabled()),
-            u8::from(bogdy_shader::emit::access_clamp_enabled()),
-            u8::from(bogdy_shader::emit::heap_first_lane()),
-            u8::from(bogdy_shader::emit::quad_live_on()),
-        ]);
-        // Salt: the first-lane heap read became pixel-only (build4); compute
-        // translations cached with it on must never be served again.
-        hash.update(b"heap-first-lane:pixel-only:v2");
-        // Salt: BOGDY_VEC_SBUFFER became on when unset; translations cached
-        // unset before read one dword a load.
-        hash.update(b"vec-sbuffer:default-on");
-        hash.update(b"native-f16:math-rne-default-on:minmax:rtz");
-        hash.update(&[u8::from(bogdy_shader::emit::hair_wave64_on())]);
-        // BOGDY_SPLIT_WAVE64 is in SWITCHES below, but whether it applies also
-        // follows from the card's widest wave (not an env var).
-        hash.update(&[u8::from(bogdy_shader::emit::split_wave64_on())]);
-        // And the programs whose heap indices are marked non-uniform: their default
-        // list depends on the host (RDNA 2), not only on BOGDY_HEAP_NONUNIFORM.
-        for program in bogdy_shader::emit::heap_nonuniform_programs() {
-            hash.update(&program.to_le_bytes());
-        }
+        // for them then) plus its reported max wave size for wave-bound folds:
+        // known once the host is made, as it is now.
+        hash.update(&[u8::from(bogdy_shader::emit::host_uses_wave32())]);
+        hash.update(&bogdy_shader::emit::host_max_wave().to_le_bytes());
+        hash.update(&bogdy_shader::emit::host_float_bits().to_le_bytes());
+        hash_amd_settings(&mut hash);
+        // And whether the host is NVIDIA's, whose graphics stages read user
+        // data at rows the driver cannot know (`bogdy_shader::emit::USER_ZERO`).
+        hash.update(&[u8::from(bogdy_shader::emit::host_nvidia())]);
+        // Defaults differ by adapter and Wine even with an empty environment.
+        hash.update(&[u8::from(bogdy_shader::emit::loop_exit()), u8::from(bogdy_shader::emit::join_edges())]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
@@ -118,28 +240,14 @@ fn build_key<'a>(sources: impl IntoIterator<Item = &'a str>) -> [u8; 32] {
         }
         // And which clean-up passes ran over the translated code.
         hash.update(&bogdy_shader::emit::shader_opt().to_le_bytes());
-        // V2.1 vendor gate: the switches that are on by default on AMD only (f16 math, f16 RNE,
-        // limit exits, vector s_buffer, split wave 64, skip procedural) are part of a translation
-        // made for any other host, whatever the environment says. Never hashed on AMD: its key
-        // is the one it had before the gate (`amd_key_settings_part_is_unchanged`).
-        if !bogdy_shader::emit::host_amd_now() {
-            hash.update(b"vendor-gate:not-amd:v1");
-            for on in bogdy_shader::emit::vendor_gated_switches() {
-                hash.update(&[u8::from(on)]);
-            }
-        }
         *hash.finalize().as_bytes()
-    }
+    })
 }
 
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| {
-        let shader = bogdy_shader::emit::translate(c);
-        note_promoted_wave64();
-        shader.map_err(|e| e.to_string())
-    };
+    let translate = |c: &[u8]| bogdy_shader::emit::translate(c).map_err(|e| e.to_string());
     translation(container, "shader.dxil", translate)
 }
 
@@ -147,23 +255,8 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 /// (`bogdy_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| {
-        let shader = bogdy_shader::emit::translate_quad_masked(c);
-        note_promoted_wave64();
-        shader.map_err(|e| e.to_string())
-    };
+    let translate = |c: &[u8]| bogdy_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
     translation(container, "shader-quad-mask.dxil", translate)
-}
-
-/// Logs a translation just made on this thread that `BOGDY_SPLIT_WAVE64` kept in the
-/// card's native waves of 64 (`bogdy_shader::emit::take_promoted_wave64`).
-fn note_promoted_wave64() {
-    if let Some(hash) = bogdy_shader::emit::take_promoted_wave64() {
-        tracing::debug!(
-            hash = format_args!("{hash:016x}"),
-            "BOGDY_SPLIT_WAVE64: split-wave compute program translated for native waves of 64"
-        );
-    }
 }
 
 fn translation(
@@ -171,18 +264,166 @@ fn translation(
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    match CACHE.get() {
+    // The screen effects left out of this program ([`postfx_strips`]): set around the
+    // translation itself, so every way to it (a cache miss, the retry of an entry that does
+    // not read back, no cache) on whatever thread asks for it (a pipeline worker, the prewarm
+    // of earlier runs' pipelines, a title thread) translates with them; and part of the key
+    // of this program's entry alone ([`postfx_key`]).
+    let strips = postfx_strips(container);
+    let translate = |c: &[u8]| bogdy_shader::emit::with_postfx_strips(strips, || translate(c));
+    let out = match CACHE.get() {
         Some(cache) => cached(
             cache,
             id,
             build(),
             bogdy_shader::emit::host_uses_wave32(),
             bogdy_shader::emit::differs_by_diagnostics(container),
-            &bogdy_shader::emit::rules_for(container),
+            &postfx_key(bogdy_shader::emit::rules_for(container), strips),
             container,
             translate,
         ),
         None => translate(container),
+    };
+    if strips.any() {
+        stripped(container, id, strips, &out);
+    }
+    out
+}
+
+/// Whether each screen effect is kept, as the settings asked ([`ask_depth_of_field`],
+/// [`ask_vignette`], [`ask_dark_edges`], [`ask_heat_haze`]); kept unless asked otherwise.
+static KEEP_DEPTH_OF_FIELD: AtomicBool = AtomicBool::new(true);
+static KEEP_VIGNETTE: AtomicBool = AtomicBool::new(true);
+static KEEP_DARK_EDGES: AtomicBool = AtomicBool::new(true);
+static KEEP_HEAT_HAZE: AtomicBool = AtomicBool::new(true);
+
+/// The screen effects left out, as they were asked at the first translation ([`postfx_asked`]).
+static ASKED: OnceLock<Strips> = OnceLock::new();
+
+/// Keeps the title's depth of field (`kept`) or leaves it out of the programs that work out a
+/// circle of confusion (the `F10` `depth_of_field` row, `BOGDY_DEPTH_OF_FIELD`). Given by
+/// `bogdy_hle::settings` when it loads, before the title runs: read once, at the first
+/// translation, so a later ask changes nothing until the next start.
+pub fn ask_depth_of_field(kept: bool) {
+    ask(&KEEP_DEPTH_OF_FIELD, kept, "depth_of_field", |s| s.dof);
+}
+
+/// Keeps the vignette of the title's final composite (`kept`) or leaves it out (the `F10`
+/// `vignette` row, `BOGDY_VIGNETTE`); as [`ask_depth_of_field`].
+pub fn ask_vignette(kept: bool) {
+    ask(&KEEP_VIGNETTE, kept, "vignette", |s| s.vignette);
+}
+
+/// Keeps the screen gradient behind the dark screen edges (`kept`) or leaves it out of the
+/// composite and of the local-exposure grid together (the `F10` `dark_edges` row,
+/// `BOGDY_DARK_EDGES`); as [`ask_depth_of_field`].
+pub fn ask_dark_edges(kept: bool) {
+    ask(&KEEP_DARK_EDGES, kept, "dark_edges", |s| s.gradient);
+}
+
+/// Keeps the heat-haze shimmer distortion (`kept`) or takes the built-in zero-heat-haze skip
+/// path in `PS_EarlyComposite_HeatHaze_*` and `CS_*ApplyDiffusionInScattering_HeatHaze` (the
+/// `F10` `heat_haze` row, `BOGDY_HEAT_HAZE`); as [`ask_depth_of_field`].
+pub fn ask_heat_haze(kept: bool) {
+    ask(&KEEP_HEAT_HAZE, kept, "heat_haze", |s| s.heat_haze);
+}
+
+fn ask(keep: &AtomicBool, kept: bool, row: &str, left_out: fn(Strips) -> bool) {
+    keep.store(kept, Ordering::Relaxed);
+    if let Some(&asked) = ASKED.get()
+        && left_out(asked) == kept
+    {
+        tracing::warn!(
+            row,
+            kept,
+            "screen effects: asked after the first translation, it takes effect at the next start"
+        );
+    }
+}
+
+/// The strips for the screen effects kept or not.
+fn strips_of(depth_of_field: bool, vignette: bool, dark_edges: bool, heat_haze: bool) -> Strips {
+    Strips {
+        vignette: !vignette,
+        gradient: !dark_edges,
+        dof: !depth_of_field,
+        heat_haze: !heat_haze,
+    }
+}
+
+/// The screen effects left out, read once at the first translation (the settings ask before
+/// the title runs, [`ask_depth_of_field`]) and said then when any is. Ported code: see
+/// NOTICE.md. The translator reads
+/// none of them, so they are not in `bogdy_shader::SWITCHES`: only the programs they change get
+/// keys of their own ([`postfx_key`]).
+pub(crate) fn postfx_asked() -> Strips {
+    *ASKED.get_or_init(|| {
+        let asked = strips_of(
+            KEEP_DEPTH_OF_FIELD.load(Ordering::Relaxed),
+            KEEP_VIGNETTE.load(Ordering::Relaxed),
+            KEEP_DARK_EDGES.load(Ordering::Relaxed),
+            KEEP_HEAT_HAZE.load(Ordering::Relaxed),
+        );
+        if asked.any() {
+            tracing::info!(
+                depth_of_field = !asked.dof,
+                vignette = !asked.vignette,
+                dark_edges = !asked.gradient,
+                heat_haze = !asked.heat_haze,
+                "screen effects left out (F10 depth_of_field / vignette / dark_edges / heat_haze, \
+                 BOGDY_DEPTH_OF_FIELD / BOGDY_VIGNETTE / BOGDY_DARK_EDGES / BOGDY_HEAT_HAZE = 0): \
+                 the programs they change are translated without them"
+            );
+        }
+        asked
+    })
+}
+
+/// Which of the screen effects asked to be left out ([`postfx_asked`]) change the program of
+/// `container` (`bogdy_shader::emit::postfx_strips_for`: only a program of exactly the shape
+/// looked for); none when none is asked, without a look at the container.
+pub(crate) fn postfx_strips(container: &[u8]) -> Strips {
+    let asked = postfx_asked();
+    if !asked.any() {
+        return Strips::default();
+    }
+    bogdy_shader::emit::postfx_strips_for(container, asked)
+}
+
+/// The key part of a program's rules by hash (`bogdy_shader::emit::rules_for`), with the screen
+/// effects left out of it: `rules` unchanged when none is, so every other program keeps its
+/// entry, whatever the options; else a digest of its own for each set of them, so a
+/// translation is never served to a run that leaves out other effects.
+fn postfx_key(rules: [u8; 32], strips: Strips) -> [u8; 32] {
+    if !strips.any() {
+        return rules;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&rules);
+    hasher.update(b"postfx strips");
+    hasher.update(&[
+        u8::from(strips.vignette),
+        u8::from(strips.gradient),
+        u8::from(strips.dof),
+        u8::from(strips.heat_haze),
+    ]);
+    *hasher.finalize().as_bytes()
+}
+
+/// Says that a program was given out with screen effects left out: a warning when it does not
+/// translate without them.
+fn stripped(container: &[u8], id: &'static str, strips: Strips, out: &Result<HostShader, String>) {
+    let hash = blake3::hash(container).to_hex();
+    let hash = &hash[..16];
+    match out {
+        Err(e) => tracing::warn!(
+            hash,
+            entry = id,
+            ?strips,
+            error = %e,
+            "screen effects left out: the program does not translate without them"
+        ),
+        Ok(_) => tracing::debug!(hash, entry = id, ?strips, "screen effects left out of this program"),
     }
 }
 
@@ -479,38 +720,44 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
 }
 
 #[cfg(test)]
-mod key_tests {
-    use super::build_key;
-
-    fn hex(key: [u8; 32]) -> String {
-        key.iter().map(|b| format!("{b:02x}")).collect()
-    }
-
-    /// The settings part of the translator key (everything but the sources, which are
-    /// replaced by two fixed strings) of an AMD host with 64-lane cards, no `BOGDY_`
-    /// switch set. Computed with the code before the vendor gate (feat/v21-all fddcba51's
-    /// `build`), so it proves the AMD key's settings part did not move.
-    const AMD_GOLDEN: &str = "93df70306060763b3cbea4214ba95beba9049008ab2b4406e4bc98dfa46e48e5";
-
-    /// Same for a host that is not AMD (cards of 32 lanes): the vendor gate's own key part.
-    const NVIDIA_GOLDEN: &str = "0f914b100b66f72e26cd30cba27355e9685b06a8128efece7eff68af49a93582";
+mod tests {
+    use super::*;
 
     #[test]
-    fn amd_key_settings_part_is_unchanged() {
-        // The settings are process-wide; this is the only test in this crate that sets them.
-        bogdy_shader::emit::set_host_amd(true);
-        bogdy_shader::emit::set_card_max_wave(64);
-        assert_eq!(bogdy_shader::emit::vendor_gated_switches(), [true; 6]);
-        let got = hex(build_key(["fixed source a", "fixed source b"]));
-        assert_eq!(got, AMD_GOLDEN, "AMD key moved: {got}");
+    fn only_a_stripped_program_gets_a_key_of_its_own() {
+        let none = Strips::default();
+        // Nothing left out: the key part is the rules' own, as before the strips existed.
+        assert_eq!(postfx_key([7; 32], none), [7; 32]);
+        assert_eq!(postfx_key([0; 32], none), [0; 32]);
+        let keys = [
+            postfx_key([7; 32], Strips { vignette: true, ..none }),
+            postfx_key([7; 32], Strips { gradient: true, ..none }),
+            postfx_key([7; 32], Strips { dof: true, ..none }),
+            postfx_key([7; 32], Strips { heat_haze: true, ..none }),
+            postfx_key([7; 32], Strips { vignette: true, gradient: true, ..none }),
+            postfx_key([7; 32], Strips { vignette: true, gradient: true, dof: true, heat_haze: true }),
+        ];
+        for (n, key) in keys.iter().enumerate() {
+            assert_ne!(*key, [7; 32]);
+            assert!(keys[n + 1..].iter().all(|other| other != key));
+        }
+        // And of the rules too.
+        assert_ne!(postfx_key([8; 32], Strips { vignette: true, ..none }), keys[0]);
+    }
 
-        // The same run seen as NVIDIA (sequential: the setting is process-wide): every gated
-        // switch off by default, and a key of its own.
-        bogdy_shader::emit::set_host_amd(false);
-        assert_eq!(bogdy_shader::emit::vendor_gated_switches(), [false; 6]);
-        let other = hex(build_key(["fixed source a", "fixed source b"]));
-        assert_ne!(other, AMD_GOLDEN);
-        assert_eq!(other, NVIDIA_GOLDEN, "NVIDIA key moved: {other}");
-        bogdy_shader::emit::set_host_amd(true);
+    #[test]
+    fn each_effect_left_out_is_its_own_strip() {
+        let none = Strips::default();
+        // Every effect kept, as by default: nothing is left out.
+        assert_eq!(strips_of(true, true, true, true), none);
+        assert!(!strips_of(true, true, true, true).any());
+        assert_eq!(strips_of(false, true, true, true), Strips { dof: true, ..none });
+        assert_eq!(strips_of(true, false, true, true), Strips { vignette: true, ..none });
+        assert_eq!(strips_of(true, true, false, true), Strips { gradient: true, ..none });
+        assert_eq!(strips_of(true, true, true, false), Strips { heat_haze: true, ..none });
+        assert_eq!(
+            strips_of(false, false, false, false),
+            Strips { vignette: true, gradient: true, dof: true, heat_haze: true }
+        );
     }
 }

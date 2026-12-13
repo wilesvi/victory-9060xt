@@ -1013,13 +1013,6 @@ public:
     */
     void GetStatistics(Statistics* pStats);
 
-    /// bogdy: makes, off every lock of the pool, the heap that the next new block takes (1: made, 0: not).
-    UINT32 LarpMakeReady();
-    /// bogdy: lets go of the heap made ahead if it has been there `idleMs` or more (0: whatever its age).
-    UINT32 LarpDropReady(UINT64 idleMs);
-    /// bogdy V1.5: gives back the pool's empty heaps above its least count (the allocator keeps one); how many.
-    UINT32 LarpFreeEmpty();
-
     /** \brief Retrieves detailed statistics of the custom pool that are slower to calculate.
 
     \param[out] pStats %Statistics of the current pool.

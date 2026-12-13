@@ -2,9 +2,11 @@
 //! headers, with `;` or `#` comments. Kept as its lines, so that a value
 //! changed from the menu replaces its one line and every comment stays.
 
-use bogdy_game::settings::{Page, Setting, When};
+use bogdy_game::settings::{Page, SETTINGS, Setting, When};
 
 pub(super) struct File {
+    bom: bool,
+    newline: &'static str,
     lines: Vec<String>,
 }
 
@@ -32,13 +34,19 @@ pub(super) fn section(page: Page) -> &'static str {
     match page {
         Page::Picture => "picture",
         Page::Untested => "untested",
-        Page::Controls => "controls",
+        Page::Textures => "textures",
+        Page::RayTracing => "ray_tracing",
+        Page::Controller => "controller",
     }
 }
 
 impl File {
     pub(super) fn parse(text: &str) -> File {
+        let bom = text.starts_with('\u{feff}');
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         File {
+            bom,
+            newline: if text.contains("\r\n") { "\r\n" } else { "\n" },
             lines: text.lines().map(str::to_owned).collect(),
         }
     }
@@ -100,8 +108,9 @@ impl File {
     }
 
     pub(super) fn text(&self) -> String {
-        let mut text = self.lines.join("\n");
-        text.push('\n');
+        let mut text = String::from(if self.bom { "\u{feff}" } else { "" });
+        text.push_str(&self.lines.join(self.newline));
+        text.push_str(self.newline);
         text
     }
 }
@@ -133,7 +142,7 @@ pub(super) fn values(setting: &Setting) -> String {
     out
 }
 
-/// When a change takes effect, as the file's comments say it (always English).
+/// When a change takes effect, as the file's comments and the menu say it.
 pub(super) fn when(when: When) -> String {
     match when {
         When::Now => "Takes effect at once.".into(),
@@ -142,60 +151,34 @@ pub(super) fn when(when: When) -> String {
     }
 }
 
-/// Localised version of [`when`] for the F10 overlay menu.
-pub(super) fn when_localized(when: When) -> String {
-    match when {
-        When::Now => bogdy_core::i18n::text("menu.effect.now").to_owned(),
-        When::Reset => bogdy_core::i18n::text("menu.effect.reset").to_owned(),
-        When::Start(why) => bogdy_core::i18n::format("menu.effect.start", &[&localize_start_reason(why)]),
-    }
-}
-
-fn localize_start_reason(why: &str) -> &str {
-    let key = match why {
-        "the title makes its window and back buffers at this size once, at start" => "setting.start_reason.resolution",
-        "no hook of the condition of the settings manager's update" => "setting.start_reason.no_update_hook",
-        "neither DLSS nor FSR is there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
-        "the window's mode is set once, when its swap chain is made" => "setting.start_reason.display_mode",
-        "samplers take it once, when the first one is made" => "setting.start_reason.anisotropy",
-        "the intro videos play at start, before the menu can open" => "setting.start_reason.skip_intro",
-        "the title asks for HDR once, at start" => "setting.start_reason.hdr",
-        "FPS mode is put in once, at start" => "setting.start_reason.fps_mode",
-        "the launcher starts the game as Series S or Series X" => "setting.start_reason.picture_mode",
-        _ => return why,
-    };
-    bogdy_core::i18n::text(key)
-}
-
 /// The file as it is written when there is none: every option at its
 /// default, which leaves the title's own values.
-pub(super) fn default_text(rows: &[&'static Setting]) -> String {
+pub(super) fn default_text() -> String {
     let mut out = String::from(
         "; The compatibility layer's settings for this title: the title's graphics settings, which the
 ; console build has no menu for, and the layer's own options.
 ;
 ; `default` leaves the title's own value (the layer's, for one of the layer's options): with every key at
-; default this file changes nothing. The menu over the game (F1) shows the same options and writes
+; default this file changes nothing. The menu over the game (F10) shows the same options and writes
 ; each change here at once, keeping these comments. An environment variable that sets the same thing
 ; (each option's comment names it) wins over this file. Unknown keys and values not listed are
 ; reported in the log and ignored.
 ",
     );
-    for page in [Page::Picture, Page::Untested, Page::Controls] {
+    for page in [Page::Picture, Page::Textures, Page::RayTracing, Page::Controller, Page::Untested] {
         out.push('\n');
         match page {
             Page::Picture => out.push_str("; Settings whose effect was read in the title's code.\n"),
+            Page::Textures => out.push_str("; Textures: detail, filtering and the launcher's texture room.\n"),
+            Page::RayTracing => out.push_str("; Ray tracing: the preset and the title's ray-tracing options.\n"),
+            Page::Controller => out.push_str("; Controller: the DualSense's triggers, haptics and lightbar.\n"),
             Page::Untested => out.push_str(
                 "; Untested: settings the title reads whose effect on this host is not known. Quality levels:\n\
                  ; low, medium, high, ultra.\n",
             ),
-            Page::Controls => out.push_str(
-                "; Gamepad buttons: what the game gets for each button (default: the button itself). Values: A, B,\n\
-                 ; X, Y, LB, RB, LS, RS, View, Menu, Up, Down, Left, Right. VICTORY_PAD_REMAP=0 turns every remap off.\n",
-            ),
         }
         out.push_str(&format!("[{}]\n", section(page)));
-        for s in rows.iter().filter(|s| s.page == page && !s.target.menu_only()) {
+        for s in SETTINGS.iter().filter(|s| s.page == page && !s.at_launch() && !s.ini_only() && !s.read_only()) {
             out.push('\n');
             out.push_str(&format!("; {}. {}\n", s.label, s.about));
             let mut tail = format!("Values: {}. {}", values(s), when(s.when));

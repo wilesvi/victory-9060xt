@@ -104,14 +104,24 @@ pub(crate) const START: &str = "list start, before a draw or dispatch";
 
 /// Whether the card's time is summed by what ran (`BOGDY_CARD_TIMES`
 /// set and not 0).
+#[inline(always)]
 pub(crate) fn times() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BOGDY_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    times_init(&ON)
+}
+
+#[cold]
+#[inline(never)]
+fn times_init(on: &OnceLock<bool>) -> bool {
+    *on.get_or_init(|| std::env::var("BOGDY_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
 }
 
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
-pub(crate) fn on() -> bool {
+fn on() -> bool {
     bogdy_tracy::ON || times()
 }
 
@@ -200,9 +210,6 @@ pub(crate) struct OnList {
     /// What the last mark was for (0: none since the reset).
     key: AtomicU64,
     marks: Mutex<Marks>,
-    /// What the list's open event is for (`crate::pix::events_on`; 0: no
-    /// event open since the reset).
-    event: AtomicU64,
 }
 
 impl OnList {
@@ -212,7 +219,6 @@ impl OnList {
 
     /// For a list taken into use again.
     pub(crate) fn reset(&self) {
-        self.event.store(0, Ordering::Relaxed);
         if !on() {
             return;
         }
@@ -264,30 +270,13 @@ fn stamps(count: u32) -> Option<Stamps> {
 /// phase of the title's.
 #[inline(always)]
 pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
-    let events = crate::pix::events_on();
-    if !on() && !events {
+    if !on() {
         return;
     }
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
-    let zone = on() && list.zones.key.load(Ordering::Relaxed) != key;
-    let event = events && list.zones.event.load(Ordering::Relaxed) != key;
-    if !zone && !event {
-        return;
-    }
-    let name = name();
-    if event {
-        // One event per stretch of one kind of work: the last one ends.
-        if list.zones.event.swap(key, Ordering::Relaxed) != 0 {
-            crate::pix::end(&list.list);
-        }
-        match scope {
-            Some(scope) => crate::pix::begin(&list.list, &format!("{scope}: {name}")),
-            None => crate::pix::begin(&list.list, &name),
-        }
-    }
-    if zone {
-        marked(&list.list, &list.zones, key, scope, name);
+    if list.zones.key.load(Ordering::Relaxed) != key {
+        marked(&list.list, &list.zones, key, scope, name());
     }
 }
 
@@ -332,9 +321,6 @@ fn marked(
 /// At the close of `list`, behind everything recorded into it: the last
 /// timestamp, and all of them into the list's buffer.
 pub(crate) fn close(list: &HostList) {
-    if crate::pix::events_on() && list.zones.event.swap(0, Ordering::Relaxed) != 0 {
-        crate::pix::end(&list.list);
-    }
     if !on() {
         return;
     }
@@ -391,7 +377,7 @@ pub(crate) struct Layer {
     /// lists; else among them, on the submission's queue.
     ahead: bool,
     /// Coalesced onto the front of the submission's `ExecuteCommandLists`
-    /// batch (before title list 0's own sync/prelude lists; larp #2581).
+    /// batch (before title list 0's own sync/prelude lists).
     prepended: bool,
     /// Among them: before the submission's title list of this place in
     /// the order they run (their number: behind all of them). Set by
@@ -419,9 +405,6 @@ static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 /// goes to the graphics queue at once, ahead of the submission's lists;
 /// else it runs among them. [`layer_close`] takes its last.
 pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
-    if crate::pix::events_on() {
-        crate::pix::begin(list, name);
-    }
     if !on() || !(times() || bogdy_tracy::connected()) {
         return;
     }
@@ -449,9 +432,6 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
 /// Before `list`, a list of the layer's own that [`layer`] began, is
 /// closed: [`close`] for it.
 pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
-    if crate::pix::events_on() {
-        crate::pix::end(list);
-    }
     if !on() {
         return;
     }
@@ -568,8 +548,7 @@ pub(crate) fn layers_before(run: usize, queue: usize) {
 }
 
 /// Places `list` (recorded with `ahead = false`) onto the front of the
-/// submission's batch, ahead of title list 0 and its sync/prelude lists
-/// (larp #2581, GPL-3.0).
+/// submission's batch, ahead of title list 0 and its sync/prelude lists.
 pub(crate) fn layer_prepend(list: &ID3D12GraphicsCommandList, queue: usize) {
     if !on() {
         return;

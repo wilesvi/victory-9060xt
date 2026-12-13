@@ -1,9 +1,9 @@
 @echo off
-rem VIctory Bogdy V2.1: double-click start of the ZIP without the launcher (JUGAR.cmd / PLAY.cmd /
+rem VIctory Bogdy V2.2: double-click start of the ZIP without the launcher (JUGAR.cmd / PLAY.cmd /
 rem PREPARAR.cmd call this). %1 = es | en, %2 = play | prepare.
 rem Play: checks PowerShell 7 and the x64 Visual C++ runtime, asks the game folder once and keeps it
-rem in game-folder.txt beside victory-amd.exe, then starts scripts\PLAY_AMD.ps1 with the V2.1
-rem defaults (Nitidez profile: reverb bypass, no mip bias). Prepare: scripts\PREPARE_AMD.ps1.
+rem in game-folder.txt beside victory-amd.exe, then starts scripts\PLAY_AMD.ps1 (reverb bypass on).
+rem Prepare: scripts\PREPARE_AMD.ps1 with the same folder and switches (the pipeline cache's identity).
 rem No delayed expansion and no parenthesised blocks around paths: folder names may hold ! ( ) &.
 setlocal EnableExtensions DisableDelayedExpansion
 set "LANG_=%~1"
@@ -15,44 +15,20 @@ for %%I in ("%ROOT%") do set "ROOT=%%~fI"
 set "FOLDER_FILE=%ROOT%\game-folder.txt"
 
 if not exist "%ROOT%\victory-amd.exe" goto no_exe
-rem D3D12\D3D12Core.dll, fsr\*.dll and SDL3.dll: PLAY_AMD.ps1 / PREPARE_AMD.ps1 run CHECK_DEPS_AMD.ps1, which
-rem fetches a missing one from its maker (pinned SHA-256) or says what to do. Not checked here any more.
+if not exist "%ROOT%\D3D12\D3D12Core.dll" goto no_dlls
+if not exist "%ROOT%\fsr\amd_fidelityfx_loader_dx12.dll" goto no_dlls
 
 where pwsh.exe >nul 2>nul
-if not errorlevel 1 goto pwsh_ok
-rem No PowerShell 7: offer winget (Microsoft's package manager, official source, hash-checked by winget).
-where winget.exe >nul 2>nul
 if errorlevel 1 goto no_pwsh
-if "%LANG_%"=="es" echo Hace falta PowerShell 7 y no esta instalado. Instalarlo ahora con winget? [S/N]
-if "%LANG_%"=="en" echo PowerShell 7 is required and not installed. Install it now with winget? [Y/N]
-choice /c SYN /n >nul
-if errorlevel 3 goto no_pwsh
-winget install --id Microsoft.PowerShell -e --accept-package-agreements --accept-source-agreements
-rem winget updates PATH only for new windows: look in the usual place too.
-if exist "%ProgramFiles%\PowerShell\7\pwsh.exe" set "PATH=%ProgramFiles%\PowerShell\7;%PATH%"
-where pwsh.exe >nul 2>nul
-if errorlevel 1 goto no_pwsh
-:pwsh_ok
 
-rem The three runtime DLLs beside the program (app-local, as the package ships them) are enough.
-if exist "%ROOT%\msvcp140.dll" if exist "%ROOT%\vcruntime140.dll" if exist "%ROOT%\vcruntime140_1.dll" goto vc_ok
 reg query "HKLM\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\X64" /v Installed >nul 2>nul
 if not errorlevel 1 goto vc_ok
 reg query "HKLM\SOFTWARE\WOW6432Node\Microsoft\VisualStudio\14.0\VC\Runtimes\X64" /v Installed >nul 2>nul
-if errorlevel 1 goto vc_offer
-goto vc_ok
-:vc_offer
-where winget.exe >nul 2>nul
-if errorlevel 1 goto no_vc
-if "%LANG_%"=="es" echo Falta el Visual C++ Redistributable x64. Instalarlo ahora con winget (pide permiso de administrador)? [S/N]
-if "%LANG_%"=="en" echo The x64 Visual C++ Redistributable is missing. Install it now with winget (asks for administrator rights)? [Y/N]
-choice /c SYN /n >nul
-if errorlevel 3 goto no_vc
-winget install --id Microsoft.VCRedist.2015+.x64 -e --accept-package-agreements --accept-source-agreements
-reg query "HKLM\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\X64" /v Installed >nul 2>nul
 if errorlevel 1 goto no_vc
 :vc_ok
 
+rem Play and prepare pass the same switches, so the first start reuses what PREPARE made.
+set "VICTORY_LAUNCHER_SWITCHES=REVERB_BYPASS=1"
 if /i "%MODE_%"=="prepare" goto prepare
 
 set "GAMEDIR="
@@ -83,10 +59,7 @@ if "%LANG_%"=="es" echo Guardado en game-folder.txt (borralo para elegir otra ca
 if "%LANG_%"=="en" echo Saved in game-folder.txt (delete it to choose another folder).
 
 :play
-rem The tested V2.1 profile, as the launcher's AMD "Nitidez": reverb bypass; the script's own defaults
-rem (VRAM saving, worker counts by CPU) apply as they are.
-set "VICTORY_LAUNCHER_SWITCHES=REVERB_BYPASS=1"
-pwsh.exe -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\PLAY_AMD.ps1" -GameDirectory "%GAMEDIR%" -TextureProfile detail
+pwsh.exe -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\PLAY_AMD.ps1" -GameDirectory "%GAMEDIR%"
 set "CODE=%ERRORLEVEL%"
 if "%CODE%"=="0" goto end
 echo.
@@ -96,6 +69,9 @@ pause
 goto end
 
 :prepare
+set "GAMEDIR="
+if exist "%FOLDER_FILE%" set /p GAMEDIR=<"%FOLDER_FILE%"
+if defined GAMEDIR set "VICTORY_GAME_DIR=%GAMEDIR%"
 pwsh.exe -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\PREPARE_AMD.ps1"
 set "CODE=%ERRORLEVEL%"
 pause

@@ -97,49 +97,6 @@ const REQUIRED: [usize; 3] = [0, 1, 2];
 const DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
 const MV_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
-/// `FFX_UPSCALE_ENABLE_AUTO_EXPOSURE` (0x20).
-const AUTO_EXPOSURE: u32 = 1 << 5;
-
-/// `BOGDY_FSR_AUTO_EXPOSURE=0`: strips `AUTO_EXPOSURE` when creating the FSR
-/// upscaler context (port of `lobomfz/VIctory-xmem` PR #442: fixes FSR 4 INT8
-/// dark/half-brightness shadows on RDNA 3/4).
-fn without_auto_exposure() -> bool {
-    static OFF: OnceLock<bool> = OnceLock::new();
-    *OFF.get_or_init(|| {
-        let set = std::env::var("BOGDY_FSR_AUTO_EXPOSURE").unwrap_or_default();
-        match set.trim() {
-            "0" => {
-                tracing::info!("FSR: upscaler auto-exposure disabled (BOGDY_FSR_AUTO_EXPOSURE=0)");
-                true
-            }
-            "" | "1" => false,
-            other => {
-                tracing::warn!(value = other, "BOGDY_FSR_AUTO_EXPOSURE ignored: only 0 turns auto-exposure off");
-                false
-            }
-        }
-    })
-}
-
-/// `BOGDY_FSR_PRE_EXPOSURE=<value>`: overrides `DispatchUpscale::pre_exposure`
-/// (e.g. `0.25` with `BOGDY_FSR_AUTO_EXPOSURE=0` for FSR 4 dark-shadow recovery;
-/// port of `lobomfz/VIctory-xmem` PR #442).
-fn pre_exposure_override() -> Option<f32> {
-    static PRE: OnceLock<Option<f32>> = OnceLock::new();
-    *PRE.get_or_init(|| {
-        let set = std::env::var("BOGDY_FSR_PRE_EXPOSURE").unwrap_or_default();
-        let set = set.trim();
-        if set.is_empty() {
-            return None;
-        }
-        let pre = set.parse::<f32>().ok().filter(|p| p.is_finite() && *p > 0.0);
-        match pre {
-            Some(p) => tracing::info!(pre = p, "FSR: pre-exposure override set (BOGDY_FSR_PRE_EXPOSURE)"),
-            None => tracing::warn!(value = set, "BOGDY_FSR_PRE_EXPOSURE ignored: expected finite number > 0"),
-        }
-        pre
-    })
-}
 
 /// The runtime's answer, at the first ask.
 static PREPARED: OnceLock<Result<String, String>> = OnceLock::new();
@@ -276,28 +233,20 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
-    // (The environment's, else the settings file's `fsr_version`: read at
-    // every context the title makes, which is at start and at each of its
-    // frame resets.)
+    // The environment's, else the settings file's `fsr_version` (AMD row of
+    // F10): read at every context the title makes (start and frame resets).
     let mut override_desc = bogdy_core::switches::var("BOGDY_FSR_VERSION")
         .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
         .and_then(|want| {
             ffx::versions(ffx::CREATE_UPSCALE)
                 .into_iter()
                 .find(|(_, name)| name == &want || name.starts_with(&format!("{want}.")))
                 .map(|(id, name)| {
                     tracing::info!(requested = %want, selected = %name, id = format_args!("{id:#x}"), "FSR: overriding upscaler version (BOGDY_FSR_VERSION)");
-                    ffx::OverrideVersion {
-                        header: Header::new(ffx::OVERRIDE_VERSION),
-                        version_id: id,
-                    }
+                    ffx::OverrideVersion { header: Header::new(ffx::OVERRIDE_VERSION), version_id: id }
                 })
         });
-    let mut flags = title.flags;
-    if without_auto_exposure() {
-        flags &= !AUTO_EXPOSURE;
-    }
     if version.is_some() {
         if let Some(ref mut ov) = override_desc {
             version_desc.header.next = &mut ov.header;
@@ -308,7 +257,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     }
     let mut create = CreateUpscale {
         header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
-        flags,
+        flags: title.flags,
         max_render: title.max_render,
         max_upscale: title.max_upscale,
         message: Some(message as Message),
@@ -370,7 +319,7 @@ pub(crate) fn query(ctx: &Context, desc: *mut u8) -> Option<u32> {
 
 /// `FfxApiResourceState` bits as the legacy D3D12 states the runtime's
 /// barriers give them (`ffxGetDX12StateFromResourceState`).
-pub(crate) fn legacy_state(state: u32) -> u32 {
+fn legacy_state(state: u32) -> u32 {
     const MAP: [(u32, u32); 9] = [
         (ffx::STATE_UNORDERED_ACCESS, 0x8),
         (ffx::STATE_COMPUTE_READ, 0x40),
@@ -420,7 +369,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         // the runtime's use; else moved for the dispatch (module comment).
         let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
         let moved: Vec<(usize, u32, u32)> = (0..7)
-            .filter(|&i| !named[i].is_null() && crate::resource::host_copy(named[i]).is_some())
+            .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
             .filter(|&i| title.resources[i].state & needs(i) == 0)
             .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
             .collect();
@@ -436,23 +385,6 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
         let mut result = None;
         if missing.is_empty() {
-            {
-                // Optional masks the title named that the dispatch goes without.
-                const OPTIONAL: [(usize, &str); 3] = [(3, "exposure"), (4, "reactive"), (5, "transparency")];
-                static SAID: AtomicBool = AtomicBool::new(false);
-                let dropped: Vec<&str> = OPTIONAL
-                    .iter()
-                    .filter(|&&(i, _)| !named[i].is_null() && host[i].is_none())
-                    .map(|&(_, name)| name)
-                    .collect();
-                if !dropped.is_empty() && !SAID.swap(true, Relaxed) {
-                    tracing::warn!(
-                        dropped = ?dropped,
-                        "FSR: an optional mask the title named has no host copy; the dispatch goes without it \
-                         (said once)"
-                    );
-                }
-            }
             let mut d = title;
             d.header.next = std::ptr::null_mut();
             d.command_list = list.list.as_raw();
@@ -466,9 +398,6 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             let sharpness = crate::sharpen::strength();
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
-            if let Some(pre) = pre_exposure_override() {
-                d.pre_exposure = pre;
-            }
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
@@ -506,8 +435,6 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             &crate::dlssfg::Dispatched {
                 depth: named[1],
                 vectors: named[2],
-                depth_state: title.resources[1].state,
-                vectors_state: title.resources[2].state,
                 render: title.render,
                 upscale: title.upscale,
                 vectors_scale: title.vectors_scale,

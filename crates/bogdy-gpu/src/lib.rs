@@ -16,53 +16,45 @@
 //! `present` (swap chain).
 
 mod submitzones;
-mod submittimes;
-mod cores;
-mod lean;
-/// `BOGDY_SAMPLER_MIP_BIAS`: an opt-in level bias on the title's samplers.
-mod mip_bias;
-mod lockwait;
-pub mod branding;
+mod submitahead;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
-mod adapter;
-/// VIctory Bogdy V2.0: the card's real vendor (NVIDIA support, AMD unchanged).
-pub mod vendor;
-/// VIctory Bogdy V2.0: NVIDIA's mapped shader cache out of the working set (NVIDIA only).
-mod drivercache;
 mod allocators;
 mod askwhy;
 mod texheap;
-mod tlsf;
 mod barriers;
 mod byteviews;
+mod cullfirst;
+pub mod nvprofile;
+pub mod nvapi;
 mod pix;
-mod residency;
-pub mod unsupported;
-/// v1.2: the resolved switches and the counters of the new paths, as log lines.
-pub mod v12;
 mod made;
 mod heaps;
+mod refill;
 mod sparse;
+pub mod branding;
+// VIctory Bogdy: the card pick (BOGDY_GPU_VENDOR) and the real vendor that gates AMD/NVIDIA paths.
+mod adapter;
+pub mod vendor;
+mod cores;
+pub use cores::{core_threads_main, core_threads_main_started, core_threads_title};
+mod tdr;
+// VIctory Bogdy V2.0: AMD Radeon Anti-Lag 2 (AMD path only).
+pub mod antilag;
 pub mod cardmem;
 mod hostmem;
-mod memhook;
 mod poolheap;
 mod ownedslab;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
 mod passes;
-mod perf_flags;
-mod streamstats;
-pub use perf_flags::{core_waits, opt_fence_wait};
-/// V2.1 core T2 (`BOGDY_CORE_THREADS=main`): the main thread's core of its own.
-pub use cores::{core_threads_main, core_threads_main_started, core_threads_title};
 pub mod pager;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;
+mod detile_gpu;
 mod bufobj;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;
@@ -74,14 +66,18 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
+pub mod framewarp;
+pub mod rr;
+pub(crate) mod mip_bias;
 pub mod ffx;
 pub mod fsr;
-mod fsrfg;
-mod mvfg;
+pub mod xess;
 pub mod xefg;
+mod fsrfg;
+mod fsrfg_proxy;
+pub(crate) mod hudless;
 pub mod capture;
 pub mod console;
-mod covered;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
@@ -89,50 +85,48 @@ mod constcheck;
 pub mod passrec;
 #[cfg(feature = "diagnostics")]
 mod copystat;
-// VIctory Bogdy: the release heap, mimalloc, or Windows' (`VICTORY_MIMALLOC=0`).
-#[cfg(all(windows, not(feature = "diagnostics")))]
-mod own_heap;
+/// The diagnostics build's counting allocator, for the binary to wrap its
+/// own in.
+#[cfg(feature = "diagnostics")]
+pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
-mod vodkacpu;
-mod coldskip;
-/// Set when the first slow descriptor pass (the log's `first_pass=true`) ran:
-/// the heavy scene began (read by dstorage's prefetch list; larp #2582).
+/// DirectStorage recording prioritizes reads after the first expensive heap scan.
 pub static HEAVY_SCENE_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+mod drivercache;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
+pub mod hdr;
 mod finals;
 pub mod cardzones;
 mod fillclose;
 mod formatviews;
 mod halves;
-pub mod hdr;
-pub(crate) mod hudless;
 mod host;
-pub mod nvapi;
 mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;
 pub mod overlay;
+mod perf_flags;
 pub mod pipeline;
 mod primitive;
 pub mod query;
 pub mod queue;
 mod queues;
 pub mod reflex;
-// VIctory Bogdy: AMD Radeon Anti-Lag 2 (`VICTORY_ANTILAG2=1`, off by default).
-pub mod antilag;
+pub mod streamline;
 pub mod regions;
+mod residency;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
+mod renderopt;
 mod rt;
-/// The F1 ray-tracing preset's host half and the bottom-level update rate it gives.
-pub use rt::{refit_every as rt_refit_every, set_lite as rt_set_lite};
+pub use rt::{refit_every as rt_refit_every, refits_skipped_take as rt_refits_skipped_take, set_lite as rt_set_lite};
 mod sampler;
 pub mod shader_cache;
 pub mod shader_replace;
@@ -151,10 +145,10 @@ pub mod texevents;
 mod pickwatch;
 #[cfg(feature = "diagnostics")]
 mod texlevels;
-mod tdr;
 mod texture;
 mod titleviews;
-pub mod planes;
+mod planes;
+pub use planes::exposure_status;
 mod stall;
 pub mod streamed;
 pub mod tablefill;
@@ -165,8 +159,11 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-pub use cores::ccx_bulk_thread;
-pub use host::{alt_enter, device_removed_summary, on_every_report, on_failure, on_frame_thread, on_report, on_submit_thread};
+pub use host::{
+    alt_enter, ask_display_mode, closes_game_window, display_mode_status, on_background_thread,
+    on_every_report, on_failure, on_frame_thread, on_report, on_window_gone, on_window_input,
+    set_frame_threads, window_input,
+};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`bogdy-hle` xmem): `f`, a call
@@ -234,3 +231,10 @@ pub use watch::{
     title_memory_remapping,
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
+
+fn enabled_by_default(name: &str) -> bool {
+    !std::env::var(name).is_ok_and(|value| {
+        let value = value.trim();
+        value == "0" || value.eq_ignore_ascii_case("off")
+    })
+}

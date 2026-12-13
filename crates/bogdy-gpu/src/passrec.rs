@@ -599,7 +599,7 @@ fn host_texture(resource: usize, uav: bool) -> Option<Arc<crate::resource::HostT
     let copy = crate::resource::host_copy_made(resource as This)?;
     if uav
         && copy.flags() & DEPTH_STENCIL != 0
-        && let Some(twin) = crate::resource::host_side(resource as This, true).and_then(|made| made.twin)
+        && let Some((_, Some(twin))) = crate::resource::host_side(resource as This)
     {
         return Some(twin.colour.clone());
     }
@@ -1019,7 +1019,6 @@ fn card_constants(list: &HostList, exec: &Exec, k: usize, address: u64, len: u32
     }
     // SAFETY: an open list; both buffers are live and the ranges inside
     // them (checked above; the destination is the copy's own).
-    list.must_run();
     unsafe { list.list.CopyBufferRegion(&into, at, &shadow.buffer, offset, u64::from(len)) };
     Ok(dest)
 }
@@ -1485,7 +1484,7 @@ fn read_back(ring: &ID3D12Resource, reads: &[(u64, u64, PathBuf, Option<[u32; 5]
     let Some(host) = crate::host::host() else { return 0 };
     let mut saver = lock(&SAVER);
     if saver.is_none() {
-        let list = host.new_closed_list().ok();
+        let list = host.new_closed_list_for(false).ok();
         let staging = buffer(D3D12_HEAP_TYPE_READBACK, STAGING, D3D12_RESOURCE_STATE_COPY_DEST);
         if let (Some(list), Some(staging)) = (list, staging) {
             *saver = Some(Saver { list, staging });
@@ -1525,6 +1524,7 @@ fn read_back(ring: &ID3D12Resource, reads: &[(u64, u64, PathBuf, Option<[u32; 5]
             at.push(offset);
             offset += r.1;
         }
+        s.list.note_gpu_work();
         s.list.close();
         host.execute(&[&s.list]);
         let mut data = std::ptr::null_mut();

@@ -19,10 +19,16 @@
 //! a switch, `VICTORY_SKIP_INTRO_LIST` (names separated by `,` `;` or
 //! spaces; a name matches the video's file name without folder and
 //! extension, or its whole name, case-insensitively; a trailing `*`
-//! matches every name that starts so), with [`DEFAULT_INTRO`] used while it
-//! is unset. While the skip is on, every video opened is logged with its
-//! name and whether it was skipped: one run with `VICTORY_SKIP_INTRO=1`
-//! lists the names the boot sequence opens.
+//! matches every name that starts so; `#WIDTHxHEIGHTxFRAMES` matches a
+//! video of that size and length), with [`DEFAULT_INTRO`] used while it is
+//! unset. While the skip is on, every video opened is logged with its name,
+//! its shape key and whether it was skipped.
+//!
+//! The title opens its videos without a readable name (V2.1 logs: every
+//! open is `(no name)`), so the default list keys the intro by its shape:
+//! the boot sequence opens a 3840x2160 video of 450 frames (15 s at 30
+//! fps) up to four times in its first seconds, and no video of that shape
+//! was opened later in any of 61 logged sessions.
 //!
 //! Only the exports a player loop calls on an open video are wrapped, and
 //! the opening (for the name); they all take at most four integer or
@@ -32,9 +38,9 @@
 //! them only forwards to the DLL. Frame buffers, sound and the decoding
 //! threads go straight to the DLL.
 //!
-//! The skip itself is the one VIctory beta22 carried as `VICTORY_SKIP_BINK`
-//! (C-GDev, fork PR 613, the idea from XCL PR #1053), keyed here by name
-//! instead of by looping flag so videos the game itself plays stay.
+//! The skip itself is the one VIctory Bogdy beta22 carried as
+//! `VICTORY_SKIP_BINK`, keyed here by name or shape instead of by looping
+//! flag so videos the game itself plays stay.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -48,10 +54,9 @@ pub const SWITCH: &str = "VICTORY_SKIP_INTRO";
 /// The intro videos' names (see the module comment).
 pub const LIST_SWITCH: &str = "VICTORY_SKIP_INTRO_LIST";
 
-/// The intro videos' names while [`LIST_SWITCH`] is unset. Empty until one
-/// run with the skip on has logged the boot sequence's names: the title's
-/// data does not say them without running it.
-pub const DEFAULT_INTRO: &[&str] = &[];
+/// The intro videos while [`LIST_SWITCH`] is unset: the boot sequence's
+/// 3840x2160, 450-frame video, by shape (the title gives no name).
+pub const DEFAULT_INTRO: &[&str] = &["#3840x2160x450"];
 
 /// Whether a switch value turns the skip on.
 fn on(value: Option<&str>) -> bool {
@@ -74,7 +79,7 @@ fn parse_list(value: &str) -> Vec<String> {
 }
 
 /// The video's file name without folder and extension, lower case
-/// (`movies:/intro/rockstar_logo.bk2` -> `rockstar_logo`).
+/// (`movies:/intro/studio_logo.bk2` -> `studio_logo`).
 fn stem(name: &str) -> String {
     let file = name.rsplit(['/', '\\', ':']).next().unwrap_or(name);
     let file = match file.rsplit_once('.') {
@@ -84,6 +89,11 @@ fn stem(name: &str) -> String {
         _ => file,
     };
     file.trim().to_ascii_lowercase()
+}
+
+/// A video's shape key, `#WIDTHxHEIGHTxFRAMES`.
+fn shape(width: u32, height: u32, frames: u32) -> String {
+    format!("#{width}x{height}x{frames}")
 }
 
 /// Whether the video `name` is one of `list`'s.
@@ -302,12 +312,14 @@ extern "system" fn open(name: usize, options: usize, flags: usize, d: usize) -> 
     } else {
         None
     };
-    let skip = text.as_deref().is_some_and(|t| listed(&list, t));
     // SAFETY: the DLL opened it; the handle points at the video structure.
     let m = unsafe { &*(movie as *const Movie) };
+    let key = shape(m.width, m.height, m.frames);
+    let skip = text.as_deref().is_some_and(|t| listed(&list, t)) || list.contains(&key);
     tracing::info!(
         name = text.as_deref().unwrap_or("(no name)"),
         key = text.as_deref().map(stem).unwrap_or_default(),
+        shape = key,
         frames = m.frames,
         width = m.width,
         height = m.height,
@@ -466,15 +478,15 @@ mod tests {
 
     #[test]
     fn list_and_names() {
-        let list = parse_list(" Rockstar_Logo.bk2 ; legal,  intro_* \"studio\" ");
-        assert_eq!(list, ["rockstar_logo", "legal", "intro_*", "studio"]);
-        assert!(listed(&list, "movies:/rockstar_logo.bk2"));
+        let list = parse_list(" Studio_Logo.bk2 ; legal,  intro_* \"studio\" ");
+        assert_eq!(list, ["studio_logo", "legal", "intro_*", "studio"]);
+        assert!(listed(&list, "movies:/studio_logo.bk2"));
         assert!(listed(&list, r"platform:\movies\LEGAL.bk2"));
         assert!(listed(&list, "movies/intro_part2.bk2"));
         assert!(listed(&list, "studio"));
         assert!(!listed(&list, "movies/tv_show_01.bk2"));
         assert!(!listed(&list, "movies/legal_tv.bk2"));
-        assert!(!listed(&[], "movies/rockstar_logo.bk2"));
+        assert!(!listed(&[], "movies/studio_logo.bk2"));
         assert_eq!(stem("a:/b/c/Name.BK2"), "name");
         assert_eq!(stem("plain"), "plain");
         assert!(parse_list("  ").is_empty());
@@ -554,11 +566,11 @@ mod tests {
         // A second Bink DLL keeps its own exports.
         assert_eq!(wrap("bink2other.dll", "BinkWait", 0x2000), 0x2000);
 
-        let intro = b"movies:/rockstar_logo.bk2\0".as_ptr() as usize;
+        let intro = b"movies:/studio_logo.bk2\0".as_ptr() as usize;
         let tv = b"movies:/tv_show.bk2\0".as_ptr() as usize;
 
         // Off (the default): every video plays, listed or not.
-        set(LIST_SWITCH, Some("rockstar_logo"));
+        set(LIST_SWITCH, Some("studio_logo"));
         let v = open(intro, 0, 0, 0);
         assert_eq!(wait(v, 0, 0, 0), 7);
         next(v, 0, 0, 0);
@@ -608,12 +620,22 @@ mod tests {
         // A null handle (a failed open) goes to the DLL.
         assert_eq!(wait(0, 0, 0, 0), 7);
 
-        // On with no list given: the default list (empty until a run named
-        // the intro videos) skips nothing.
+        // On with no list given: the default list (the boot video's shape)
+        // leaves this 1920x1080, 300-frame video alone.
         set(LIST_SWITCH, None);
         let v = open(intro, 0, 0, 0);
         assert_eq!(wait(v, 0, 0, 0), 7);
         close(v, 0, 0, 0);
         assert_eq!(SKIPPED_COUNT.load(Ordering::Relaxed), 0);
+
+        // A shape key skips a video the title opens without a name.
+        set(LIST_SWITCH, Some("#1920x1080x300"));
+        let unnamed = open(0, 0, 0, 0);
+        assert_eq!(wait(unnamed, 0, 0, 0), 0);
+        assert_eq!(at(unnamed).frame_num, 300);
+        close(unnamed, 0, 0, 0);
+        assert_eq!(SKIPPED_COUNT.load(Ordering::Relaxed), 0);
+        assert_eq!(DEFAULT_INTRO, ["#3840x2160x450"]);
+        assert_eq!(shape(3840, 2160, 450), DEFAULT_INTRO[0]);
     }
 }

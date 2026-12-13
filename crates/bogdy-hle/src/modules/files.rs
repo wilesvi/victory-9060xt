@@ -535,7 +535,6 @@ pub extern "system" fn ReadFile(
     // Opened before the read; the consumers of the bytes are told once they
     // are in, whether the read succeeded or failed (part may be written).
     bogdy_gpu::kernel_write_begins(buffer as usize, len as usize);
-    let t0 = super::dstorage::stats::env_enabled().then(std::time::Instant::now);
     let (done, error) = {
         // The kernel's write into a page that is not mapped fails the read
         // with no fault a handler could wait out: no change of the runtime's
@@ -549,16 +548,6 @@ pub extern "system" fn ReadFile(
         // SAFETY: plain call.
         (done, unsafe { GetLastError() })
     };
-    if let Some(t0) = t0 {
-        let got = if done != 0 && !read.is_null() {
-            // SAFETY: caller passed a valid out pointer when `done != 0`.
-            unsafe { *read }
-        } else {
-            // A failed read moved no bytes (a pending overlapped one is counted by nothing here).
-            0
-        };
-        super::dstorage::stats::record_readfile(u64::from(got), t0.elapsed().as_nanos() as u64);
-    }
     // An overlapped read still under way gets its bytes later, and nothing
     // here sees it end: its consumers are told now, before the bytes are in.
     // The title's callers read synchronously, so any such read says that
@@ -597,26 +586,48 @@ pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File
         return read(buffer, size, count, stream);
     }
     const CHUNK: usize = 1 << 20;
-    let mut beside = vec![0u8; total.min(CHUNK)];
-    let mut done = 0;
-    while done < total {
-        let want = (total - done).min(CHUNK);
-        let n = read(beside.as_mut_ptr(), 1, want, stream);
-        if n > 0 {
-            // Opened before the copy; the consumers are told once the bytes
-            // are in.
-            bogdy_gpu::kernel_write_begins(buffer as usize + done, n);
-            // SAFETY: the caller's buffer holds `size * count` bytes, and
-            // `done + n` is at most that.
-            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), buffer.add(done), n) };
-            bogdy_gpu::kernel_wrote(buffer as usize + done, n);
-            done += n;
-        }
-        if n < want {
-            break;
-        }
+    thread_local! {
+        static BESIDE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    done / size
+    let cap = total.min(CHUNK);
+    let read_into = |beside: &mut Vec<u8>| {
+        if beside.len() < cap {
+            if beside.capacity() < cap {
+                let extra = cap - beside.len();
+                beside.reserve_exact(extra);
+            }
+            beside.resize(cap, 0);
+        }
+        let mut done = 0;
+        while done < total {
+            let want = (total - done).min(CHUNK);
+            let n = read(beside.as_mut_ptr(), 1, want, stream);
+            if n > 0 {
+                // Opened before the copy; the consumers are told once the bytes
+                // are in.
+                bogdy_gpu::kernel_write_begins(buffer as usize + done, n);
+                // SAFETY: the caller's buffer holds `size * count` bytes, and
+                // `done + n` is at most that.
+                unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), buffer.add(done), n) };
+                bogdy_gpu::kernel_wrote(buffer as usize + done, n);
+                done += n;
+            }
+            if n < want {
+                break;
+            }
+        }
+        if beside.capacity() > CHUNK {
+            beside.clear();
+            beside.shrink_to(CHUNK);
+        }
+        done / size
+    };
+    BESIDE
+        .try_with(|cell| match cell.try_borrow_mut() {
+            Ok(mut beside) => read_into(&mut beside),
+            Err(_) => read_into(&mut vec![0u8; cap]),
+        })
+        .unwrap_or_else(|_| read_into(&mut vec![0u8; cap]))
 }
 
 pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> File {

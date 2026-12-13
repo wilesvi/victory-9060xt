@@ -21,13 +21,7 @@
 //
 
 #include "D3D12MemAlloc.h"
-// BOGDY_TEX_PRERESERVE (set from shim.cpp): `bogdy_d3d12ma_ready_on` is non-zero when a new block takes the heap
-// made ahead; `bogdy_d3d12ma_ready_bytes` is the bytes of the heaps made ahead and not yet taken by a block, which
-// the allocator's budget does not count (`bogdy_d3d12ma_bytes` adds them); `bogdy_d3d12ma_wake` is the event a pool
-// sets when it makes a block, which wakes the thread that makes heaps ahead.
-extern "C" { unsigned long bogdy_d3d12ma_ready_on = 0; volatile LONG64 bogdy_d3d12ma_ready_bytes = 0; void* bogdy_d3d12ma_wake = NULL; }
-// BOGDY_TLSF_QUICK_REFUSE (set from src/tlsf.rs, default on): see BlockMetadata_TLSF::CreateAllocationRequest.
-extern "C" { unsigned long bogdy_d3d12ma_quick_refuse = 1; }
+#include <atomic>
 
 #include <combaseapi.h>
 #include <mutex>
@@ -4849,6 +4843,10 @@ void BlockMetadata_TLSF::GetAllocationInfo(AllocHandle allocHandle, VIRTUAL_ALLO
     outInfo.pPrivateData = block->PrivateData();
 }
 
+// bogdy: the worst case of `CreateAllocationRequest` below searches only the lists that can hold
+// the allocation (`bogdy_d3d12ma_create`, BOGDY_TEXHEAP_FAST_SEARCH); false: every list, as released.
+std::atomic<bool> g_BogdyTlsfNarrowSearch{true};
+
 bool BlockMetadata_TLSF::CreateAllocationRequest(
     UINT64 allocSize,
     UINT64 allocAlignment,
@@ -4882,13 +4880,8 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
     else
         sizeForNextList += smallSizeStep;
 
-    // Bogdy (BOGDY_TLSF_QUICK_REFUSE, src/tlsf.rs; larpcity/larp PR #3700): m_ListsCount, not 0 as
-    // released: VulkanMemoryAllocator's fix 59734bb (its issue #343) for the same function. FindFreeBlock
-    // leaves the index alone when no list of a larger size class holds a block, and from 0 the full search
-    // at the end then walked every free block of the heap, each too small. Same results; a full heap says
-    // so at once.
-    UINT32 nextListIndex = bogdy_d3d12ma_quick_refuse ? m_ListsCount : 0;
-    UINT32 prevListIndex = bogdy_d3d12ma_quick_refuse ? m_ListsCount : 0;
+    UINT32 nextListIndex = 0;
+    UINT32 prevListIndex = 0;
     Block* nextListBlock = NULL;
     Block* prevListBlock = NULL;
 
@@ -4997,7 +4990,22 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
     }
 
     // Worst case, full search has to be done
-    while (++nextListIndex < m_ListsCount)
+    // bogdy: a list below allocSize's holds only blocks smaller than allocSize (a block's list grows
+    // with its size), and when FindFreeBlock finds no block from sizeForNextList's list on, those
+    // lists are all empty: neither can hold the allocation, so only the lists between are searched,
+    // with the same result. In a pool of many heaps with fragmented free space every heap that could
+    // not take a texture walked every free block it has, 15 ms a frame in a trace.
+    UINT32 searchEnd = m_ListsCount;
+    if (g_BogdyTlsfNarrowSearch.load(std::memory_order_relaxed))
+    {
+        const UINT32 lowest = GetListIndex(allocSize);
+        if (nextListIndex + 1 < lowest)
+            nextListIndex = lowest - 1;
+        UINT32 upperIndex = 0;
+        if (FindFreeBlock(sizeForNextList, upperIndex) == NULL)
+            searchEnd = D3D12MA_MIN(m_ListsCount, GetListIndex(sizeForNextList));
+    }
+    while (++nextListIndex < searchEnd)
     {
         nextListBlock = m_FreeList[nextListIndex];
         while (nextListBlock)
@@ -5482,8 +5490,6 @@ public:
     UINT64 GetSize() const { return m_Size; }
     UINT GetId() const { return m_Id; }
     ID3D12Heap* GetHeap() const { return m_Heap; }
-    // A heap made ahead, off every lock: Init takes it instead of making one.
-    void SetPreset(ID3D12Heap* heap) { m_Preset = heap; }
 
 protected:
     AllocatorPimpl* const m_Allocator;
@@ -5496,7 +5502,6 @@ protected:
 
 private:
     ID3D12Heap* m_Heap = NULL;
-    ID3D12Heap* m_Preset = NULL;
 
     D3D12MA_CLASS_NO_COPY(MemoryBlock)
 };
@@ -5855,23 +5860,7 @@ public:
 
     void WriteBlockInfoToJson(JsonWriter& json);
 
-    // BOGDY_TEX_PRERESERVE: makes the heap for the next new block with no lock of the pool held (1: made, 0: one is
-    // there already, no block has been made since the heap was last let go, or it could not be made), and the block
-    // that is made takes it (CreateBlock).
-    UINT32 MakeReady();
-    // Lets go of the heap made ahead if it has been there for `idleMs` or more (0: whatever its age). 1: let go.
-    // A heap let go for being idle is not made again until the pool makes a block.
-    UINT32 DropReady(UINT64 idleMs);
-    // bogdy V1.5: gives back every empty block above the pool's least count (`Free` keeps one empty block); how many.
-    UINT32 FreeEmpty();
-
 private:
-    ID3D12Heap* TakeReady(UINT64 size);
-    SRWLOCK m_ReadyLock = SRWLOCK_INIT;
-    ID3D12Heap* m_Ready = NULL;
-    UINT64 m_ReadyHeapSize = 0;
-    ULONGLONG m_ReadySince = 0;
-    bool m_ReadyWanted = false;
     AllocatorPimpl* const m_hAllocator;
     const D3D12_HEAP_PROPERTIES m_HeapProps;
     const D3D12_HEAP_FLAGS m_HeapFlags;
@@ -8455,17 +8444,6 @@ HRESULT MemoryBlock::Init(ID3D12ProtectedResourceSession* pProtectedSession, boo
 {
     D3D12MA_ASSERT(m_Heap == NULL && m_Size > 0);
 
-    if (m_Preset)
-    {
-        m_Heap = m_Preset;
-        m_Preset = NULL;
-        m_Allocator->m_Budget.AddBlock(
-            m_Allocator->HeapPropertiesToMemorySegmentGroup(m_HeapProps), m_Size);
-        // Counted by the budget from here: no longer one of the heaps made ahead.
-        InterlockedAdd64(&bogdy_d3d12ma_ready_bytes, -(LONG64)m_Size);
-        return S_OK;
-    }
-
     D3D12_HEAP_DESC heapDesc = {};
     heapDesc.SizeInBytes = m_Size;
     heapDesc.Properties = m_HeapProps;
@@ -8670,12 +8648,6 @@ BlockVector::BlockVector(
 
 BlockVector::~BlockVector()
 {
-    if (m_Ready)
-    {
-        m_Ready->Release();
-        m_Ready = NULL;
-        InterlockedAdd64(&bogdy_d3d12ma_ready_bytes, -(LONG64)m_ReadyHeapSize);
-    }
     for (size_t i = m_Blocks.size(); i--; )
     {
         D3D12MA_DELETE(m_hAllocator->GetAllocs(), m_Blocks[i]);
@@ -9131,114 +9103,6 @@ HRESULT BlockVector::CommitAllocationRequest(
     return S_OK;
 }
 
-ID3D12Heap* BlockVector::TakeReady(UINT64 size)
-{
-    if (!bogdy_d3d12ma_ready_on || size != m_PreferredBlockSize) return NULL;
-    AcquireSRWLockExclusive(&m_ReadyLock);
-    ID3D12Heap* heap = m_Ready;
-    m_Ready = NULL;
-    // A block is being made: the next one may want a heap too.
-    m_ReadyWanted = true;
-    ReleaseSRWLockExclusive(&m_ReadyLock);
-    // The thread that makes heaps ahead makes the next one.
-    if (bogdy_d3d12ma_wake) SetEvent((HANDLE)bogdy_d3d12ma_wake);
-    return heap;
-}
-
-UINT32 BlockVector::MakeReady()
-{
-    AcquireSRWLockShared(&m_ReadyLock);
-    const bool skip = m_Ready != NULL || !m_ReadyWanted;
-    ReleaseSRWLockShared(&m_ReadyLock);
-    if (skip) return 0;
-    D3D12_HEAP_DESC heapDesc = {};
-    heapDesc.SizeInBytes = m_PreferredBlockSize;
-    heapDesc.Properties = m_HeapProps;
-    heapDesc.Alignment = HeapFlagsToAlignment(m_HeapFlags, m_DenyMsaaTextures);
-    heapDesc.Flags = m_HeapFlags;
-    ID3D12Heap* heap = NULL;
-    HRESULT hr;
-#ifdef __ID3D12Device4_INTERFACE_DEFINED__
-    if (m_hAllocator->GetDevice4())
-        hr = m_hAllocator->GetDevice4()->CreateHeap1(&heapDesc, m_ProtectedSession, D3D12MA_IID_PPV_ARGS(&heap));
-    else
-#endif
-        hr = m_ProtectedSession == NULL ? m_hAllocator->GetDevice()->CreateHeap(&heapDesc, D3D12MA_IID_PPV_ARGS(&heap)) : E_NOINTERFACE;
-    if (FAILED(hr)) return 0;
-    m_hAllocator->SetResidencyPriority(heap, m_ResidencyPriority);
-    // Counted at once: the budget sees it from the moment it exists.
-    InterlockedAdd64(&bogdy_d3d12ma_ready_bytes, (LONG64)m_PreferredBlockSize);
-    AcquireSRWLockExclusive(&m_ReadyLock);
-    ID3D12Heap* old = m_Ready;
-    m_Ready = heap;
-    m_ReadyHeapSize = m_PreferredBlockSize;
-    m_ReadySince = GetTickCount64();
-    ReleaseSRWLockExclusive(&m_ReadyLock);
-    if (old)
-    {
-        old->Release();
-        InterlockedAdd64(&bogdy_d3d12ma_ready_bytes, -(LONG64)m_PreferredBlockSize);
-    }
-    return 1;
-}
-
-UINT32 BlockVector::DropReady(UINT64 idleMs)
-{
-    AcquireSRWLockExclusive(&m_ReadyLock);
-    ID3D12Heap* heap = NULL;
-    if (m_Ready && (idleMs == 0 || GetTickCount64() - m_ReadySince >= idleMs))
-    {
-        heap = m_Ready;
-        m_Ready = NULL;
-        // Let go for being idle: not made again until a block is made.
-        if (idleMs != 0) m_ReadyWanted = false;
-    }
-    ReleaseSRWLockExclusive(&m_ReadyLock);
-    if (!heap) return 0;
-    heap->Release();
-    InterlockedAdd64(&bogdy_d3d12ma_ready_bytes, -(LONG64)m_ReadyHeapSize);
-    return 1;
-}
-
-UINT32 BlockVector::FreeEmpty()
-{
-    UINT32 freed = 0;
-    for (;;)
-    {
-        NormalBlock* pBlockToDelete = NULL;
-        {
-            MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
-            if (m_Blocks.size() > m_MinBlockCount)
-            {
-                for (size_t i = m_Blocks.size(); i-- > 0;)
-                {
-                    if (m_Blocks[i]->m_pMetadata->IsEmpty())
-                    {
-                        pBlockToDelete = m_Blocks[i];
-                        m_Blocks.remove(i);
-                        break;
-                    }
-                }
-            }
-            // No empty block is left once this finds none; one found may have been the only one.
-            m_HasEmptyBlock = false;
-            for (size_t i = 0; i < m_Blocks.size(); ++i)
-            {
-                if (m_Blocks[i]->m_pMetadata->IsEmpty())
-                {
-                    m_HasEmptyBlock = true;
-                    break;
-                }
-            }
-        }
-        if (pBlockToDelete == NULL)
-            return freed;
-        // As `Free`: the block's heap goes outside the lock.
-        D3D12MA_DELETE(m_hAllocator->GetAllocs(), pBlockToDelete);
-        ++freed;
-    }
-}
-
 HRESULT BlockVector::CreateBlock(
     UINT64 blockSize,
     size_t* pNewBlockIndex)
@@ -9250,7 +9114,6 @@ HRESULT BlockVector::CreateBlock(
         m_HeapFlags,
         blockSize,
         m_NextBlockId++);
-    if (ID3D12Heap* ready = TakeReady(blockSize)) pBlock->SetPreset(ready);
     HRESULT hr = pBlock->Init(m_Algorithm, m_ProtectedSession, m_DenyMsaaTextures);
     if (FAILED(hr))
     {
@@ -10305,21 +10168,6 @@ DefragmentationContext::~DefragmentationContext()
 POOL_DESC Pool::GetDesc() const
 {
     return m_Pimpl->GetDesc();
-}
-
-UINT32 Pool::LarpMakeReady()
-{
-    return m_Pimpl->GetBlockVector()->MakeReady();
-}
-
-UINT32 Pool::LarpDropReady(UINT64 idleMs)
-{
-    return m_Pimpl->GetBlockVector()->DropReady(idleMs);
-}
-
-UINT32 Pool::LarpFreeEmpty()
-{
-    return m_Pimpl->GetBlockVector()->FreeEmpty();
 }
 
 void Pool::GetStatistics(Statistics* pStats)

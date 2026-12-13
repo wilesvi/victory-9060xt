@@ -1,4 +1,4 @@
-//! VIctory Bogdy's overlay theme ("VIctory Noir"): every colour and every
+//! VIctory Bogdy's overlay theme (BOGDY: the launcher's dark luxury): every colour and every
 //! metric the overlay's panels are drawn with, in one place. A near-black
 //! warm graphite ground, ivory and soft-grey text, a champagne gold accent
 //! used sparingly (the active page, section capitals, the monogram, bars),
@@ -36,11 +36,14 @@ pub const TRACK: Rgb = [33, 31, 29];
 // --- Accent -----------------------------------------------------------------
 
 /// Champagne gold, the accent.
-pub const GOLD: Rgb = [201, 169, 97];
+pub const GOLD: Rgb = [0xF2, 0xBC, 0x48];
 /// The accent lit: values, the active page's name.
-pub const GOLD_LIGHT: Rgb = [228, 200, 140];
+pub const GOLD_LIGHT: Rgb = [0xF8, 0xD4, 0x8A];
 /// The accent in shadow: the start of a gold bar's gradient, the monogram's box.
-pub const GOLD_DEEP: Rgb = [132, 104, 54];
+pub const GOLD_DEEP: Rgb = [0x94, 0x70, 0x1F];
+/// Sunset pink, the second accent: the brand's `BY BOGDY` and the active
+/// page's underline only.
+pub const SUNSET: Rgb = [0xFF, 0x3D, 0x8B];
 
 // --- Text -------------------------------------------------------------------
 
@@ -134,6 +137,7 @@ mod tests {
                 ("dim", DIM),
                 ("gold", GOLD),
                 ("gold light", GOLD_LIGHT),
+                ("sunset", SUNSET),
                 ("sage", SAGE),
                 ("amber", AMBER),
                 ("rose", ROSE),

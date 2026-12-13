@@ -11,19 +11,19 @@ publish.workspace = true
 blake3.workspace = true
 zlib-rs.workspace = true
 tracing.workspace = true
-bogdy-core.workspace = true
 bogdy-tracy.workspace = true
+bogdy-core.workspace = true
 anyhow.workspace = true
+smallvec = "1.16"
 bogdy-formats.workspace = true
 bogdy-pipeline.workspace = true
-bogdy-shader.workspace = true
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Environment", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+bogdy-shader = { workspace = true, features = ["host"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 windows = { workspace = true, features = [
-    "Win32_Devices_Display",
+    "Win32_Graphics_DXCore",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D_Fxc",
     "Win32_Graphics_Direct3D12",
-    "Win32_Graphics_DXCore",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
@@ -32,8 +32,6 @@ windows = { workspace = true, features = [
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
 ] }
-# MIT; the release heap only with VICTORY_MIMALLOC=1 (src/own_heap.rs). VIctory Bogdy beta18.
-mimalloc = { version = "=0.1.52", default-features = false }
 
 # D3D12 Memory Allocator (`d3d12ma/`, `build.rs`).
 [build-dependencies]

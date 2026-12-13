@@ -9,7 +9,7 @@
 //! (`modules::gameinput`).
 //!
 //! `BOGDY_MENU_HOLD=0` ignores every hold (the menu then drives the title
-//! as plain Kerosene does).
+//! as a plain menu does).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};

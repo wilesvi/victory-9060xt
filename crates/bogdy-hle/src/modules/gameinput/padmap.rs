@@ -1,14 +1,14 @@
-//! VIctory Bogdy's gamepad button remaps (beta.22's `VICTORY_PAD_A/B/X/Y`,
-//! now every button): what the title gets when a host pad's button is
-//! pressed. Applied to the host pads (XInput, SDL's and the PlayStation HID
-//! pads) at each poll, after the menu over the game has read them (the menu
-//! always reads the buttons as they are) and before the keyboard's stand-in
-//! presses are added (the keyboard has `controls.ini`).
+//! VIctory Bogdy's gamepad button remaps (`VICTORY_PAD_<BUTTON>`, every
+//! button; ported from V2.1): what the title gets when a host pad's button
+//! is pressed. Applied to the joined host pad at each poll, after the menu
+//! over the game has read it (the menu always reads the buttons as they
+//! are).
 //!
 //! Each button's target, first found of:
 //! - `VICTORY_PAD_<BUTTON>` through [`bogdy_core::switches::var`]: the
-//!   environment, else the settings file / menu (`pad_<button>`),
-//! - `controls.ini`'s `pad_<button>`,
+//!   environment, else the settings file / F10 Controller page
+//!   (`pad_<button>`),
+//! - (V2.1 also read `controls.ini`; this build has no such reader),
 //! - the button itself (the default: no remap).
 //!
 //! `VICTORY_PAD_REMAP=0` turns every remap off. Values are button names
@@ -292,7 +292,7 @@ fn load() {
                 other => other.map(|v| (v, from_env)),
             }
         },
-        |i| super::mouse::controls_ini_value(INI_KEYS[i]),
+        |_| None,
     );
     for b in &bad {
         tracing::warn!(
@@ -348,12 +348,9 @@ pub(crate) fn now(n: usize) -> (usize, Origin) {
 }
 
 /// The pads' buttons as the title gets them.
-pub(super) fn apply(pads: &mut [Option<super::PadState>]) {
+pub(super) fn apply(pad: &mut super::PadState) {
     let map = current();
-    if map == PadMap::IDENTITY {
-        return;
-    }
-    for pad in pads.iter_mut().flatten() {
+    if map != PadMap::IDENTITY {
         pad.buttons = map.apply(pad.buttons);
     }
 }

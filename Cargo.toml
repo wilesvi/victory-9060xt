@@ -21,7 +21,9 @@ bogdy-formats = { path = "crates/bogdy-formats" }
 bogdy-pipeline = { path = "crates/bogdy-pipeline" }
 bogdy-game = { path = "crates/bogdy-game" }
 bogdy-tracy = { path = "crates/bogdy-tracy" }
+bogdy-ultrawide = { path = "crates/bogdy-ultrawide" }
 bogdy-deflate = { path = "crates/bogdy-deflate" }
+bogdy-opus = { path = "crates/bogdy-opus" }
 
 # External crates
 anyhow = "1.0.104"
@@ -42,6 +44,9 @@ zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 walkdir = "2.5.1"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
+# The `bogdy` binary's global allocator (MIT; Microsoft's mimalloc, built
+# from C++ source with the host compiler, no malloc override).
+mimalloc = { version = "0.1.52", default-features = false }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -66,22 +71,18 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
-# Across crates: every title call enters `bogdy-hle` and crosses into
-# `bogdy-gpu`, and without this nothing is inlined over that line.
-lto = "thin"
+# Whole-program Fat LTO across crates (`bogdy-hle` <-> `bogdy-gpu` hot path).
+lto = "fat"
 
-# VIctory Bogdy AMD: the published build (scripts/BUILD_AMD.ps1, which also
-# passes `-C target-cpu=x86-64-v3` (default), `znver2` or `generic`). Whole-program optimization:
-# the title's calls cross bogdy-hle into bogdy-gpu, whose small helpers inline
-# across crates only with fat LTO and one code unit (as in VIctory Bogdy beta22).
+# The development build: release code generation plus the `diagnostics`
+# feature (`cargo build --profile diag -p bogdy --features diagnostics`),
+# kept in its own folder so it does not evict the plain release build.
+# VIctory Bogdy AMD: the published build (scripts/BUILD_AMD.ps1).
 [profile.amd]
 inherits = "release"
 lto = "fat"
 codegen-units = 1
 
-# The development build: release code generation plus the `diagnostics`
-# feature (`cargo build --profile diag -p bogdy --features diagnostics`),
-# kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
 

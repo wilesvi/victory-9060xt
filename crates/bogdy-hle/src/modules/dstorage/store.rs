@@ -66,7 +66,7 @@ const SCRATCH_RETAIN_CAP: usize = 8 << 20;
 /// Payloads up to this size are merged with their record header into one write.
 const WRITE_MERGE_MAX: usize = 16 << 10;
 /// Records read per chunk when loading `index.bin` at startup (~64 KiB).
-const INDEX_CHUNK_RECORDS: usize = 910;
+const INDEX_CHUNK_RECORDS: usize = (64 << 10) / INDEX_RECORD;
 
 const FILE_SHARE_READ: u32 = 1;
 const FILE_SHARE_WRITE: u32 = 2;
@@ -177,15 +177,31 @@ fn parse_cap_bytes(raw: Option<&str>) -> u64 {
         .saturating_mul(1 << 30)
 }
 
+static STORE_ZLIB: AtomicBool = AtomicBool::new(false);
+
+/// A distinct decoder store keeps A/B runs independent. Do not move or
+/// remove folders owned by other builds, including the shared legacy store.
+fn directory(base: PathBuf, amd: bool, per_build: bool, id: &[u8; 32]) -> PathBuf {
+    if !amd || !per_build {
+        return base;
+    }
+    let name: String = id[..8].iter().map(|b| format!("{b:02x}")).collect();
+    base.join(name)
+}
+
 /// Keeps decoded results in `dir` (a folder of the cache) across runs. The
 /// store is read on a thread of its own; until it is, nothing is served.
-pub(crate) fn open(dir: PathBuf) {
-    let dir = per_identity_dir(dir);
+pub(crate) fn open(dir: PathBuf, amd: bool) {
+    let per_build = !std::env::var("BOGDY_DSTORAGE_STORE_PER_BUILD").is_ok_and(|v| v.trim() == "0");
+    let dir = directory(dir, amd, per_build, &identity());
+    let zlib = amd && std::env::var("BOGDY_DSTORAGE_STORE_ZLIB")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
     let cap = parse_cap_bytes(std::env::var("BOGDY_DSTORAGE_CACHE_GB").ok().as_deref());
     let store = Store::new(&dir, cap);
     if STORE.set(store).is_err() {
         return;
     }
+    STORE_ZLIB.store(zlib, Relaxed);
     STATE.store(LOADING, Release);
     let started = std::thread::Builder::new()
         .name("dstorage store".into())
@@ -207,90 +223,6 @@ pub(crate) fn open(dir: PathBuf) {
     }
 }
 
-/// Other identities' folders kept beside this one (the newest first).
-const OTHER_IDENTITIES_KEPT: usize = 2;
-
-/// The folder's name for an identity: its first 8 bytes in hex.
-fn identity_dir_name(id: &[u8; 32]) -> String {
-    id[..8].iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// Whether `name` is a folder [`identity_dir_name`] makes.
-fn is_identity_dir_name(name: &str) -> bool {
-    name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-/// V1.4 FINAL: each decoder identity keeps its own store in a folder of
-/// `base` named by it, so two builds run in turn (an A/B, or a release and a
-/// beta from the launcher) no longer empty each other's store and start the
-/// next run cold (decoding on the CPU in play: 50 ms hitches). A store of
-/// this identity left in `base` itself by an earlier build is moved in; the
-/// newest [`OTHER_IDENTITIES_KEPT`] other identities' folders are kept, older
-/// ones are removed. `BOGDY_DSTORAGE_STORE_PER_BUILD=0`: one store in `base`,
-/// as before.
-fn per_identity_dir(base: PathBuf) -> PathBuf {
-    if std::env::var("BOGDY_DSTORAGE_STORE_PER_BUILD").is_ok_and(|v| v.trim() == "0") {
-        return base;
-    }
-    let id = identity();
-    let name = identity_dir_name(&id);
-    let dir = base.join(&name);
-    if let Err(error) = std::fs::create_dir_all(&dir) {
-        tracing::warn!(dir = %dir.display(), %error, "dstorage store: no folder of its own; the shared one is used");
-        return base;
-    }
-    adopt_flat(&base, &dir, &id);
-    prune_other_identities(&base, &name);
-    dir
-}
-
-/// Moves `base`'s own `data.bin`/`index.bin` into `dir` when they are this
-/// identity's and `dir` has none yet.
-fn adopt_flat(base: &Path, dir: &Path, id: &[u8; 32]) {
-    let mut header = [0u8; HEADER as usize];
-    header[..16].copy_from_slice(MAGIC);
-    header[16..].copy_from_slice(id);
-    let ours = |name: &str| {
-        let mut found = [0u8; HEADER as usize];
-        std::fs::File::open(base.join(name)).is_ok_and(|f| read_all_at(&f, &mut found, 0).is_ok() && found == header)
-    };
-    if dir.join("data.bin").exists() || !(ours("data.bin") && ours("index.bin")) {
-        return;
-    }
-    let moved = std::fs::rename(base.join("data.bin"), dir.join("data.bin"))
-        .and_then(|()| std::fs::rename(base.join("index.bin"), dir.join("index.bin")));
-    match moved {
-        Ok(()) => tracing::info!(dir = %dir.display(), "dstorage store: this decoder's store moved into its own folder"),
-        Err(error) => tracing::warn!(%error, "dstorage store: this decoder's shared store not moved"),
-    }
-}
-
-/// Removes identity folders of `base` other than `mine` past the newest
-/// [`OTHER_IDENTITIES_KEPT`].
-fn prune_other_identities(base: &Path, mine: &str) {
-    let Ok(entries) = std::fs::read_dir(base) else { return };
-    let mut others: Vec<(std::time::SystemTime, PathBuf)> = entries
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .filter(|e| e.file_name().to_str().is_some_and(|n| n != mine && is_identity_dir_name(n)))
-        .map(|e| {
-            // Last used: when its data was last written.
-            let at = std::fs::metadata(e.path().join("data.bin"))
-                .or_else(|_| e.metadata())
-                .and_then(|m| m.modified())
-                .unwrap_or(std::time::UNIX_EPOCH);
-            (at, e.path())
-        })
-        .collect();
-    others.sort_by(|a, b| b.0.cmp(&a.0));
-    for (_, old) in others.into_iter().skip(OTHER_IDENTITIES_KEPT) {
-        match std::fs::remove_dir_all(&old) {
-            Ok(()) => tracing::info!(dir = %old.display(), "dstorage store: an old decoder's store removed"),
-            Err(error) => tracing::warn!(dir = %old.display(), %error, "dstorage store: an old decoder's store not removed"),
-        }
-    }
-}
-
 /// The store's identity: its format and the decoder (its source and
 /// tables), which fix an entry's bytes. A change to what a key means or
 /// to the stages before the decoder (`super::unpacked_source`) raises
@@ -302,8 +234,8 @@ fn identity() -> [u8; 32] {
         hash.update(&(part.len() as u64).to_le_bytes());
         hash.update(part);
     }
-    // BOGDY_BC7_DICT_FIX changes the bytes the decoder gives.
-    hash.update(&[u8::from(bogdy_formats::bcpack::bc7_dict_fix())]);
+    // the A/B switch changes what the decoder writes for BC7
+    hash.update(&[u8::from(bogdy_formats::bcpack::old_bc7_reading())]);
     *hash.finalize().as_bytes()
 }
 
@@ -315,7 +247,7 @@ struct Files {
     index_end: u64,
 }
 
-fn read_all_at(file: &std::fs::File, mut out: &mut [u8], mut at: u64) -> std::io::Result<()> {
+pub(super) fn read_all_at(file: &std::fs::File, mut out: &mut [u8], mut at: u64) -> std::io::Result<()> {
     while !out.is_empty() {
         match file.seek_read(out, at)? {
             0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
@@ -344,6 +276,7 @@ fn write_all_at(file: &std::fs::File, mut bytes: &[u8], mut at: u64) -> std::io:
 /// Opens the two files (emptied if another identity made them) and reads
 /// the index.
 fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
+    std::fs::create_dir_all(dir)?;
     let open = |name: &str| {
         OpenOptions::new()
             .read(true)
@@ -577,6 +510,10 @@ pub(crate) struct FileId {
 }
 
 impl FileId {
+    pub(super) fn basename(&self) -> Option<&str> {
+        self.path.rsplit(['/', '\\']).next().filter(|name| !name.is_empty())
+    }
+
     pub(crate) fn of(path: &str, file: &std::fs::File) -> Option<FileId> {
         let meta = file.metadata().ok()?;
         let path: Box<str> = path.to_lowercase().into();
@@ -629,20 +566,6 @@ pub(crate) struct Wanted<'a> {
     file: &'a FileId,
 }
 
-/// `BOGDY_DSTORAGE_STORE_ZLIB` (V1.5, default OFF: store grew ~4 GB, slow world entry; `1` = on; off = BCPack requests only,
-/// as before): zlib-only requests are stored and served too. On a 6-core CPU
-/// the title asked ~74,000 zlib requests a minute, most of them again, and
-/// their inflate took a core beside a CPU the title's recording already
-/// filled; a hit reads more bytes than the source, from the same drive.
-/// [larpcity/larp PR #3629 (89e27235), GPL-3.0]
-fn store_zlib() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        bogdy_core::switches::var("BOGDY_DSTORAGE_STORE_ZLIB")
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
-    })
-}
-
 /// Whether a request of `options` is one the store serves and keeps: BCPack
 /// (with or without zlib), and zlib alone with `zlib`; never a plain copy.
 fn decodes(options: u64, zlib: bool) -> bool {
@@ -650,11 +573,11 @@ fn decodes(options: u64, zlib: bool) -> bool {
 }
 
 /// The store's interest in a request: a BCPack request (with or without
-/// zlib), or zlib alone ([`store_zlib`]), from a file the store can tell
+/// zlib), or zlib alone (BOGDY_DSTORAGE_STORE_ZLIB), from a file the store can tell
 /// apart, while the store is open. A zlib-only entry has a key of its own
 /// (`Key::of` keys the decoding stages).
 pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<Wanted<'a>> {
-    wanted_in(STATE.load(Acquire), store_zlib(), request, file)
+    wanted_in(STATE.load(Acquire), STORE_ZLIB.load(Relaxed), request, file)
 }
 
 /// [`wanted`] with the store in `state`.
@@ -898,6 +821,7 @@ impl Wanted<'_> {
 }
 
 /// The store's line of the diagnostics report.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn report() {
     let take = |a: &AtomicU64| a.swap(0, Relaxed);
     let state = match STATE.load(Acquire) {
@@ -909,8 +833,8 @@ pub(crate) fn report() {
         _ => "failed",
     };
     let mb = |b: u64| b as f64 / 1e6;
-    let line = format!(
-        "dstorage store ({state}): BCPack and zlib requests served {} ({:.1} MB), not found {}, bad entries {}, \
+    tracing::debug!(
+        "dstorage store ({state}): decoded requests served {} ({:.1} MB), not found {}, bad entries {}, \
          not looked up: memory source {}, store not read yet {}, file not known {}; stored {} ({:.1} MB), \
          already stored {}, not stored: writer's queue full {}, over the cap {}; in the store {} entries, \
          {:.2} GB; checked {}, different {}",
@@ -931,11 +855,6 @@ pub(crate) fn report() {
         take(&CHECKED),
         take(&DIFFERENT),
     );
-    if super::stats::env_enabled() {
-        tracing::info!("{line}");
-    } else {
-        tracing::debug!("{line}");
-    }
 }
 
 #[cfg(test)]
@@ -952,7 +871,7 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos());
             let dir = std::env::temp_dir().join(format!(
-                "larp-dstorage-store-{label}-{}-{stamp}-{n}",
+                "bogdy-dstorage-store-{label}-{}-{stamp}-{n}",
                 std::process::id()
             ));
             std::fs::create_dir_all(&dir).expect("create temp dir");
@@ -973,32 +892,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn should_give_each_identity_a_folder_and_keep_only_the_newest_others() {
-        let id = identity();
-        let name = identity_dir_name(&id);
-        assert!(is_identity_dir_name(&name));
-        assert!(!is_identity_dir_name("shaders"));
-        let base = TempDir::new("per-identity");
-        // A flat store of this identity is moved in.
-        let mut header = [0u8; HEADER as usize];
-        header[..16].copy_from_slice(MAGIC);
-        header[16..].copy_from_slice(&id);
-        std::fs::write(base.0.join("data.bin"), header).unwrap();
-        std::fs::write(base.0.join("index.bin"), header).unwrap();
-        for other in ["0000000000000001", "0000000000000002", "0000000000000003"] {
-            std::fs::create_dir_all(base.0.join(other)).unwrap();
-        }
-        let dir = per_identity_dir(base.0.clone());
-        assert_eq!(dir, base.0.join(&name));
-        assert!(dir.join("data.bin").exists() && !base.0.join("data.bin").exists());
-        let left = ["0000000000000001", "0000000000000002", "0000000000000003"]
-            .iter()
-            .filter(|o| base.0.join(o).exists())
-            .count();
-        assert_eq!(left, OTHER_IDENTITIES_KEPT);
-    }
-
     fn fake_file(path: &str) -> FileId {
         let lower: Box<str> = path.to_lowercase().into();
         FileId {
@@ -1007,6 +900,14 @@ mod tests {
             size: 123_456,
             time: 789_012,
         }
+    }
+
+    #[test]
+    fn only_amd_uses_decoder_specific_folders_by_default() {
+        let base = PathBuf::from("cache");
+        assert_eq!(directory(base.clone(), false, true, &[1; 32]), base);
+        assert_eq!(directory(base.clone(), true, false, &[1; 32]), base);
+        assert_eq!(directory(base.clone(), true, true, &[1; 32]), base.join("0101010101010101"));
     }
 
     fn fake_request(options: u64, offset: u64, len: u32) -> Request {
@@ -1066,6 +967,30 @@ mod tests {
             path: file.path.clone(),
             bytes: Kept(payload),
         }
+    }
+
+    #[test]
+    fn zlib_survives_reload_without_touching_shared_data() {
+        let base = TempDir::new("zlib");
+        std::fs::write(base.0.join("data.bin"), b"legacy").unwrap();
+        let dir = directory(base.0.clone(), true, true, &identity());
+        let file = fake_file(r"G:\data\world.rpf");
+        let req = fake_request(ZLIB, 4096, 8192);
+        let wanted = wanted_in(READY, true, &req, Some(&file)).expect("zlib enabled");
+        let mut entry = make_entry(&file, req.offset, vec![73; 8192]);
+        entry.key = wanted.key;
+        {
+            let store = Store::new(&dir, 1 << 20);
+            let mut files = load(&store, &dir).unwrap();
+            assert!(matches!(append_entry(&store, &mut files, &entry, &mut Vec::new()).unwrap(), WriteOutcome::Stored));
+        }
+        let reloaded = Store::new(&dir, 1 << 20);
+        let _files = load(&reloaded, &dir).unwrap();
+        assert_eq!(wanted.get_from(&reloaded).unwrap().bytes(), &[73; 8192]);
+        let bcpack = Wanted { key: fake_key(&file, req.offset, 8192), file: &file };
+        assert!(bcpack.get_from(&reloaded).is_none());
+        assert_eq!(std::fs::read(base.0.join("data.bin")).unwrap(), b"legacy");
+        READER.with(|c| c.borrow_mut().open = None);
     }
 
     #[test]
@@ -1252,173 +1177,4 @@ mod tests {
         }
     }
 
-    #[test]
-    #[ignore = "benchmark"]
-    fn benchmark_read_and_write_throughput() {
-        use std::time::Instant;
-
-        let dir = TempDir::new("bench");
-        let store = Store::new(&dir.0, 256 << 20);
-        let mut files = load(&store, &dir.0).expect("load store");
-        let file = fake_file("G:\\data\\bench.rpf");
-
-        // 1. Read benchmark: 512 KiB entry, 1,000 hits (512 MiB total).
-        let payload_len = 512 << 10;
-        let payload: Vec<u8> = (0..payload_len).map(|i| ((i * 73 + 11) & 0xff) as u8).collect();
-        let entry = make_entry(&file, 0x1000, payload);
-        let mut write_buf = Vec::new();
-        append_entry(&store, &mut files, &entry, &mut write_buf).expect("seed");
-        let loc = store.index.read().unwrap()[&entry.key];
-        let wanted = Wanted { key: entry.key, file: &file };
-        let iters = 1000usize;
-
-        // Baseline read (old implementation: fresh `vec![0u8; need]` every hit).
-        let reader_file = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .open(&store.data)
-            .expect("open data");
-        let start = RECORD_HEAD + loc.path_len as usize;
-        let need = loc.record_len() as usize;
-        let t0 = Instant::now();
-        let mut sink = 0u64;
-        for _ in 0..iters {
-            let mut record = vec![0u8; need];
-            read_all_at(&reader_file, &mut record, loc.offset).unwrap();
-            assert_eq!(zlib_rs::crc32::crc32(0, &record[start..]), loc.crc);
-            sink = sink.wrapping_add(u64::from(record[start]));
-        }
-        let old_read = t0.elapsed();
-
-        // Optimized read (reused thread-local scratch buffer).
-        let _ = wanted.get_from(&store).expect("warmup");
-        let t1 = Instant::now();
-        for _ in 0..iters {
-            let s = wanted.get_from(&store).expect("hit");
-            sink = sink.wrapping_add(u64::from(s.bytes()[0]));
-        }
-        let new_read = t1.elapsed();
-
-        // 1b. Concurrent read benchmark: 8 worker threads x 250 hits x 512 KiB (1000 MiB total).
-        let threads = 8usize;
-        let per_thread = 250usize;
-        let t_mt_old = Instant::now();
-        std::thread::scope(|s| {
-            for _ in 0..threads {
-                s.spawn(|| {
-                    let f = OpenOptions::new()
-                        .read(true)
-                        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-                        .open(&store.data)
-                        .expect("open data");
-                    let mut local = 0u64;
-                    for _ in 0..per_thread {
-                        let mut record = vec![0u8; need];
-                        read_all_at(&f, &mut record, loc.offset).unwrap();
-                        assert_eq!(zlib_rs::crc32::crc32(0, &record[start..]), loc.crc);
-                        local = local.wrapping_add(u64::from(record[start]));
-                    }
-                    std::hint::black_box(local);
-                });
-            }
-        });
-        let old_mt_read = t_mt_old.elapsed();
-
-        let t_mt_new = Instant::now();
-        std::thread::scope(|s| {
-            for _ in 0..threads {
-                s.spawn(|| {
-                    let w = Wanted { key: entry.key, file: &file };
-                    let mut local = 0u64;
-                    for _ in 0..per_thread {
-                        let st = w.get_from(&store).expect("hit");
-                        local = local.wrapping_add(u64::from(st.bytes()[0]));
-                    }
-                    std::hint::black_box(local);
-                });
-            }
-        });
-        let new_mt_read = t_mt_new.elapsed();
-
-        // 2. Fair write benchmark (including index insert in both): 500 x 64 KiB + 1000 x 4 KiB.
-        let run_write_bench = |label: &str, count: usize, bytes_len: usize| {
-            let chunk = vec![0x42u8; bytes_len];
-            let dir_old = TempDir::new(&format!("bench-old-{label}"));
-            let store_old = Store::new(&dir_old.0, 256 << 20);
-            let mut files_old = load(&store_old, &dir_old.0).expect("load old");
-            let mut old_index: HashMap<u64, Loc> = HashMap::new();
-            let t2 = Instant::now();
-            for i in 0..count {
-                let key = fake_key(&file, (i as u64 + 1) * 0x10000, chunk.len() as u32);
-                let h = fnv(&key.0);
-                let loc = Loc {
-                    offset: files_old.data_end,
-                    path_len: file.path.len() as u32,
-                    len: chunk.len() as u32,
-                    crc: zlib_rs::crc32::crc32(0, &chunk),
-                };
-                let mut head = Vec::with_capacity(RECORD_HEAD + file.path.len());
-                head.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
-                head.extend_from_slice(&loc.path_len.to_le_bytes());
-                head.extend_from_slice(&key.0);
-                head.extend_from_slice(file.path.as_bytes());
-                let mut rec = Vec::with_capacity(INDEX_RECORD);
-                rec.extend_from_slice(&key.0);
-                rec.extend_from_slice(&loc.offset.to_le_bytes());
-                for w in [loc.path_len, loc.len, loc.crc] {
-                    rec.extend_from_slice(&w.to_le_bytes());
-                }
-                rec.extend_from_slice(&zlib_rs::crc32::crc32(0, &rec).to_le_bytes());
-                write_all_at(&files_old.data, &head, loc.offset).unwrap();
-                write_all_at(&files_old.data, &chunk, loc.offset + head.len() as u64).unwrap();
-                write_all_at(&files_old.index, &rec, files_old.index_end).unwrap();
-                files_old.data_end += loc.record_len();
-                files_old.index_end += INDEX_RECORD as u64;
-                old_index.insert(h, loc);
-            }
-            let old_write = t2.elapsed();
-
-            let dir_new = TempDir::new(&format!("bench-new-{label}"));
-            let store_new = Store::new(&dir_new.0, 256 << 20);
-            let mut files_new = load(&store_new, &dir_new.0).expect("load new");
-            let entries_new: Vec<Entry> = (0..count)
-                .map(|i| make_entry(&file, (i as u64 + 1) * 0x10000, chunk.clone()))
-                .collect();
-            let mut wbuf = Vec::new();
-            let t3 = Instant::now();
-            for e in &entries_new {
-                append_entry(&store_new, &mut files_new, e, &mut wbuf).unwrap();
-            }
-            let new_write = t3.elapsed();
-            let mb = (count * bytes_len) as f64 / (1024.0 * 1024.0);
-            eprintln!(
-                "write {label} ({mb:.1} MiB): old={:.2} ms ({:.0} MiB/s) -> new={:.2} ms ({:.0} MiB/s), speedup={:.2}x",
-                old_write.as_secs_f64() * 1e3,
-                mb / old_write.as_secs_f64(),
-                new_write.as_secs_f64() * 1e3,
-                mb / new_write.as_secs_f64(),
-                old_write.as_secs_f64() / new_write.as_secs_f64(),
-            );
-        };
-
-        let read_mb = (iters * payload_len) as f64 / (1024.0 * 1024.0);
-        let mt_read_mb = (threads * per_thread * payload_len) as f64 / (1024.0 * 1024.0);
-        eprintln!(
-            "sink={sink}\n\
-             read 1T ({read_mb:.0} MiB): old={:.2} ms ({:.0} MiB/s) -> new={:.2} ms ({:.0} MiB/s), speedup={:.2}x\n\
-             read 8T ({mt_read_mb:.0} MiB): old={:.2} ms ({:.0} MiB/s) -> new={:.2} ms ({:.0} MiB/s), speedup={:.2}x",
-            old_read.as_secs_f64() * 1e3,
-            read_mb / old_read.as_secs_f64(),
-            new_read.as_secs_f64() * 1e3,
-            read_mb / new_read.as_secs_f64(),
-            old_read.as_secs_f64() / new_read.as_secs_f64(),
-            old_mt_read.as_secs_f64() * 1e3,
-            mt_read_mb / old_mt_read.as_secs_f64(),
-            new_mt_read.as_secs_f64() * 1e3,
-            mt_read_mb / new_mt_read.as_secs_f64(),
-            old_mt_read.as_secs_f64() / new_mt_read.as_secs_f64(),
-        );
-        run_write_bench("4K", 1000, 4 << 10);
-        run_write_bench("64K", 500, 64 << 10);
-    }
 }

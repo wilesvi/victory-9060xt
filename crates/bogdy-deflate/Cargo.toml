@@ -1,6 +1,6 @@
 [package]
 name = "bogdy-deflate"
-description = "libdeflate 1.27 (Eric Biggers, MIT) whole-buffer zlib decompression, built from third-party/libdeflate-1.27, for DirectStorage (BOGDY_LIBDEFLATE=1)."
+description = "libdeflate (Eric Biggers, MIT), its whole-buffer zlib decompression, built from its source folder, for the storage emulation (BOGDY_INFLATE=libdeflate)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

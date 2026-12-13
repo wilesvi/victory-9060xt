@@ -1,13 +1,13 @@
 //! The engine handshake with Bogdy Menu (`logs/bogdy-menu-plan.md`): two
 //! optional exports of the program, which the menu finds with
 //! `GetProcAddress(GetModuleHandleW(nullptr), ...)`. `build.rs` exports
-//! them (`/EXPORT:`); without them the menu works as plain Kerosene.
+//! them (`/EXPORT:`); without them the menu works as a plain menu.
 
 /// Nonzero while the layer's own F1 menu is open; Bogdy Menu then refuses
 /// to open. Lock-free: the menu may ask from any thread.
 #[unsafe(no_mangle)]
 pub extern "C" fn bogdy_engine_menu_open() -> u32 {
-    u32::from(bogdy_hle::settings::is_open_relaxed())
+    u32::from(bogdy_hle::engine_menu_open())
 }
 
 /// The input Bogdy Menu takes, as XInput button bits (d-pad 0x000F, A

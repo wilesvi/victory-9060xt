@@ -5,7 +5,7 @@
 //! `BOGDY_DSTORAGE_PREFETCH_RECORD=1` records the physical reads of the
 //! source files in order and writes the list to `<cache>/dstorage/prefetch.bin`
 //! every few seconds (a closed window loses at most one interval): text,
-//! first line `larp-prefetch 2 <scene_ms>` (`-1` if the heavy scene was not
+//! first line `bogdy-prefetch 2 <scene_ms>` (`-1` if the heavy scene was not
 //! reached), then one `<t_ms> <offset> <len> <path>` per line, the path as
 //! the title opened it, ranges in time order, overlaps removed and
 //! contiguous neighbours merged. A prefetch reads first the ranges first
@@ -26,9 +26,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-const HEADER: &str = "larp-prefetch 2";
+const HEADER: &str = "bogdy-prefetch 2";
 /// MB prefetched when `BOGDY_DSTORAGE_PREFETCH_MB` is not set: off (opt-in).
 const DEFAULT_MB: u64 = 0;
+// Bound memory and background work even during a long recording.
+const MAX_EVENTS: usize = 1_000_000;
+const MAX_LIST_BYTES: u64 = 128 << 20;
+const MAX_BUDGET_MB: u64 = 64 << 10;
 const GAP: u64 = 256 << 10;
 const BLOCK: u64 = 4 << 20;
 
@@ -142,12 +146,12 @@ pub(super) fn format(names: &[Box<str>], ranges: &[Range], scene_ms: Option<u32>
 /// skipped.
 pub(super) fn parse(text: &str) -> Option<List> {
     let mut lines = text.lines();
-    let scene = lines.next()?.trim_end().strip_prefix(HEADER)?.trim();
+    let scene = lines.next()?.trim_end().strip_prefix(HEADER)?.strip_prefix(' ')?.trim();
     let scene_ms = scene.parse::<i64>().ok().and_then(|v| u32::try_from(v).ok());
     let mut names: Vec<Box<str>> = Vec::new();
     let mut index: HashMap<Box<str>, u32> = HashMap::new();
     let mut ranges = Vec::new();
-    for line in lines {
+    for line in lines.take(MAX_EVENTS) {
         let mut parts = line.splitn(4, ' ');
         let (Some(t), Some(o), Some(l), Some(path)) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
             continue;
@@ -155,7 +159,7 @@ pub(super) fn parse(text: &str) -> Option<List> {
         let (Ok(t), Ok(offset), Ok(len)) = (t.parse::<u32>(), o.parse::<u64>(), l.parse::<u64>()) else {
             continue;
         };
-        if path.is_empty() || len == 0 {
+        if path.is_empty() || path.contains('\0') || len == 0 || offset.checked_add(len).is_none() {
             continue;
         }
         let file = *index.entry(path.into()).or_insert_with(|| {
@@ -170,11 +174,11 @@ pub(super) fn parse(text: &str) -> Option<List> {
 /// The order to read: what was first read from `scene_ms` on, then the
 /// rest, each in time order. Also the bytes of each part.
 pub(super) fn prioritize(ranges: &[Range], scene_ms: Option<u32>) -> (Vec<Range>, u64, u64) {
+    let sum = |v: &[Range]| v.iter().fold(0_u64, |total, r| total.saturating_add(r.len));
     let Some(scene) = scene_ms else {
-        return (ranges.to_vec(), 0, ranges.iter().map(|r| r.len).sum());
+        return (ranges.to_vec(), 0, sum(ranges));
     };
     let (late, early): (Vec<Range>, Vec<Range>) = ranges.iter().partition(|r| r.t >= scene);
-    let sum = |v: &[Range]| v.iter().map(|r| r.len).sum::<u64>();
     let (a, b) = (sum(&late), sum(&early));
     (late.into_iter().chain(early).collect(), a, b)
 }
@@ -188,7 +192,7 @@ pub(super) fn plan(ranges: &[Range], budget: u64, gap: u64, max: u64) -> Vec<Ran
     let mut joined: Vec<Range> = Vec::new();
     for r in ranges.iter().filter(|r| r.len > 0) {
         match joined.last_mut() {
-            Some(b) if b.file == r.file && r.offset >= b.offset && r.offset <= b.end() + gap => {
+            Some(b) if b.file == r.file && r.offset >= b.offset && r.offset <= b.end().saturating_add(gap) => {
                 b.len = b.end().max(r.end()) - b.offset;
             }
             _ => joined.push(*r),
@@ -255,6 +259,9 @@ pub(super) fn active() -> bool {
 
 /// A physical read of the title's source file.
 pub(super) fn on_read(name: &str, offset: u64, len: u64) {
+    if len == 0 || offset.checked_add(len).is_none() {
+        return;
+    }
     let mut guard = recorder();
     let Some(r) = guard.as_mut() else { return };
     let t = START.get().map_or(0, |s| s.elapsed().as_millis() as u32);
@@ -280,6 +287,10 @@ pub(super) fn on_read(name: &str, offset: u64, len: u64) {
     }
     if RECORDING.load(Relaxed) {
         r.events.push(Range { file, offset, len, t });
+        if r.events.len() >= MAX_EVENTS {
+            RECORDING.store(false, Relaxed);
+            ACTIVE.store(PREFETCHING.load(Relaxed), Relaxed);
+        }
     }
 }
 
@@ -333,7 +344,7 @@ pub(super) fn start(dir: PathBuf) {
     // `BOGDY_DSTORAGE_PREFETCH_RECORD=0`), and the next run prefetches it.
     let have_list = dir.join("prefetch.bin").is_file();
     let record_env = std::env::var_os("BOGDY_DSTORAGE_PREFETCH_RECORD");
-    let mut budget = env_u64("BOGDY_DSTORAGE_PREFETCH_MB").unwrap_or(DEFAULT_MB).saturating_mul(1 << 20);
+    let mut budget = env_u64("BOGDY_DSTORAGE_PREFETCH_MB").unwrap_or(DEFAULT_MB).min(MAX_BUDGET_MB) << 20;
     let record = match record_env {
         Some(v) => v == "1",
         None => budget > 0 && !have_list,
@@ -380,7 +391,6 @@ fn write_loop(list: &Path) {
             if r.events.len() == written {
                 continue;
             }
-            written = r.events.len();
             (r.names.clone(), r.events.clone())
         };
         let scene = SCENE_MS.load(Relaxed);
@@ -391,6 +401,14 @@ fn write_loop(list: &Path) {
         }
         if std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, list)).is_err() {
             tracing::warn!(list = %list.display(), "dstorage prefetch: the list cannot be written");
+        } else {
+            written = events.len();
+            if written >= MAX_EVENTS {
+                if let Some(r) = recorder().as_mut() {
+                    r.events = Vec::new();
+                }
+                return;
+            }
         }
     }
 }
@@ -406,18 +424,21 @@ fn free_physical() -> Option<u64> {
 
 /// Opens `path` for cached reads with a low I/O priority hint.
 fn open_low(path: &str) -> Option<std::fs::File> {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_IO_PRIORITY_HINT_INFO, FileIoPriorityHintInfo, IoPriorityHintLow, SetFileInformationByHandle,
     };
-    let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
-    // Normal caching: no NO_BUFFERING, so what is read stays in the cache.
-    let handle = super::super::files::CreateFileW(wide.as_ptr(), 0x8000_0000, 1, std::ptr::null(), 3, 0, std::ptr::null_mut());
-    if handle as isize == -1 {
+    // A cached list can be edited. Resolve only the title's virtual drives,
+    // never fall through to an arbitrary host path before mounts are ready.
+    if path.split(['/', '\\']).any(|part| part.trim_end() == "..") {
         return None;
     }
-    // SAFETY: a handle we just opened and nobody else owns.
-    let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    let wide: Vec<u16> = path.encode_utf16().collect();
+    let mapped = super::super::files::translate(&wide)?;
+    // Normal caching: no NO_BUFFERING, so what is read stays in the cache.
+    let path = std::ffi::OsString::from_wide(mapped.strip_suffix(&[0])?);
+    let file = std::fs::File::open(path).ok()?;
     let info = FILE_IO_PRIORITY_HINT_INFO { PriorityHint: IoPriorityHintLow };
     // SAFETY: `info` is valid for the size given. A refusal only keeps the
     // normal priority.
@@ -432,12 +453,22 @@ fn open_low(path: &str) -> Option<std::fs::File> {
     Some(file)
 }
 
+fn read_list(list: &Path) -> Option<List> {
+    use std::io::Read;
+    let mut text = String::new();
+    std::fs::File::open(list).ok()?.take(MAX_LIST_BYTES + 1).read_to_string(&mut text).ok()?;
+    if text.len() as u64 > MAX_LIST_BYTES {
+        return None;
+    }
+    parse(&text)
+}
+
 fn prefetch(list: &Path, budget: u64, min_free: u64) {
     use std::os::windows::fs::FileExt;
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
     // SAFETY: the pseudo handle of this thread.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) };
-    let Some(List { names, ranges, scene_ms }) = std::fs::read_to_string(list).ok().and_then(|t| parse(&t)) else {
+    let Some(List { names, ranges, scene_ms }) = read_list(list) else {
         tracing::warn!(list = %list.display(), "dstorage prefetch: no list to read (record a run first)");
         PF_FINISHED.store(true, Relaxed);
         return;
@@ -510,6 +541,9 @@ fn prefetch(list: &Path, budget: u64, min_free: u64) {
     }
     PF_MS.store(started.elapsed().as_millis() as u64, Relaxed);
     PF_FINISHED.store(true, Relaxed);
+    if let Some(summary) = line() {
+        tracing::info!("{summary}");
+    }
 }
 
 /// The recorder's index for `name`, added if it is new.
@@ -526,6 +560,13 @@ fn map_file(r: &mut Recorder, name: &str) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_overflowing_ranges_and_wrong_version() {
+        assert!(parse("bogdy-prefetch 20 -1\n").is_none());
+        let list = parse("bogdy-prefetch 2 -1\n0 18446744073709551615 2 file\n").unwrap();
+        assert!(list.ranges.is_empty());
+    }
 
     fn r(file: u32, offset: u64, len: u64) -> Range {
         Range { file, offset, len, t: 0 }
@@ -568,7 +609,7 @@ mod tests {
         let names: Vec<Box<str>> = vec![r"g:\game dir\a.pak".into(), r"g:\b.pak".into()];
         let ranges = [Range { t: 5, ..r(0, 4096, 100_000) }, r(1, 0, 7), Range { t: 99_000, ..r(0, 1 << 40, 1) }];
         let text = format(&names, &ranges, Some(60_000));
-        assert!(text.starts_with("larp-prefetch 2 60000
+        assert!(text.starts_with("bogdy-prefetch 2 60000
 "));
         assert_eq!(text.lines().nth(1), Some(r"5 4096 100000 g:\game dir\a.pak"));
         let l = parse(&text).unwrap();
@@ -578,10 +619,10 @@ mod tests {
 
     #[test]
     fn parse_rejects_a_foreign_header_and_skips_bad_lines() {
-        assert!(parse("larp-prefetch 1
+        assert!(parse("bogdy-prefetch 1
 0 1 x
 ").is_none());
-        let l = parse("larp-prefetch 2 -1
+        let l = parse("bogdy-prefetch 2 -1
 bad line
 1 5 0 z
 2 8 9 f

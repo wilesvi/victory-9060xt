@@ -39,6 +39,7 @@ $exe = Join-Path $out 'victory-amd.exe'
 Copy-Item -LiteralPath $built -Destination $exe
 # build.rs compiles the replacement shaders into <repo>\target\shader-replace whatever the target folder.
 Copy-Item -Recurse -LiteralPath (Join-Path $root 'target\shader-replace') -Destination (Join-Path $out 'shader-replace')
+Copy-Item -Recurse -LiteralPath (Join-Path $root 'target\shader-replace-amd') -Destination (Join-Path $out 'shader-replace-amd')
 $sha = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
 [ordered]@{ commit = $commit; dirty = $dirty; cpuTarget = $CpuTarget; profile = 'amd'; sha256 = $sha; built = (Get-Date).ToString('o') } |
     ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out 'build-info.json') -Encoding utf8

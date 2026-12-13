@@ -12,6 +12,16 @@ pub fn set_main_image(base: usize) {
     MAIN_IMAGE_BASE.store(base, Ordering::Release);
 }
 
+/// The `SizeOfImage` of the image mapped at `base` (from upstream#1525).
+pub(crate) fn image_size(base: usize) -> usize {
+    // SAFETY: a mapped image keeps its headers: `e_lfanew` at 0x3c, and the
+    // 64-bit optional header's `SizeOfImage` at NT headers + 0x50.
+    unsafe {
+        let nt = base + ((base + 0x3c) as *const u32).read_unaligned() as usize;
+        ((nt + 0x50) as *const u32).read_unaligned() as usize
+    }
+}
+
 pub fn main_image() -> Option<usize> {
     match MAIN_IMAGE_BASE.load(Ordering::Acquire) {
         0 => None,
@@ -181,101 +191,46 @@ pub fn title() -> Title {
         .unwrap_or_default()
 }
 
-/// Gives the process the console's millisecond timers. Titles pace
-/// themselves with short waits (the title's audio mixer sleeps
-/// about 4 ms per 5.3 ms block) and cannot tune the timer on the console;
-/// a desktop process waits in 15.6 ms ticks unless it asks for finer ones,
-/// and Windows 11 drops that request while the window is hidden unless the
-/// process opts out. Process-wide, for the whole run.
+/// Gives the process the console's millisecond timers and opts it out of
+/// Windows background power throttling (EcoQoS). Titles pace themselves with
+/// short waits (the title's audio mixer sleeps about 4 ms per 5.3 ms block)
+/// and cannot tune the timer on the console; a desktop process waits in
+/// 15.6 ms ticks unless it asks for finer ones, and Windows 11 drops both the
+/// timer resolution and CPU execution speed (EcoQoS) while the window is
+/// unfocused or occluded (e.g. Alt-Tabbed behind a browser during pipeline
+/// compilation) unless the process explicitly opts out. Process-wide, for the
+/// whole run.
 pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_STATE,
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
         ProcessPowerThrottling, SetProcessInformation,
     };
-    let high_qos = high_qos_on(bogdy_core::switches::var("BOGDY_HIGH_QOS").as_deref());
-    let keep = PROCESS_POWER_THROTTLING_STATE {
-        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: throttling_control(high_qos),
-        StateMask: 0,
-    };
-    // SAFETY: plain process settings; `keep` outlives the call.
-    let set = unsafe {
-        let set = SetProcessInformation(
-            GetCurrentProcess(),
-            ProcessPowerThrottling,
-            (&raw const keep).cast(),
-            size_of_val(&keep) as u32,
-        ) != 0;
+    // Call separately so Windows 10 (which does not know IGNORE_TIMER_RESOLUTION)
+    // still applies the EXECUTION_SPEED opt-out cleanly.
+    for flag in [
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+    ] {
+        let keep = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: flag,
+            StateMask: 0,
+        };
+        // SAFETY: plain process settings; `keep` outlives the call.
+        unsafe {
+            SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                (&raw const keep).cast(),
+                size_of_val(&keep) as u32,
+            );
+        }
+    }
+    // SAFETY: process-wide timer resolution request.
+    unsafe {
         timeBeginPeriod(1);
-        set
-    };
-    bogdy_gpu::v12::note(
-        "HIGH_QOS",
-        match (high_qos, set) {
-            (false, _) => "off",
-            (true, true) => "on",
-            (true, false) => "on (refused)",
-        },
-    );
-    ahead_of_other_programs();
-}
-
-/// `BOGDY_HIGH_QOS` (v1.4, opt-in; `1`/`on`):
-/// the process opts out of execution-speed throttling (EcoQoS) along with
-/// the timer-resolution one, so Windows does not infer a low QoS for it
-/// (for instance while its window is not in front) and run its threads on
-/// parked or slowed cores. Microsoft: `SetProcessInformation`, "EcoQoS ...
-/// should not be used for performance critical or foreground" work; a
-/// `ControlMask` bit with its `StateMask` bit clear turns that throttling
-/// off.
-fn high_qos_on(asked: Option<&str>) -> bool {
-    matches!(asked.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("1" | "on" | "true" | "yes"))
-}
-
-/// The power-throttling kinds the process turns off.
-fn throttling_control(high_qos: bool) -> u32 {
-    use windows_sys::Win32::System::Threading::{
-        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
-    };
-    if high_qos {
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION | PROCESS_POWER_THROTTLING_EXECUTION_SPEED
-    } else {
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
     }
-}
-
-#[cfg(test)]
-#[test]
-fn should_opt_out_of_ecoqos_unless_switched_off() {
-    use windows_sys::Win32::System::Threading::{
-        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
-    };
-    assert!(!high_qos_on(None));
-    assert!(high_qos_on(Some("1")));
-    assert!(!high_qos_on(Some(" 0 ")));
-    assert!(!high_qos_on(Some("OFF")));
-    assert_eq!(throttling_control(false), PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION);
-    assert_eq!(
-        throttling_control(true),
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION | PROCESS_POWER_THROTTLING_EXECUTION_SPEED
-    );
-}
-
-/// The title's streaming thread runs below normal priority (on the console
-/// nobody else wants its core) and does all of the title's loading: a
-/// program that keeps the processors busy at normal priority (a build, a
-/// virus scan) starves it. With `BOGDY_PROCESS_PRIORITY=above` the process
-/// runs above normal, as long as it runs (larp PR #996 has it on by
-/// default; here opt-in until an A/B shows it does not starve OBS or
-/// Discord sharing the processors). Unset, `normal` or `0`: as started.
-#[cfg(windows)]
-fn ahead_of_other_programs() {
-    use windows_sys::Win32::System::Threading::{ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass};
-    if !std::env::var("BOGDY_PROCESS_PRIORITY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("above")) {
-        return;
-    }
-    // SAFETY: a plain process setting.
-    let set = unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) } != 0;
-    tracing::info!(set, "the process runs above normal priority (BOGDY_PROCESS_PRIORITY=above)");
 }

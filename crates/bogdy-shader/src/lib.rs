@@ -39,7 +39,7 @@ pub enum ShaderError {
 
 /// The translator's own sources, by which translations kept on disk tell
 /// whether this translator made them (`bogdy-gpu` `shader_cache`): a
-/// rebuild that changed no file here keeps them (the fork bogdy-amd,
+/// rebuild that changed no file here keeps them (the fork upstream,
 /// 4436f8f1). Every source file of the crate but the data files of the
 /// rules by hash (`emit/by_hash/*.rs` and `emit/sites/table.rs`, the
 /// tables read by the code of `emit::by_hash` and `emit::sites`): each
@@ -52,19 +52,24 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("dxil.rs"),
         include_str!("emit/alike.rs"),
         include_str!("emit/bitcode.rs"),
+        include_str!("emit/bitcode/loops.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/pairs.rs"),
-        include_str!("emit/bitcode/uniform.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/counted.rs"),
+        include_str!("emit/f16native.rs"),
         include_str!("emit/halves.rs"),
         include_str!("emit/host.rs"),
+        include_str!("emit/interphigh.rs"),
         include_str!("emit/intersect.rs"),
         include_str!("emit/lower.rs"),
         include_str!("emit/made.rs"),
+        include_str!("emit/meshcounts.rs"),
+        include_str!("emit/meshexact.rs"),
         include_str!("emit/mod.rs"),
         include_str!("emit/own_bits.rs"),
+        include_str!("emit/postfx.rs"),
         include_str!("emit/rect.rs"),
         include_str!("emit/rayquery.rs"),
         include_str!("emit/sampler.rs"),
@@ -88,32 +93,35 @@ pub fn sources() -> &'static [&'static str] {
 }
 
 /// The switches the translation of a shader reads (`BOGDY_...`): part of
-/// what a kept translation was made with.
+/// what a kept translation was made with. The screen effect options
+/// (`BOGDY_DEPTH_OF_FIELD`, `BOGDY_VIGNETTE`, `BOGDY_DARK_EDGES` and their `F10`
+/// rows) are not among them: the translator reads none of them, `bogdy-gpu`'s
+/// `shader_cache` takes them from the settings and keys only the programs they change
+/// ([`emit::with_postfx_strips`]).
 pub const SWITCHES: &[&str] = &[
-    "BOGDY_BARRIER_GROUP_UAV",
+    "BOGDY_AMD_CBV_SENTINEL",
+    "BOGDY_AMD_HANG_GUARD",
+    "BOGDY_AMD_PLAIN_BRANCHES",
+    "BOGDY_AMD_THREAD_JOINS",
+    "BOGDY_AMD_STRICT_FP",
     "BOGDY_BVH_FENCES",
-    "BOGDY_ACCESS_CLAMP",
-    "BOGDY_F16_HIGH_INTERP",
+    "BOGDY_CLASSIFIER_UINT",
+    "BOGDY_CMP_SAMPLER_FIX",
+    "BOGDY_COHERENT_VIEWS",
+    "BOGDY_F16_NATIVE",
     "BOGDY_HEAP_FIRST_LANE",
-    "BOGDY_NATIVE_F16_RNE",
-    "BOGDY_NATIVE_F16_MATH",
-    "BOGDY_HEAP_NONUNIFORM",
-    "BOGDY_HOST_WAVE",
-    "BOGDY_IO_HALF_FIX",
-    "BOGDY_LOOP_REPORT",
+    "BOGDY_INTERP_HIGH_HALF",
+    "BOGDY_JOIN_EDGES",
     "BOGDY_LIMIT_EXITS",
-    "BOGDY_MESH_COUNTS",
+    "BOGDY_LOOP_EXIT",
+    "BOGDY_LOOP_REPORT",
+    "BOGDY_LOOP_SHAPE",
+    "BOGDY_LOOP_SHAPE_DEMOTE",
+    "BOGDY_LOOP_SHAPE_OFF",
     "BOGDY_MESH_EDGE_FLAGS",
+    "BOGDY_MESH_EXACT",
     "BOGDY_NO_LIVE_QUADS",
-    "BOGDY_QUAD_LIVE",
-    "BOGDY_REFUSED_RETRY",
+    "BOGDY_PLAIN_INTS",
     "BOGDY_SHADER_LOOP_LIMIT",
     "BOGDY_SHADER_OPT",
-    "BOGDY_WIDE_BALLOTS",
-    "BOGDY_RDNA4_F16",
-    "BOGDY_VEC_SBUFFER",
-    "BOGDY_UNIFORM_LOADS",
-    "BOGDY_V14_SHADER_RULES",
-    "BOGDY_AMD_NO_WIDEN",
-    "BOGDY_SPLIT_WAVE64",
 ];

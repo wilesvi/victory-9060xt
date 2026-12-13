@@ -18,25 +18,13 @@ pub fn run(
     use bogdy_hle::{HleResolver, HostPolicy};
     use bogdy_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
-    // Before anything else lands below 4 GiB: room for the title's
-    // 32-bit graphics heap (`BOGDY_LOW_WINDOW_MB`).
-    if execute {
-        bogdy_hle::modules::xmem::reserve_low_window();
-        // The AMD driver's shader cache folder size, for a boot that stops
-        // with the address space below 4 GiB full (`BOGDY_DXC_CACHE_LOG`).
-        bogdy_hle::modules::xmem::log_dxc_cache();
-        // An unsupported card (RDNA1 and older) ends the run with a message
-        // and exit code 78 (`bogdy_gpu::unsupported`).
-        bogdy_hle::unsupported::arm();
-    }
     // A title that relaunched itself: the old process must be gone first.
     bogdy_hle::modules::lifecycle::wait_for_previous();
     let cfg = bogdy_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = bogdy_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
-    let build = bogdy_game::identify(&hash);
-    match build {
+    match bogdy_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
     }
@@ -53,7 +41,6 @@ pub fn run(
     if let Some(heartbeat) = bogdy_loader::watchdog_heartbeat(image.base(), &prepared.original_hash) {
         bogdy_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
     }
-    quiet_title_watchdog(image.base(), &prepared.original_hash);
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
@@ -97,15 +84,6 @@ pub fn run(
     });
     println!("console        {}", bogdy_hle::console::current().name());
     bogdy_hle::cardmem::ask(card_budget.map(|mb| mb << 20));
-    let imports = image.info().imports.iter().chain(&image.info().delay_imports);
-    let absent = absent_title_dlls(imports.map(|m| m.dll.as_str()), |name| title_dir.join(name).is_file());
-    if !absent.is_empty() {
-        anyhow::bail!(
-            "missing game file(s) in {dir}: {files}. They are part of the game itself: check that the selected              folder is the one with the game's .exe, that your antivirus has not quarantined them, and restore              them from your own copy. / Faltan archivos del juego en {dir}: {files}.",
-            dir = title_dir.display(),
-            files = absent.join(", "),
-        );
-    }
     let dlls = bogdy_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
         println!("title dll      {name} at {:#x}", dll.base());
@@ -145,87 +123,144 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
-    // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
-    // and PC Keyboard key-cap prompts:
-    //   BOGDY_PROMPTS=auto (default):
-    //     BOGDY_CONTROLS=auto: follow the last device used, prompts already on
-    //       screen included (key caps after a key or the mouse; PlayStation
-    //       symbols after a DualSense/DS4; stock Xbox prompts after another
-    //       pad). Until anything is used, as below. Idea: larp #3135, #5365.
-    //     otherwise, chosen once at start (idea: larp fe27a174):
-    //       BOGDY_CONTROLS=mnk                      -> keyboard key caps
-    //       a DualSense/DS4 pad is connected        -> PlayStation prompts
-    //       BOGDY_CONTROLS=pad, or an XInput pad    -> stock Xbox prompts
-    //       no controller at all                    -> keyboard key caps
-    //   BOGDY_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
-    //   BOGDY_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
-    //   BOGDY_PROMPTS=xbox|pad: keep stock Xbox prompts
-    {
-        use bogdy_game::prompts::Style;
-        let asked = prompts_asked(std::env::var("BOGDY_PROMPTS").ok().as_deref());
-        let at_start = match asked {
-            PromptsAsked::Auto => auto_prompt_style(),
-            PromptsAsked::Xbox => None,
-            PromptsAsked::Forced(style) => Some(style),
-        };
-        let live = asked == PromptsAsked::Auto
-            && bogdy_hle::modules::gameinput::mouse::controls_mode()
-                == bogdy_hle::modules::gameinput::mouse::ControlsMode::Auto;
-        let plan: Option<(Vec<Style>, bogdy_game::prompts::hook::Pick, &str)> = if live {
-            Some((
-                vec![Style::KeyCaps, Style::PlayStation],
-                Box::new(move || follow_last_input(bogdy_hle::modules::gameinput::last_input(), at_start)),
-                "Following the last device used",
-            ))
-        } else {
-            at_start.map(|style| {
-                let label = match style {
-                    Style::PlayStation => "PlayStation symbols",
-                    Style::KeyCaps => "Keyboard key caps",
-                };
-                let pick: bogdy_game::prompts::hook::Pick = Box::new(move || Some(style));
-                (vec![style], pick, label)
-            })
-        };
-        if let Some((styles, pick, label)) = plan {
-            if styles.contains(&Style::KeyCaps) && bogdy_hle::modules::gameinput::mouse::mnk_enabled() {
-                bogdy_game::prompts::use_bound_keys(
-                    bogdy_hle::modules::gameinput::mouse::bound_keys(),
-                );
+    // Issue #121 / #96: prevent Windows display sleep and screensavers while playing
+    // (especially on gamepad / cutscenes where no mouse/keyboard events arrive).
+    struct SleepInhibitGuard;
+    impl Drop for SleepInhibitGuard {
+        fn drop(&mut self) {
+            unsafe extern "system" {
+                fn SetThreadExecutionState(es_flags: u32) -> u32;
             }
-
-            if let Some(b) = build {
-                match unsafe { bogdy_game::prompts::hook::install(&image, b.key_prompts, styles, pick) } {
-                    Ok(()) => println!("prompts        {label}: hook placed"),
-                    Err(refused) => println!("prompts        {label}: {refused}"),
-                }
+            const ES_CONTINUOUS: u32 = 0x8000_0000;
+            // SAFETY: resets this thread's execution-state request on exit.
+            unsafe {
+                SetThreadExecutionState(ES_CONTINUOUS);
             }
         }
-        bogdy_hle::modules::gameinput::install_dualsense_triggers();
     }
+    let _sleep_guard = {
+        unsafe extern "system" {
+            fn SetThreadExecutionState(es_flags: u32) -> u32;
+        }
+        const ES_CONTINUOUS: u32 = 0x8000_0000;
+        const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+        const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
+        // SAFETY: Win32 kernel32 call with valid documented flags.
+        unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+        }
+        SleepInhibitGuard
+    };
+    // On-screen button prompts (PC keyboard key caps, PlayStation, or stock Xbox):
+    //   BOGDY_PROMPTS env var overrides; otherwise `Prompts` in `bindings.ini`
+    //   (`auto` selects PC keyboard key caps whenever `bindings.ini` is active).
+    {
+        use bogdy_game::prompts::Style;
+        use bogdy_hle::modules::gameinput::mnk::{self, PromptMode};
+        let env_style = std::env::var("BOGDY_PROMPTS")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase());
+        enum SelectedPrompts {
+            Auto,
+            Fixed(Style),
+            Off,
+        }
+        let selected = match env_style.as_deref() {
+            Some("0" | "off" | "xbox" | "none") => SelectedPrompts::Off,
+            Some("playstation" | "ps" | "dualsense") => SelectedPrompts::Fixed(Style::PlayStation),
+            Some("keys" | "keycaps" | "keyboard" | "kb") => SelectedPrompts::Fixed(Style::KeyCaps),
+            Some("auto") => SelectedPrompts::Auto,
+            _ => match mnk::prompt_mode() {
+                PromptMode::Auto => SelectedPrompts::Auto,
+                PromptMode::Keys => SelectedPrompts::Fixed(Style::KeyCaps),
+                PromptMode::PlayStation => SelectedPrompts::Fixed(Style::PlayStation),
+                PromptMode::Xbox => SelectedPrompts::Off,
+            },
+        };
+        if mnk::enabled() {
+            bogdy_game::prompts::use_bound_keys(mnk::bound_keys());
+        }
+        if let Some(b) = bogdy_game::identify(&hash) {
+            match selected {
+                SelectedPrompts::Auto => {
+                    let at_start = if bogdy_hle::modules::gameinput::playstation::connected() {
+                        Some(Style::PlayStation)
+                    } else if bogdy_hle::modules::gameinput::xinput_connected() {
+                        None
+                    } else if mnk::enabled() {
+                        Some(Style::KeyCaps)
+                    } else {
+                        None
+                    };
+                    let pick: bogdy_game::prompts::hook::Pick = Box::new(move || {
+                        use bogdy_hle::modules::gameinput::LastInput;
+                        match bogdy_hle::modules::gameinput::last_input() {
+                            None => at_start,
+                            Some(LastInput::KeyboardMouse) => Some(Style::KeyCaps),
+                            Some(LastInput::PlayStationPad) => Some(Style::PlayStation),
+                            Some(LastInput::Pad) => None,
+                        }
+                    });
+                    // SAFETY: image is mapped and no title threads run yet.
+                    match unsafe {
+                        bogdy_game::prompts::hook::install(
+                            &image,
+                            b.key_prompts,
+                            vec![Style::KeyCaps, Style::PlayStation],
+                            pick,
+                        )
+                    } {
+                        Ok(()) => println!("prompts        live auto (KBM / PlayStation / Xbox): hook placed"),
+                        Err(refused) => println!("prompts        live auto: {refused}"),
+                    }
+                }
+                SelectedPrompts::Fixed(style) => {
+                    let label = match style {
+                        Style::PlayStation => "PlayStation symbols",
+                        Style::KeyCaps => "Keyboard key caps",
+                    };
+                    let pick: bogdy_game::prompts::hook::Pick = Box::new(move || Some(style));
+                    // SAFETY: image is mapped and no title threads run yet.
+                    match unsafe {
+                        bogdy_game::prompts::hook::install(&image, b.key_prompts, vec![style], pick)
+                    } {
+                        Ok(()) => println!("prompts        {label}: hook placed"),
+                        Err(refused) => println!("prompts        {label}: {refused}"),
+                    }
+                }
+                SelectedPrompts::Off => {}
+            }
+        }
+    }
+    // DualSense adaptive triggers, R2 notch, PS5 rumble curve, light bar and
+    // USB haptics (ported from upstream #1525/#1380/#1672): hooks into
+    // the title before it runs, and their release when `run` returns.
+    bogdy_hle::modules::gameinput::install_dualsense_triggers();
+    struct PadReleaseGuard;
+    impl Drop for PadReleaseGuard {
+        fn drop(&mut self) {
+            bogdy_hle::modules::gameinput::shutdown();
+        }
+    }
+    let _pad_release = PadReleaseGuard;
     // Which processors title threads run on, before anything starts one.
     bogdy_hle::modules::placement::start();
     // The settings file before the hooks that read it.
     bogdy_hle::settings::load(bogdy_hle::runtime::title().settings_file());
-    if let Some(res) = bogdy_hle::settings::requested_resolution() {
-        crate::hooks::ui_pool_for_resolution(
-            &hash,
-            image.base(),
-            matches!(console, Console::SeriesS),
-            res,
-        );
-        crate::hooks::mode_list_for_resolution(&hash, image.base(), res);
-    }
     bogdy_loader::report_crashes();
+    if std::env::var_os("BOGDY_PARACHUTE_GUARD").is_some_and(|value| value == "1") {
+        if bogdy_loader::enable_parachute_guard(&hash, image.base()) {
+            tracing::info!("parachute mission guard enabled");
+        } else {
+            tracing::warn!("parachute mission guard unavailable for this title image");
+        }
+    }
     bogdy_loader::log_crashes_to(temp.with_file_name("crashes.log"));
-    // A console close or Ctrl+C named in the log (v1.0.1: a run ended silently).
-    crate::console_ctrl::watch();
     bogdy_hle::modules::kernel::report_host_aborts();
+    bogdy_hle::modules::kernel::save_pipelines_on_console_close();
     bogdy_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
     bogdy_hle::modules::d3d12x::stacks_at_stall(bogdy_loader::dump_stacks);
-    // Where the CPU goes, per thread (`BOGDY_CPU_REPORT=1`; unset: nothing; larp #5406).
-    bogdy_hle::cpureport::install(image.base(), image.info().size_of_image as usize);
     #[cfg(feature = "diagnostics")]
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
@@ -233,33 +268,43 @@ pub fn run(
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
-    crate::hooks::tint_lookup_exit(&hash, image.base());
-    crate::hooks::audio_mix_unlock(&hash, image.base());
+    crate::hooks::spatial_audio_init(&hash, image.base());
+    // SAFETY: the image matches the original hash and the title has not started.
+    unsafe { crate::hooks::audio_mix_unlock(&hash, image.base()) };
     crate::hooks::capacities(&hash, image.base());
+    // SAFETY: this is the mapped image for this hash, before the title runs.
+    unsafe { crate::hooks::range_allocator(&hash, image.base()) };
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
+    bogdy_hle::mouselook::install_for(&hash, image.base());
+    bogdy_hle::vehicle::install_for(&hash, image.base());
+    // Waking the title's job workers at its main thread's task-graph joins
+    // (`BOGDY_JOIN_WAKE`, opt-in, default off).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { bogdy_hle::joinwake::install(&hash, image.base()) };
+    bogdy_hle::native_actions::install_for(&hash, image.base());
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
-    dlss(&hash, &image)?;
+    let rr_at_start = dlss(&hash, &image)?;
+    apply_denoiser_patches(&hash, image.base(), rr_at_start);
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
-    crate::hooks::lod_scale(&hash, image.base());
-    crate::hooks::lod_scales(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
+    crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::population(&hash, image.base());
+    crate::hooks::aim_vignette(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
-    // The title's range allocator: slot ensure under its lock, -1 never a free node (xmem #466).
-    crate::range_allocator::install(&hash, image.base());
-    // The mouse on the world map (build 1.0.2.1 only), before the title runs.
-    // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { bogdy_hle::mapmouse::install(image.base()) };
+    crate::weather::install(&hash, image.base());
+    // VIctory Bogdy V2.2: `BOGDY_NO_SPEED_DROP=1`: the title keeps rising texture bands at speed (off by default).
+    // SAFETY: the mapped title image; the hold only writes one f32 global of it.
+    unsafe { bogdy_hle::speeddrop::install(&hash, image.base()) };
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
@@ -267,13 +312,6 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
-    // Direct 1:1 mouse camera (`BOGDY_MOUSE_CAMERA=direct`), before the title runs.
-    // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { bogdy_hle::mousehook::install(image.base()) };
-    // Keyboard driving, the vehicle camera auto-center switch and the
-    // pilot-seat keys (ported from larp, Darner lineage).
-    // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { bogdy_hle::vehicle::install(&hash, image.base()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -286,10 +324,13 @@ pub fn run(
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
     // SAFETY: imports are bound; from here on we run title code.
-    let main = unsafe { Arc::new(image).spawn_main(dlls, bogdy_hle::modules::placement::title_main_thread)? };
+    let main = unsafe { Arc::new(image).spawn_main(dlls, bogdy_hle::modules::placement::main_title_thread)? };
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    // A direct entry-point return bypasses the CRT exit hook. Drain before
+    // the loader's atexit handler ends the other threads.
+    bogdy_hle::modules::lifecycle::drain_saves();
     println!("title exited with {code}");
     Ok(())
 }
@@ -340,19 +381,23 @@ fn bvh_builder(image: &bogdy_loader::LoadedImage, hash: &str) -> Result<()> {
 /// detoured to the FidelityFX path. Everything is checked first (the build's
 /// hooks, the imports, NGX and AMD's runtime on the host device); each of
 /// the two missing is said, and with neither the title is left as it is.
-fn dlss(hash: &str, image: &bogdy_loader::LoadedImage) -> Result<()> {
+fn dlss(hash: &str, image: &bogdy_loader::LoadedImage) -> Result<bool> {
     use bogdy_hle::dlss;
+    let mode = bogdy_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode);
     if !dlss::wanted() {
-        return Ok(());
+        if let Some(mode) = mode {
+            crate::hooks::upscaler_fallback(image.base(), &mode);
+        }
+        return Ok(false);
     }
     let not_used = |why: &str| {
         println!("dlss           not used: {why}");
         dlss::not_used(why);
     };
     const DLL: &str = "amd_fidelityfx_loader_xbox";
-    let Some(mode) = bogdy_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode) else {
+    let Some(mode) = mode else {
         not_used("no hooks for this build (the upscaler's pick)");
-        return Ok(());
+        return Ok(false);
     };
     let imports = [
         ("ffxCreateContext", dlss::create_context as *const () as usize),
@@ -362,11 +407,15 @@ fn dlss(hash: &str, image: &bogdy_loader::LoadedImage) -> Result<()> {
     ];
     if let Some((missing, _)) = imports.iter().find(|(symbol, _)| image.bound_import(DLL, symbol).is_none()) {
         not_used(&format!("no import {missing}"));
-        return Ok(());
+        return Ok(false);
     }
     // Each upscaler readied by itself: one missing leaves the other.
     let mut ready = false;
-    for (upscaler, name, prepared) in [(dlss::DLSS, "DLSS", dlss::prepare()), (dlss::FSR, "FSR", bogdy_hle::fsr::prepare())] {
+    for (upscaler, name, prepared) in [
+        (dlss::DLSS, "DLSS", dlss::prepare()),
+        (dlss::FSR, "FSR", bogdy_hle::fsr::prepare()),
+        (dlss::XESS, "XeSS", bogdy_hle::xess::prepare()),
+    ] {
         match prepared {
             Ok(line) => {
                 println!("dlss           {name}: {line}");
@@ -379,8 +428,9 @@ fn dlss(hash: &str, image: &bogdy_loader::LoadedImage) -> Result<()> {
         }
     }
     if !ready {
-        not_used("neither DLSS nor FSR is there");
-        return Ok(());
+        crate::hooks::upscaler_fallback(image.base(), &mode);
+        not_used("none of DLSS, FSR and XeSS is there");
+        return Ok(false);
     }
     // The imports first: only the FidelityFX path calls them, and it is not
     // taken until the pick is detoured. The console's FidelityFX code is
@@ -389,16 +439,50 @@ fn dlss(hash: &str, image: &bogdy_loader::LoadedImage) -> Result<()> {
         image.hook_import(DLL, symbol, entry)?;
         tracing::debug!("hook: {symbol} (BOGDY_UPSCALER)");
     }
-    if crate::hooks::upscaler_mode(image.base(), &mode) {
+    let hooked = crate::hooks::upscaler_mode(image.base(), &mode);
+    if hooked {
         // Frame generation goes by the upscaler dispatch's inputs.
         crate::hooks::camera_source(hash, image.base());
-        // Each generator's answer: NGX's where DLSS's prepare made it
-        // ready, AMD's where its runtime loads (`bogdy_hle::ffx::prepare`).
+        // Each generator's answer: DLSS's where Streamline is set up,
+        // AMD's where its runtime loads (`bogdy_hle::ffx::prepare`).
         for line in bogdy_hle::dlssfg::prepare() {
             println!("dlss           {line}");
         }
     }
-    Ok(())
+    Ok(hooked && dlss::rr_at_start() && bogdy_hle::rr::asked())
+}
+
+fn apply_denoiser_patches(hash: &str, base: usize, _rr_active: bool) {
+    let Some(build) = bogdy_game::identify(hash) else {
+        return;
+    };
+    let setting = std::env::var("BOGDY_TITLE_DENOISERS").unwrap_or_default();
+    let setting = setting.trim();
+    // Keep the title's reflection & shadow denoisers intact by default even
+    // when Ray Reconstruction is active: disabling the reflection spatial
+    // filters causes car-window red/salmon reflection artifacts and up to
+    // 16-34% reflective-scene GPU regressions (PR #930 A/B). Explicit opt-in
+    // remains available via `BOGDY_TITLE_DENOISERS=0` or `=reflections`.
+    let (why, lists): (&str, &[&[bogdy_game::CodePatch]]) = if setting == "0" {
+        ("BOGDY_TITLE_DENOISERS=0", &[build.denoiser_filters, build.denoiser_histories])
+    } else if setting.eq_ignore_ascii_case("reflections") {
+        ("BOGDY_TITLE_DENOISERS=reflections", &[build.denoiser_filters])
+    } else {
+        ("", &[])
+    };
+    let mut patched = 0usize;
+    for list in lists {
+        for p in *list {
+            // SAFETY: checked `expect` bytes inside the mapped title image before title threads start.
+            match unsafe { bogdy_loader::patch(base + p.rva, p.expect, p.write) } {
+                Ok(()) => patched += 1,
+                Err(e) => tracing::warn!(patch = p.name, rva = format_args!("{:#x}", p.rva), "{why}: denoiser patch skipped: {e}"),
+            }
+        }
+    }
+    if patched > 0 {
+        println!("dlss           {why}: patched {patched} title denoiser site(s)");
+    }
 }
 
 /// The debugging aids (README): scheduled stack dumps.
@@ -532,236 +616,5 @@ impl LoaderLock {
             self.free.notify_one();
         }
         result
-    }
-}
-
-/// `BOGDY_TITLE_WATCHDOG=0` (larp 59bffbb, from VIctory-NVIDIA aee4c45a):
-/// the title's watchdog is told to quit. It ends the process when its
-/// heartbeat has not changed for 30 one-second ticks, by writing to address
-/// 0 (`+0x23cf683`, which reads as a crash, often after `+0x2215c35`); the
-/// layer feeds the heartbeat while pipelines are made, but a stall elsewhere
-/// (stream-in, a long driver call) still trips it. The flag is set again
-/// every half second, as the title may clear it while it starts. Only on
-/// the retail 1.0.2.1 executable and only when the trap bytes are where
-/// they were found. Off by default: with it a real hang stays a hang
-/// instead of ending.
-fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) {
-    let asked = std::env::var("BOGDY_TITLE_WATCHDOG").is_ok_and(|v| v.trim() == "0");
-    if !asked {
-        return;
-    }
-    let Some(flag) = bogdy_loader::watchdog_quit_flag(base, hash) else {
-        tracing::warn!("BOGDY_TITLE_WATCHDOG=0: the title's watchdog is not where it is in 1.0.2.1; left alone");
-        return;
-    };
-    tracing::info!("BOGDY_TITLE_WATCHDOG=0: the title's 30 s watchdog is told to quit");
-    let started = std::thread::Builder::new().name("bogdy-watchdog-off".to_owned()).spawn(move || {
-        loop {
-            // SAFETY: a byte of the image's writable data (the flag the
-            // watchdog reads), found by `watchdog_quit_flag`.
-            let byte = unsafe { &*(flag as *const std::sync::atomic::AtomicU8) };
-            byte.fetch_or(1, std::sync::atomic::Ordering::SeqCst);
-            std::thread::sleep(std::time::Duration::from_millis(500));
-        }
-    });
-    if let Err(error) = started {
-        tracing::warn!(%error, "BOGDY_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit");
-    }
-}
-
-/// Libraries the game ships beside its executable and cannot start without.
-const TITLE_LIBRARIES: [&str; 4] =
-    ["libHttpClient.GDK.dll", "Bink2Scarlett.dll", "XboxBvhBuilder.dll", "amd_fidelityfx_loader_xbox.dll"];
-
-/// Those of [`TITLE_LIBRARIES`] the executable imports and the folder does not have.
-fn absent_title_dlls<'a>(imports: impl Iterator<Item = &'a str>, there: impl Fn(&str) -> bool) -> Vec<&'static str> {
-    let imports: Vec<String> = imports.map(str::to_ascii_lowercase).collect();
-    TITLE_LIBRARIES
-        .into_iter()
-        .filter(|name| imports.contains(&name.to_ascii_lowercase()) && !there(name))
-        .collect()
-}
-
-#[cfg(test)]
-mod title_library_tests {
-    use super::*;
-
-    #[test]
-    fn names_only_imported_libraries_that_are_not_there() {
-        let imports = ["kernel32.dll", "libhttpclient.gdk.dll", "bink2scarlett.dll"];
-        let absent = absent_title_dlls(imports.into_iter(), |name| name == "Bink2Scarlett.dll");
-        assert_eq!(absent, ["libHttpClient.GDK.dll"]);
-        assert!(absent_title_dlls(imports.into_iter(), |_| true).is_empty());
-    }
-}
-
-/// What `BOGDY_PROMPTS` asks for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PromptsAsked {
-    /// `auto`, and unset, empty or unknown.
-    Auto,
-    /// `xbox` (or `pad`): the title's own prompts.
-    Xbox,
-    /// `playstation` (`ps`, `dualsense`) or `keys` (`keycaps`, `keyboard`, `kb`).
-    Forced(bogdy_game::prompts::Style),
-}
-
-/// `BOGDY_PROMPTS`: trimmed, case ignored; an unknown word is `auto` with a
-/// warning. `pad` is another name for `xbox` (idea: larp fix/prompts-pad-alias).
-fn prompts_asked(value: Option<&str>) -> PromptsAsked {
-    use bogdy_game::prompts::Style;
-    let Some(word) = value.map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty()) else {
-        return PromptsAsked::Auto;
-    };
-    match word.as_str() {
-        "auto" => PromptsAsked::Auto,
-        "xbox" | "pad" => PromptsAsked::Xbox,
-        "playstation" | "ps" | "dualsense" => PromptsAsked::Forced(Style::PlayStation),
-        "keys" | "keycaps" | "keyboard" | "kb" => PromptsAsked::Forced(Style::KeyCaps),
-        other => {
-            tracing::warn!(
-                value = other,
-                "BOGDY_PROMPTS: unknown value ignored (auto, xbox, pad, playstation, ps, dualsense, keys, keycaps, keyboard, kb)"
-            );
-            PromptsAsked::Auto
-        }
-    }
-}
-
-/// The prompt style `BOGDY_PROMPTS=auto` picks at start: key caps when
-/// mouse & keyboard is asked for (`BOGDY_CONTROLS=mnk`) or no controller is
-/// connected, PlayStation symbols for a DualSense/DS4, else the stock Xbox
-/// prompts (`None`). Idea: larp fe27a174.
-fn auto_prompt_style() -> Option<bogdy_game::prompts::Style> {
-    use bogdy_hle::modules::gameinput::{self, mouse::ControlsMode};
-    let mode = gameinput::mouse::controls_mode();
-    let style = pick_prompt_style(mode, gameinput::playstation_pad_present, gameinput::xinput_pad_present);
-    tracing::info!(
-        controls = match mode {
-            ControlsMode::Mnk => "mnk",
-            ControlsMode::Pad => "pad",
-            ControlsMode::Auto => "auto",
-        },
-        style = match style {
-            Some(bogdy_game::prompts::Style::KeyCaps) => "key caps",
-            Some(bogdy_game::prompts::Style::PlayStation) => "PlayStation",
-            None => "Xbox",
-        },
-        "prompts: BOGDY_PROMPTS=auto picked the button style at start"
-    );
-    style
-}
-
-/// What `BOGDY_PROMPTS=auto` shows under `BOGDY_CONTROLS=auto` for the last
-/// device used: key caps for the keyboard and mouse, PlayStation symbols for
-/// a native DualSense/DS4, and for another pad (XInput or SDL, which do not
-/// say what it is) PlayStation symbols when a PlayStation pad was there at
-/// start, else the stock Xbox prompts (`None`). `at_start` until anything is
-/// used. Idea: larp #3135.
-fn follow_last_input(
-    last: Option<bogdy_hle::modules::gameinput::LastInput>,
-    at_start: Option<bogdy_game::prompts::Style>,
-) -> Option<bogdy_game::prompts::Style> {
-    use bogdy_game::prompts::Style;
-    use bogdy_hle::modules::gameinput::LastInput;
-    match last {
-        None => at_start,
-        Some(LastInput::KeyboardMouse) => Some(Style::KeyCaps),
-        Some(LastInput::PlayStationPad) => Some(Style::PlayStation),
-        Some(LastInput::Pad) => (at_start == Some(Style::PlayStation)).then_some(Style::PlayStation),
-    }
-}
-
-/// [`auto_prompt_style`]'s choice; the pad checks are asked only when needed
-/// (an empty XInput slot is slow to answer).
-fn pick_prompt_style(
-    mode: bogdy_hle::modules::gameinput::mouse::ControlsMode,
-    playstation_pad: impl FnOnce() -> bool,
-    xinput_pad: impl FnOnce() -> bool,
-) -> Option<bogdy_game::prompts::Style> {
-    use bogdy_game::prompts::Style;
-    use bogdy_hle::modules::gameinput::mouse::ControlsMode;
-    if mode == ControlsMode::Mnk {
-        Some(Style::KeyCaps)
-    } else if playstation_pad() {
-        Some(Style::PlayStation)
-    } else if mode == ControlsMode::Pad || xinput_pad() {
-        None
-    } else {
-        Some(Style::KeyCaps)
-    }
-}
-
-#[cfg(test)]
-mod prompt_style_tests {
-    use super::{PromptsAsked, follow_last_input, pick_prompt_style, prompts_asked};
-    use bogdy_game::prompts::Style;
-    use bogdy_hle::modules::gameinput::LastInput;
-    use bogdy_hle::modules::gameinput::mouse::ControlsMode;
-
-    #[test]
-    fn prompts_variable_maps_each_word_to_its_style() {
-        let asked = |v: &str| prompts_asked(Some(v));
-        assert_eq!(prompts_asked(None), PromptsAsked::Auto, "unset");
-        assert_eq!(asked("auto"), PromptsAsked::Auto);
-        assert_eq!(asked("xbox"), PromptsAsked::Xbox);
-        assert_eq!(asked(" Pad "), PromptsAsked::Xbox);
-        for v in ["playstation", "ps", "dualsense", " PS "] {
-            assert_eq!(asked(v), PromptsAsked::Forced(Style::PlayStation), "{v:?}");
-        }
-        for v in ["keys", "keycaps", "keyboard", "kb", "Keys\r"] {
-            assert_eq!(asked(v), PromptsAsked::Forced(Style::KeyCaps), "{v:?}");
-        }
-    }
-
-    #[test]
-    fn prompts_variable_reads_empty_and_unknown_as_auto() {
-        for v in ["", "key", "playstation5", "1"] {
-            assert_eq!(prompts_asked(Some(v)), PromptsAsked::Auto, "{v:?}");
-        }
-    }
-
-    #[test]
-    fn mouse_and_keyboard_asked_for_shows_key_caps_even_with_pads() {
-        assert_eq!(pick_prompt_style(ControlsMode::Mnk, || true, || true), Some(Style::KeyCaps));
-    }
-
-    #[test]
-    fn playstation_pad_shows_playstation_symbols() {
-        assert_eq!(pick_prompt_style(ControlsMode::Auto, || true, || false), Some(Style::PlayStation));
-        assert_eq!(pick_prompt_style(ControlsMode::Pad, || true, || false), Some(Style::PlayStation));
-    }
-
-    #[test]
-    fn xbox_pad_or_pad_mode_keeps_xbox_prompts() {
-        assert_eq!(pick_prompt_style(ControlsMode::Auto, || false, || true), None);
-        assert_eq!(pick_prompt_style(ControlsMode::Pad, || false, || false), None);
-    }
-
-    #[test]
-    fn no_controller_shows_key_caps() {
-        assert_eq!(pick_prompt_style(ControlsMode::Auto, || false, || false), Some(Style::KeyCaps));
-    }
-
-    #[test]
-    fn mnk_never_asks_about_pads() {
-        let style = pick_prompt_style(
-            ControlsMode::Mnk,
-            || panic!("PlayStation check asked"),
-            || panic!("XInput check asked"),
-        );
-        assert_eq!(style, Some(Style::KeyCaps));
-    }
-
-    #[test]
-    fn auto_prompts_follow_the_last_device_used() {
-        for at_start in [None, Some(Style::KeyCaps), Some(Style::PlayStation)] {
-            assert_eq!(follow_last_input(None, at_start), at_start, "nothing used yet");
-            assert_eq!(follow_last_input(Some(LastInput::KeyboardMouse), at_start), Some(Style::KeyCaps));
-            assert_eq!(follow_last_input(Some(LastInput::PlayStationPad), at_start), Some(Style::PlayStation));
-        }
-        assert_eq!(follow_last_input(Some(LastInput::Pad), Some(Style::KeyCaps)), None);
-        assert_eq!(follow_last_input(Some(LastInput::Pad), None), None);
-        assert_eq!(follow_last_input(Some(LastInput::Pad), Some(Style::PlayStation)), Some(Style::PlayStation));
     }
 }

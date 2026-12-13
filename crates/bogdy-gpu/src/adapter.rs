@@ -10,7 +10,7 @@
 //!   log prints at start (`host adapters:`), or a part of its name
 //!   (`BOGDY_ADAPTER=RTX`, any case).
 //! - A per-app choice in Windows (Settings > Display > Graphics) for
-//!   `larp.exe` is followed: DXGI's first card is then the one Windows
+//!   `upstream.exe` is followed: DXGI's first card is then the one Windows
 //!   chose, as before.
 //! - With one hardware card, nothing changes: DXGI's first card.
 //! - With several, the first of DXGI's high-performance order, when DXGI's
@@ -176,7 +176,7 @@ pub(crate) struct Picked<A> {
 /// Makes the device with `make` on the picked card (`Some`), and when that
 /// fails, on DXGI's first card (`None`), as before the pick: a picked card
 /// that cannot run the layer (an older dedicated card without enhanced
-/// barriers, a card its driver stopped) must not keep larp from starting
+/// barriers, a card its driver stopped) must not keep upstream from starting
 /// where it started before. A picked card that is DXGI's first is not tried
 /// twice. True with the result: it fell back.
 pub(crate) fn make_with_fallback<A, T, E: std::fmt::Display>(

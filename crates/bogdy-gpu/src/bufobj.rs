@@ -65,6 +65,20 @@ pub(crate) mod seen;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod rings;
 
+/// `BOGDY_OBJECT_DIRECT=1` (opt-in, default off; upstream #5707): an
+/// object's copy in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`),
+/// written in place at a write lock's close where safe
+/// (`crate::shadow::objdirect`). Read once.
+pub(crate) fn direct_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("BOGDY_OBJECT_DIRECT").is_ok_and(|v| {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+        })
+    })
+}
+
 /// The heap an object of the class lies in.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(u8)]
@@ -273,11 +287,11 @@ static OBJECTS: RwLock<BTreeMap<usize, Arc<Object>>> = RwLock::new(BTreeMap::new
 static ANY: AtomicBool = AtomicBool::new(false);
 
 fn objects() -> std::sync::RwLockReadGuard<'static, BTreeMap<usize, Arc<Object>>> {
-    crate::lockwait::read(crate::lockwait::Site::ObjectsRead, &OBJECTS)
+    OBJECTS.read().unwrap_or_else(|e| e.into_inner())
 }
 
 fn objects_mut() -> std::sync::RwLockWriteGuard<'static, BTreeMap<usize, Arc<Object>>> {
-    crate::lockwait::write(crate::lockwait::Site::ObjectsWrite, &OBJECTS)
+    OBJECTS.write().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Whether any object was registered.

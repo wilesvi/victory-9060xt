@@ -74,6 +74,9 @@ pub(crate) fn aliases_of_range(
     fewer_than: usize,
     mut each: impl FnMut(usize),
 ) {
+    if len == 0 {
+        return;
+    }
     let v = views();
     let first = at / ALIAS_BLOCK;
     let end = at.saturating_add(len).div_ceil(ALIAS_BLOCK);
@@ -237,7 +240,7 @@ mod tests {
     }
 
     /// Not a check: how long the views of a frame reset take to look up, by
-    /// block and by range (`cargo test --release -p larp-gpu -- --ignored
+    /// block and by range (`cargo test --release -p bogdy-gpu -- --ignored
     /// --nocapture titleviews`). The shape measured in game: about 28,000
     /// views, most of 5 to 33 or more blocks, most blocks shown at a few
     /// other addresses.

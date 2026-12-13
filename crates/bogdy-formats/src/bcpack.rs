@@ -12,10 +12,8 @@
 //! the BC7 control codes and the dictionaries are constants of the format,
 //! kept in `bcpack-tables.bin` beside this file ([`Tables::builtin`]).
 
+use std::cell::RefCell;
 use std::fmt;
-
-/// x86_64 only, like the rest of the workspace.
-mod avx2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Error(pub &'static str);
@@ -31,103 +29,6 @@ impl std::error::Error for Error {}
 const MODELS: usize = 128;
 const BUCKETS: usize = 9;
 const HISTORY: usize = 256;
-
-thread_local! {
-    /// Per-thread BC7 history ring, reused across calls ([`history_reuse`]).
-    static BC7_HISTORY: std::cell::RefCell<Vec<(Bc7Ep, Bc7Ix)>> = const { std::cell::RefCell::new(Vec::new()) };
-    /// Per-thread BC6H history ring, reused across calls ([`history_reuse`]).
-    static BC6_HISTORY: std::cell::RefCell<Vec<(Bc6Ep, Bc6Ix)>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// VIctory Bogdy (beta20, default since then): the BC7 and BC6H history rings
-/// are kept per thread instead of allocated and zeroed at every call;
-/// `VICTORY_BC_HISTORY_REUSE=0` makes a new one each call, as before. [`pick`]
-/// reads only slots written earlier in the same call (reference 0 is the
-/// zero block), so the answer is the same. From Darner (TrustNo1,
-/// GPL-3.0-or-later) bfc8c50 via the tyr0nsur/Darner mirror.
-fn history_reuse() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BC_HISTORY_REUSE").is_none_or(|v| v != "0"))
-}
-
-/// VIctory Bogdy v1.2: how the BC7 dictionary's index words are read.
-/// `BOGDY_BC7_DICT_FIX=1` reads the 32 words after the widths as the entry's
-/// indices (pixel 0 first); `0` is the older reading that skipped the first
-/// word and so held every dictionary index one pixel early. Default: see
-/// [`DICT_FIX_DEFAULT`]. The decoded store's identity includes the choice.
-/// Idea from larp (GPL-3.0-or-later) PR 218 / larp-amd 7d850ae9, rewritten
-/// here from its public description.
-pub fn bc7_dict_fix() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var_os("BOGDY_BC7_DICT_FIX") {
-        Some(v) if v == "0" => false,
-        Some(v) if v == "1" => true,
-        _ => DICT_FIX_DEFAULT,
-    })
-}
-
-/// Whether [`bc7_dict_fix`] is on when the variable is unset.
-const DICT_FIX_DEFAULT: bool = false;
-
-/// BC7 blocks whose indices came from the dictionary (a reference past the
-/// block's own history), counted once per call of the BC7 decoder.
-static DICT_BLOCKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// The BC7 blocks decoded through the dictionary since the last call (the
-/// blocks `BOGDY_BC7_DICT_FIX` changes the decoding of).
-pub fn dict_blocks_take() -> u64 {
-    DICT_BLOCKS.swap(0, std::sync::atomic::Ordering::Relaxed)
-}
-
-/// A history ring of [`HISTORY`] entries: the thread's own, given back when
-/// dropped, under [`history_reuse`] (and when the thread's is not in use),
-/// else a new one.
-struct Ring<T: 'static> {
-    home: Option<&'static std::thread::LocalKey<std::cell::RefCell<Vec<T>>>>,
-    v: Vec<T>,
-}
-
-impl<T: Clone + Default + 'static> Ring<T> {
-    fn take(home: &'static std::thread::LocalKey<std::cell::RefCell<Vec<T>>>) -> Self {
-        if history_reuse()
-            && let Some(mut v) = home.with(|cell| cell.try_borrow_mut().ok().map(|mut v| std::mem::take(&mut *v)))
-        {
-            if v.len() != HISTORY {
-                v = vec![T::default(); HISTORY];
-            }
-            return Ring { home: Some(home), v };
-        }
-        Ring { home: None, v: vec![T::default(); HISTORY] }
-    }
-}
-
-impl<T: 'static> std::ops::Deref for Ring<T> {
-    type Target = [T];
-    fn deref(&self) -> &[T] {
-        &self.v
-    }
-}
-
-impl<T: 'static> std::ops::DerefMut for Ring<T> {
-    fn deref_mut(&mut self) -> &mut [T] {
-        &mut self.v
-    }
-}
-
-impl<T: 'static> Drop for Ring<T> {
-    fn drop(&mut self) {
-        if let Some(home) = self.home {
-            let v = std::mem::take(&mut self.v);
-            // (Not during the thread's teardown: then it is freed.)
-            let _ = home.try_with(|cell| {
-                if let Ok(mut slot) = cell.try_borrow_mut() {
-                    *slot = v;
-                }
-            });
-        }
-    }
-}
-
 const DICTIONARY: usize = 255;
 /// rANS: decode while the state is above this, read while below.
 const LOW: u32 = 1 << 24;
@@ -140,11 +41,7 @@ const BUILTIN: &[u8] = include_bytes!("bcpack-tables.bin");
 /// What decides this decoder's output: its source and its tables. The
 /// storage module's store of decoded results is valid only for the decoder
 /// that filled it, and is emptied when either changes.
-pub const IDENTITY: [&[u8]; 3] = [
-    include_bytes!("bcpack.rs"),
-    include_bytes!("bcpack/avx2.rs"),
-    BUILTIN,
-];
+pub const IDENTITY: [&[u8]; 2] = [include_bytes!("bcpack.rs"), BUILTIN];
 
 /// Bytes of the table file (see [`Tables::parse`]).
 pub const TABLES_SIZE: usize = MODELS * BUCKETS * 2
@@ -200,8 +97,20 @@ pub struct Tables {
     bucket: Box<[[u8; 256]; MODELS]>,
     /// ceil(2^32 / freq): exact division for the offsets inside a bucket.
     recip: [[u64; BUCKETS]; MODELS],
-    /// The same per model in one block, for the AVX2 lanes.
-    models: Box<[avx2::ModelTable; MODELS]>,
+    /// Per model, `(start[m][1..9] - 1) ^ 0x8000` for signed 16-bit SIMD
+    /// bucket comparisons across all 16 lanes at once.
+    #[cfg(target_arch = "x86_64")]
+    simd_start_m1_bias: [[u16; 8]; MODELS],
+    /// Indexed by `(model << 4) | bucket`: low 16 bits = effective start
+    /// (`1` for bucket 0, `start[m][b]` for `b > 0`), high 16 bits = effective
+    /// frequency (`freq[m][0] - 1` for bucket 0, `freq[m][b]` for `b > 0`).
+    #[cfg(target_arch = "x86_64")]
+    simd_start_freq: Box<[u32; MODELS * 16]>,
+    /// Indexed by `(model << 4) | bucket`: `0` for bucket 0, `1` sentinel when
+    /// `b > 0 && freq[m][b] == 1` (since `ceil(2^32 / freq) >= 65538` for all
+    /// `freq >= 2`), otherwise `recip[m][b] as u32`.
+    #[cfg(target_arch = "x86_64")]
+    simd_recip: Box<[u32; MODELS * 16]>,
     rank1: [u8; 256],
     rank3a: [u8; 64],
     rank3c: [u8; 256],
@@ -243,15 +152,15 @@ impl Tables {
     /// alpha 64 B and colour 256 B, BC4 64 B, BC5 64 B), 512 u16 BC7 control
     /// words, then 255 dictionary entries per format in format order: BC1
     /// 6 + 16 B, BC3 8 + 32 B, BC4 2 + 16 B, BC5 4 + 32 B, BC6H (u8 mode,
-    /// 12 u16, u8 mode, 16 i16), BC7 (u16 control, 24 u16, 2 u8, 2 B,
-    /// 16 + 15 i16). Little-endian, no padding. Every model must tile 65536.
+    /// 12 u16, u8 mode, 16 i16), BC7 (u16 control, 24 u16, 2 u8, 32 i16).
+    /// Little-endian, no padding. Every model must tile 65536.
     pub fn parse(bytes: &[u8]) -> Result<Tables, Error> {
-        Self::parse_with(bytes, bc7_dict_fix())
+        Tables::parse_with(bytes, old_bc7_reading())
     }
 
-    /// [`Tables::parse`] with the BC7 dictionary reading chosen by the
-    /// caller (`dict_fix`: see [`bc7_dict_fix`]).
-    pub fn parse_with(bytes: &[u8], dict_fix: bool) -> Result<Tables, Error> {
+    /// [`Tables::parse`], with the BC7 dictionary's indices read as before
+    /// the fix when `old_bc7` is set (see [`old_bc7_reading`]).
+    pub fn parse_with(bytes: &[u8], old_bc7: bool) -> Result<Tables, Error> {
         if bytes.len() != TABLES_SIZE {
             return Err(Error("table file has the wrong size"));
         }
@@ -260,6 +169,12 @@ impl Tables {
         let mut start = [[0u32; BUCKETS + 1]; MODELS];
         let mut bucket = Box::new([[0u8; 256]; MODELS]);
         let mut recip = [[0u64; BUCKETS]; MODELS];
+        #[cfg(target_arch = "x86_64")]
+        let mut simd_start_m1_bias = [[0u16; 8]; MODELS];
+        #[cfg(target_arch = "x86_64")]
+        let mut simd_start_freq = Box::new([0u32; MODELS * 16]);
+        #[cfg(target_arch = "x86_64")]
+        let mut simd_recip = Box::new([0u32; MODELS * 16]);
         for m in 0..MODELS {
             for f in &mut freq[m] {
                 *f = u32::from(r.u16());
@@ -283,8 +198,25 @@ impl Tables {
                 let first = (window as u32) << 8;
                 *b = start[m][1..].iter().filter(|&&s| s <= first).count() as u8;
             }
+            #[cfg(target_arch = "x86_64")]
+            {
+                for k in 0..8 {
+                    simd_start_m1_bias[m][k] = ((start[m][k + 1] - 1) as u16) ^ 0x8000;
+                }
+                let base = m << 4;
+                // Bucket 0: effective start = 1, effective freq = freq[0] - 1, recip = 0.
+                simd_start_freq[base] = 1 | ((freq[m][0] - 1) << 16);
+                simd_recip[base] = 0;
+                for b in 1..used {
+                    simd_start_freq[base + b] = start[m][b] | (freq[m][b] << 16);
+                    simd_recip[base + b] = if freq[m][b] == 1 {
+                        1
+                    } else {
+                        recip[m][b] as u32
+                    };
+                }
+            }
         }
-        let models = avx2::models(&freq, &start);
         let rank1 = r.bytes();
         let rank3a = r.bytes();
         let rank3c = r.bytes();
@@ -343,19 +275,21 @@ impl Tables {
                     bits: [r.u8(), r.u8()],
                     ..Default::default()
                 };
-                if dict_fix {
-                    // Two sets of 16 indices follow the widths directly; the
-                    // first word is pixel 0's index (the entry is a
-                    // `{ u8 bits[2]; i16 ix[2][16]; }` struct).
-                    for v in ix.ix.as_flattened_mut() {
+                // The 32 index slots follow the widths. The first word holds
+                // the widths again in all entries but the first, yet the
+                // console's decoder (GDK BCPack.dll, compared byte for byte on
+                // the title's streams) takes it as pixel 0's index: read the
+                // old way, the stored indices land one pixel early and BC7
+                // blocks built from the dictionary come out wrong. The last
+                // word spills into set 1, which no entry uses (0 bits).
+                if old_bc7 {
+                    // The reading before the fix: skip the word, 31 indices.
+                    r.u16();
+                    for v in &mut ix.ix.as_flattened_mut()[..31] {
                         *v = r.u16() as i16;
                     }
                 } else {
-                    // The reading before BOGDY_BC7_DICT_FIX: the word after
-                    // the widths skipped, every index one pixel early.
-                    r.u16();
-                    // Only 15 slots for set 1, which no entry uses (0 bits).
-                    for v in &mut ix.ix.as_flattened_mut()[..31] {
+                    for v in ix.ix.as_flattened_mut() {
                         *v = r.u16() as i16;
                     }
                 }
@@ -367,7 +301,12 @@ impl Tables {
             start,
             bucket,
             recip,
-            models,
+            #[cfg(target_arch = "x86_64")]
+            simd_start_m1_bias,
+            #[cfg(target_arch = "x86_64")]
+            simd_start_freq,
+            #[cfg(target_arch = "x86_64")]
+            simd_recip,
             rank1,
             rank3a,
             rank3c,
@@ -384,16 +323,33 @@ impl Tables {
     }
 }
 
-/// Which lanes [`decode`] runs: AVX2 where the CPU has it, else (or with
-/// `BOGDY_BCPACK_SCALAR=1`) scalar.
-pub fn lanes_in_use() -> &'static str {
-    if avx2::on() { "AVX2" } else { "scalar" }
+/// `BOGDY_BCPACK_OLD_BC7=1`: read the BC7 dictionary's indices as before the
+/// fix (skip the word after the widths, 31 indices), for an A/B. Off by
+/// default: that reading differs from the console's decoder.
+pub fn old_bc7_reading() -> bool {
+    std::env::var_os("BOGDY_BCPACK_OLD_BC7").is_some_and(|v| v == "1")
+}
+
+const MAX_RETAINED_RECORDS: usize = 8 << 20;
+
+thread_local! {
+    static RECORDS: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Unpacks `src` (BC number `bc`, 1 and 3-7) into `dst`, whose length gives
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    decode_impl(bc, src, dst, tables, true)
+}
+
+fn decode_impl(
+    bc: u8,
+    src: &[u8],
+    dst: &mut [u8],
+    tables: &Tables,
+    simd: bool,
+) -> Result<(), Error> {
     let block = match bc {
         1 | 4 => 8,
         3 | 5 | 6 | 7 => 16,
@@ -411,72 +367,36 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         6 => (&[3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4], 2),
         _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
     };
-    if records_reuse() {
-        let mut records = RECORDS.with(|r| std::mem::take(&mut *r.borrow_mut()));
-        let result = decode_with(bc, block, widths, per, blocks, src, dst, tables, &mut records);
-        if records.capacity() <= RECORDS_KEEP_MAX {
-            RECORDS.with(|r| *r.borrow_mut() = records);
-        }
-        result
-    } else {
-        let mut records = Vec::new();
-        decode_with(bc, block, widths, per, blocks, src, dst, tables, &mut records)
-    }
-}
-
-/// The largest records buffer a thread keeps between calls (64 MiB: a 4K
-/// BC7 needs about 32 MB). Larger ones are freed after their call.
-const RECORDS_KEEP_MAX: usize = 64 << 20;
-
-thread_local! {
-    /// Per-thread records buffer, reused across calls ([`records_reuse`]).
-    static RECORDS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// VIctory Bogdy v1.4 (opt-in, `BOGDY_BCPACK_REUSE=1`): [`decode`] keeps its records buffer per
-/// thread instead of allocating (and zeroing) `blocks * stride` bytes at
-/// every call. Without it each call allocates a new zeroed one each call,
-/// as before. The buffer is re-zeroed to its new length before each use,
-/// so the lanes see exactly the bytes a fresh buffer would give.
-fn records_reuse() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("BOGDY_BCPACK_REUSE").is_some_and(|v| v == "1"))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn decode_with(
-    bc: u8,
-    block: usize,
-    widths: &[u8],
-    per: usize,
-    blocks: usize,
-    src: &[u8],
-    dst: &mut [u8],
-    tables: &Tables,
-    records: &mut Vec<u8>,
-) -> Result<(), Error> {
     let stride = widths.len() * per;
-    // Same contents as `vec![0u8; blocks * stride]`, without a new
-    // allocation when the kept buffer is large enough.
-    records.clear();
-    records.resize(blocks * stride, 0);
-    if avx2::on() {
-        avx2::lanes(tables, widths, per, blocks, src, records)?;
-    } else {
-        let mut next = src.iter().copied();
-        lanes(tables, widths, per, blocks, |_| next.next(), records)?;
-    }
-    let records = records.chunks_exact(stride);
-    let out = dst.chunks_exact_mut(block);
-    let t = tables;
-    match bc {
-        1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
-        3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
-        4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
-        5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
-        6 => bc6(records, out, &t.bc6),
-        _ => bc7(records, out, t),
-    }
+    RECORDS.with(|scratch| {
+        let mut records = scratch.borrow_mut();
+        records.clear();
+        records.resize(blocks * stride, 0);
+        let res = (|| {
+            if simd {
+                lanes_decode(tables, widths, per, blocks, src, &mut records)?;
+            } else {
+                let mut next = src.iter().copied();
+                lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
+            }
+            let records = records.chunks_exact(stride);
+            let out = dst.chunks_exact_mut(block);
+            let t = tables;
+            match bc {
+                1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
+                3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
+                4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
+                5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
+                6 => bc6(records, out, &t.bc6),
+                _ => bc7(records, out, t),
+            }
+        })();
+        if records.capacity() > MAX_RETAINED_RECORDS {
+            records.clear();
+            records.shrink_to(MAX_RETAINED_RECORDS);
+        }
+        res
+    })
 }
 
 // Lanes.
@@ -658,6 +578,552 @@ fn lanes(
     Ok(())
 }
 
+/// Decodes `src` into `records` using runtime-dispatched AVX2 SIMD when
+/// available, falling back to [`lanes`] on other CPUs.
+fn lanes_decode(
+    t: &Tables,
+    widths: &[u8],
+    per: usize,
+    blocks: usize,
+    src: &[u8],
+    records: &mut [u8],
+) -> Result<(), Error> {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support was checked immediately above.
+        return unsafe { simd::lanes_avx2(t, widths, per, blocks, src, records) };
+    }
+    let mut next = src.iter().copied();
+    lanes(t, widths, per, blocks, |_| next.next(), records)
+}
+
+#[cfg(target_arch = "x86_64")]
+mod simd {
+    use std::arch::x86_64::*;
+
+    use super::{Error, LOW, ROUND_BYTES, Tables};
+
+    #[repr(C, align(64))]
+    struct Align64<T>(T);
+
+    /// Base symbol of each bucket: `[0, 1, 2, 4, 8, 16, 32, 64, 128, ...]`.
+    const BASE_SYM_LUT: [u8; 16] = [0, 1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0];
+
+    /// For each 8-bit mask `m`, `EXPAND_SHUF[m][i]` gives the contiguous source
+    /// byte index `popcnt(m & ((1 << i) - 1))` when bit `i` is set, else `0x80`.
+    const EXPAND_SHUF: [[u8; 8]; 256] = {
+        let mut table = [[0x80u8; 8]; 256];
+        let mut m = 0usize;
+        while m < 256 {
+            let mut idx = 0u8;
+            let mut i = 0usize;
+            while i < 8 {
+                if (m >> i) & 1 != 0 {
+                    table[m][i] = idx;
+                    idx += 1;
+                }
+                i += 1;
+            }
+            m += 1;
+        }
+        table
+    };
+
+    /// For each 8-bit mask `m`, `EXPAND_BLEND[m][i]` is `0xFF` when bit `i` is
+    /// set and `0x00` when clear (for `vblendvb` / byte masking).
+    const EXPAND_BLEND: [[u8; 8]; 256] = {
+        let mut table = [[0u8; 8]; 256];
+        let mut m = 0usize;
+        while m < 256 {
+            let mut i = 0usize;
+            while i < 8 {
+                if (m >> i) & 1 != 0 {
+                    table[m][i] = 0xff;
+                }
+                i += 1;
+            }
+            m += 1;
+        }
+        table
+    };
+
+    #[inline(always)]
+    fn schedule_take(want: u16, src_rem: usize) -> (usize, u16, u16) {
+        let total_wants = want.count_ones() as usize;
+        if total_wants <= ROUND_BYTES && total_wants <= src_rem {
+            return (total_wants, want, 0);
+        }
+        let can_take = total_wants.min(ROUND_BYTES).min(src_rem);
+        let mut take = 0u16;
+        let mut rem = want;
+        for _ in 0..can_take {
+            let lowbit = rem & rem.wrapping_neg();
+            take |= lowbit;
+            rem ^= lowbit;
+        }
+        let overflow = if can_take == ROUND_BYTES && total_wants > ROUND_BYTES {
+            want ^ take
+        } else {
+            0
+        };
+        (can_take, take, overflow)
+    }
+
+    #[inline(always)]
+    fn read_u64_tail(src: &[u8], src_pos: usize) -> u64 {
+        if src_pos + 8 <= src.len() {
+            // SAFETY: checked `src_pos + 8 <= src.len()`.
+            unsafe { src.as_ptr().add(src_pos).cast::<u64>().read_unaligned() }
+        } else {
+            let mut tmp = [0u8; 8];
+            let rem = src.len() - src_pos;
+            tmp[..rem].copy_from_slice(&src[src_pos..]);
+            u64::from_le_bytes(tmp)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn flush_row(
+        records: &mut [u8],
+        n_lanes: usize,
+        per: usize,
+        stride: usize,
+        pos: usize,
+        row0: &mut __m128i,
+        row_syms: __m128i,
+    ) {
+        if per == 1 {
+            // 12 lanes, 1 symbol/block => 12 bytes exact at `pos * 12`.
+            let base = pos * stride;
+            debug_assert!(base + 12 <= records.len());
+            // SAFETY: `pos < blocks`, `stride == 12`, `records.len() == blocks * 12`.
+            unsafe {
+                let dst = records.as_mut_ptr().add(base);
+                _mm_storel_epi64(dst.cast(), row_syms);
+                let hi = _mm_extract_epi32::<2>(row_syms) as u32;
+                dst.add(8).cast::<u32>().write_unaligned(hi);
+            }
+        } else if pos & 1 == 0 {
+            *row0 = row_syms;
+        } else {
+            let base = (pos >> 1) * stride;
+            debug_assert!(base + stride <= records.len());
+            // SAFETY: `pos >> 1 < blocks`, `stride == n_lanes * 2` (24 or 32).
+            unsafe {
+                let lo16 = _mm_unpacklo_epi8(*row0, row_syms);
+                let hi16 = _mm_unpackhi_epi8(*row0, row_syms);
+                let dst = records.as_mut_ptr().add(base);
+                _mm_storeu_si128(dst.cast(), lo16);
+                if n_lanes == 16 {
+                    _mm_storeu_si128(dst.add(16).cast(), hi16);
+                } else {
+                    _mm_storel_epi64(dst.add(16).cast(), hi16);
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn avx2_mask_blend_u8(m: u16) -> __m128i {
+        _mm_set_epi64x(
+            u64::from_le_bytes(EXPAND_BLEND[(m >> 8) as usize]) as i64,
+            u64::from_le_bytes(EXPAND_BLEND[(m & 0xff) as usize]) as i64,
+        )
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn avx2_mask_u32_lo_hi(m: u16) -> (__m256i, __m256i) {
+        let b = unsafe { avx2_mask_blend_u8(m) };
+        let lo = _mm256_cvtepi8_epi32(b);
+        let hi = _mm256_cvtepi8_epi32(_mm_srli_si128::<8>(b));
+        (lo, hi)
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn avx2_decode_half(
+        x_cur: __m256i,
+        b32: __m256i,
+        model_shl4: __m256i,
+        sf_ptr: *const i32,
+        rc_ptr: *const i32,
+        v_0xffff: __m256i,
+        v_one: __m256i,
+    ) -> (__m256i, __m256i) {
+        let idx = _mm256_or_si256(model_shl4, b32);
+        let (sf, rc) = unsafe {
+            (
+                _mm256_i32gather_epi32::<4>(sf_ptr, idx),
+                _mm256_i32gather_epi32::<4>(rc_ptr, idx),
+            )
+        };
+
+        let slot = _mm256_and_si256(x_cur, v_0xffff);
+        let eff_start = _mm256_and_si256(sf, v_0xffff);
+        let eff_freq = _mm256_srli_epi32(sf, 16);
+        let offset = _mm256_sub_epi32(slot, eff_start);
+
+        let prod_even = _mm256_mul_epu32(offset, rc);
+        let prod_odd = _mm256_mul_epu32(_mm256_srli_epi64(offset, 32), _mm256_srli_epi64(rc, 32));
+        let q_even = _mm256_srli_epi64(prod_even, 32);
+        let q_mul = _mm256_blend_epi32::<0xAA>(q_even, prod_odd);
+        let unit_m = _mm256_cmpeq_epi32(rc, v_one);
+        let q = _mm256_blendv_epi8(q_mul, offset, unit_m);
+
+        // Algebraic identity mod 2^32:
+        // `(x >> 16) * f + (offset - q * f) == ((x >> 16) - q) * f + offset`.
+        let x_dec = _mm256_add_epi32(
+            _mm256_mullo_epi32(_mm256_sub_epi32(_mm256_srli_epi32(x_cur, 16), q), eff_freq),
+            offset,
+        );
+        (x_dec, q)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn lanes_avx2(
+        t: &Tables,
+        widths: &[u8],
+        per: usize,
+        blocks: usize,
+        src: &[u8],
+        records: &mut [u8],
+    ) -> Result<(), Error> {
+        let n_lanes = widths.len();
+        debug_assert!(n_lanes == 12 || n_lanes == 16);
+        debug_assert!(per == 1 || per == 2);
+        let stride = n_lanes * per;
+        let active_mask: u16 = if n_lanes == 16 { 0xffff } else { 0x0fff };
+
+        let mut width_arr = [0u8; 16];
+        width_arr[..n_lanes].copy_from_slice(widths);
+
+        let mut phase = [0u8; 16];
+        let mut lane_s = Align64([[0u16; 16]; 8]);
+
+        let mut stalled: u16 = 0;
+        let mut need: u16 = active_mask;
+        let mut has_latch: u16 = 0;
+        let mut out_valid: u16 = 0;
+        let mut in_phase3: u16 = 0;
+        let mut reset_mask: u16 = 0;
+        let mut long_mask: u16 = 0;
+
+        let mut x_lo = _mm256_setzero_si256();
+        let mut x_hi = _mm256_setzero_si256();
+        let mut left_lo = _mm256_setzero_si256();
+        let mut left_hi = _mm256_setzero_si256();
+        let mut model_lo = _mm256_setzero_si256();
+        let mut model_hi = _mm256_setzero_si256();
+        let mut latch_bytes = _mm_setzero_si128();
+        let mut out_bytes = _mm_setzero_si128();
+        let mut row_syms = _mm_setzero_si128();
+        let mut row0 = _mm_setzero_si128();
+
+        let v_zero = _mm256_setzero_si256();
+        let v_one = _mm256_set1_epi32(1);
+        let v_sign = _mm256_set1_epi32(0x8000_0000u32 as i32);
+        let v_low_bias = _mm256_set1_epi32((LOW ^ 0x8000_0000) as i32);
+        let v_0xffff = _mm256_set1_epi32(0xffff);
+        let v_8000 = _mm256_set1_epi16(0x8000u16 as i16);
+        let base_sym_lut = unsafe { _mm_loadu_si128(BASE_SYM_LUT.as_ptr().cast()) };
+
+        let sf_ptr: *const i32 = t.simd_start_freq.as_ptr().cast();
+        let rc_ptr: *const i32 = t.simd_recip.as_ptr().cast();
+
+        let total_pos = blocks * per;
+        let mut pos = 0usize;
+        let mut done: u16 = 0;
+        let mut idle = 0u32;
+        let mut src_pos = 0usize;
+
+        while pos < total_pos {
+            let step_mask = active_mask & !stalled;
+            let p3_mask = step_mask & in_phase3;
+            let non_p3 = step_mask & !in_phase3;
+
+            // 1. Header / length transitions (rare).
+            if non_p3 != 0 {
+                let mut m = non_p3 & has_latch;
+                if m != 0 {
+                    let mut latch_arr = [0u8; 16];
+                    let mut left_arr = [0u32; 16];
+                    let mut model_arr = [0u32; 16];
+                    unsafe {
+                        _mm_storeu_si128(latch_arr.as_mut_ptr().cast(), latch_bytes);
+                        _mm256_storeu_si256(left_arr.as_mut_ptr().cast(), left_lo);
+                        _mm256_storeu_si256(left_arr.as_mut_ptr().add(8).cast(), left_hi);
+                        _mm256_storeu_si256(model_arr.as_mut_ptr().cast(), model_lo);
+                        _mm256_storeu_si256(model_arr.as_mut_ptr().add(8).cast(), model_hi);
+                    }
+                    while m != 0 {
+                        let j = m.trailing_zeros() as usize;
+                        let bit = 1u16 << j;
+                        m ^= bit;
+                        let b = latch_arr[j];
+                        has_latch &= !bit;
+                        need |= bit;
+                        match phase[j] {
+                            0 => {
+                                let group = width_arr[j] - (b >> 6);
+                                let model = usize::from(group * 16 + (b & 15));
+                                model_arr[j] = (model as u32) << 4;
+                                let s = &t.simd_start_m1_bias[model];
+                                for k in 0..8 {
+                                    lane_s.0[k][j] = s[k];
+                                }
+                                if b & 0x10 != 0 {
+                                    reset_mask |= bit;
+                                } else {
+                                    reset_mask &= !bit;
+                                }
+                                if b & 0x20 != 0 {
+                                    long_mask |= bit;
+                                } else {
+                                    long_mask &= !bit;
+                                }
+                                left_arr[j] = 0;
+                                phase[j] = 1;
+                            }
+                            1 if long_mask & bit != 0 => {
+                                left_arr[j] = u32::from(b);
+                                phase[j] = 2;
+                            }
+                            1 => {
+                                left_arr[j] = u32::from(b) + 1;
+                                phase[j] = 3;
+                                in_phase3 |= bit;
+                            }
+                            _ => {
+                                left_arr[j] = (u32::from(b) << 8 | left_arr[j]) + 257;
+                                phase[j] = 3;
+                                in_phase3 |= bit;
+                            }
+                        }
+                    }
+                    unsafe {
+                        left_lo = _mm256_loadu_si256(left_arr.as_ptr().cast());
+                        left_hi = _mm256_loadu_si256(left_arr.as_ptr().add(8).cast());
+                        model_lo = _mm256_loadu_si256(model_arr.as_ptr().cast());
+                        model_hi = _mm256_loadu_si256(model_arr.as_ptr().add(8).cast());
+                    }
+                }
+            }
+
+            // 2. Hot rANS step across all active phase-3 lanes in parallel (2 x 8-wide AVX2).
+            if p3_mask != 0 {
+                unsafe {
+                    let lt_lo = _mm256_cmpgt_epi32(v_low_bias, _mm256_xor_si256(x_lo, v_sign));
+                    let lt_hi = _mm256_cmpgt_epi32(v_low_bias, _mm256_xor_si256(x_hi, v_sign));
+                    let lt_low = (_mm256_movemask_ps(_mm256_castsi256_ps(lt_lo)) as u16)
+                        | ((_mm256_movemask_ps(_mm256_castsi256_ps(lt_hi)) as u16) << 8);
+
+                    let consume = p3_mask & lt_low & has_latch;
+                    let (x_cur_lo, x_cur_hi) = if consume != 0 {
+                        let (cm_lo, cm_hi) = avx2_mask_u32_lo_hi(consume);
+                        left_lo = _mm256_add_epi32(left_lo, cm_lo); // cm is -1 where set
+                        left_hi = _mm256_add_epi32(left_hi, cm_hi);
+                        let l_lo = _mm256_cvtepu8_epi32(latch_bytes);
+                        let l_hi = _mm256_cvtepu8_epi32(_mm_srli_si128::<8>(latch_bytes));
+                        let sh_lo = _mm256_or_si256(_mm256_slli_epi32(x_lo, 8), l_lo);
+                        let sh_hi = _mm256_or_si256(_mm256_slli_epi32(x_hi, 8), l_hi);
+                        has_latch &= !consume;
+                        (
+                            _mm256_blendv_epi8(x_lo, sh_lo, cm_lo),
+                            _mm256_blendv_epi8(x_hi, sh_hi, cm_hi),
+                        )
+                    } else {
+                        (x_lo, x_hi)
+                    };
+
+                    let lz_lo = _mm256_cmpeq_epi32(left_lo, v_zero);
+                    let lz_hi = _mm256_cmpeq_epi32(left_hi, v_zero);
+                    let left_zero = (_mm256_movemask_ps(_mm256_castsi256_ps(lz_lo)) as u16)
+                        | ((_mm256_movemask_ps(_mm256_castsi256_ps(lz_hi)) as u16) << 8);
+                    let left_nz = !left_zero;
+
+                    let gt_lo = _mm256_cmpgt_epi32(_mm256_xor_si256(x_cur_lo, v_sign), v_low_bias);
+                    let gt_hi = _mm256_cmpgt_epi32(_mm256_xor_si256(x_cur_hi, v_sign), v_low_bias);
+                    let gt_low = (_mm256_movemask_ps(_mm256_castsi256_ps(gt_lo)) as u16)
+                        | ((_mm256_movemask_ps(_mm256_castsi256_ps(gt_hi)) as u16) << 8);
+
+                    let decode_mask = p3_mask & gt_low;
+                    let carry_mask = p3_mask & !gt_low & left_nz;
+                    let end_frag = p3_mask & !gt_low & left_zero;
+
+                    need = (need & !p3_mask) | (p3_mask & (left_nz | end_frag) & !has_latch);
+
+                    if decode_mask != 0 {
+                        // Pack all 16 slots into one __m256i (16 x u16) for single-pass bucket search.
+                        let sl_lo = _mm256_and_si256(x_cur_lo, v_0xffff);
+                        let sl_hi = _mm256_and_si256(x_cur_hi, v_0xffff);
+                        let slot16 =
+                            _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi32(sl_lo, sl_hi));
+                        let slot_b = _mm256_xor_si256(slot16, v_8000);
+                        let c0 = _mm256_cmpgt_epi16(
+                            slot_b,
+                            _mm256_load_si256(lane_s.0[0].as_ptr().cast()),
+                        );
+                        let c1 = _mm256_cmpgt_epi16(
+                            slot_b,
+                            _mm256_load_si256(lane_s.0[1].as_ptr().cast()),
+                        );
+                        let c2 = _mm256_cmpgt_epi16(
+                            slot_b,
+                            _mm256_load_si256(lane_s.0[2].as_ptr().cast()),
+                        );
+                        let c3 = _mm256_cmpgt_epi16(
+                            slot_b,
+                            _mm256_load_si256(lane_s.0[3].as_ptr().cast()),
+                        );
+                        let c4 = _mm256_cmpgt_epi16(
+                            slot_b,
+                            _mm256_load_si256(lane_s.0[4].as_ptr().cast()),
+                        );
+                        let c5 = _mm256_cmpgt_epi16(
+                            slot_b,
+                            _mm256_load_si256(lane_s.0[5].as_ptr().cast()),
+                        );
+                        let c6 = _mm256_cmpgt_epi16(
+                            slot_b,
+                            _mm256_load_si256(lane_s.0[6].as_ptr().cast()),
+                        );
+                        let c7 = _mm256_cmpgt_epi16(
+                            slot_b,
+                            _mm256_load_si256(lane_s.0[7].as_ptr().cast()),
+                        );
+                        let s01 = _mm256_add_epi16(c0, c1);
+                        let s23 = _mm256_add_epi16(c2, c3);
+                        let s45 = _mm256_add_epi16(c4, c5);
+                        let s67 = _mm256_add_epi16(c6, c7);
+                        let neg_b16 = _mm256_add_epi16(
+                            _mm256_add_epi16(s01, s23),
+                            _mm256_add_epi16(s45, s67),
+                        );
+                        let b16 = _mm256_sub_epi16(v_zero, neg_b16);
+
+                        let b32_lo = _mm256_cvtepu16_epi32(_mm256_castsi256_si128(b16));
+                        let b32_hi = _mm256_cvtepu16_epi32(_mm256_extracti128_si256::<1>(b16));
+
+                        let (x_dec_lo, q_lo) = avx2_decode_half(
+                            x_cur_lo, b32_lo, model_lo, sf_ptr, rc_ptr, v_0xffff, v_one,
+                        );
+                        let (x_dec_hi, q_hi) = avx2_decode_half(
+                            x_cur_hi, b32_hi, model_hi, sf_ptr, rc_ptr, v_0xffff, v_one,
+                        );
+
+                        // Pack 16 q values (0..128) and 16 b values (0..8) to bytes.
+                        let q16 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi32(q_lo, q_hi));
+                        let q_bytes = _mm_packus_epi16(
+                            _mm256_castsi256_si128(q16),
+                            _mm256_extracti128_si256::<1>(q16),
+                        );
+                        let b_bytes = _mm_packus_epi16(
+                            _mm256_castsi256_si128(b16),
+                            _mm256_extracti128_si256::<1>(b16),
+                        );
+                        let base_sym = _mm_shuffle_epi8(base_sym_lut, b_bytes);
+                        let sym_bytes = _mm_add_epi8(base_sym, q_bytes);
+                        if decode_mask == active_mask {
+                            out_bytes = sym_bytes;
+                            out_valid = active_mask;
+                            x_lo = x_dec_lo;
+                            x_hi = x_dec_hi;
+                        } else {
+                            let dec_b = avx2_mask_blend_u8(decode_mask);
+                            out_bytes = _mm_blendv_epi8(out_bytes, sym_bytes, dec_b);
+                            out_valid |= decode_mask;
+
+                            if carry_mask != 0 {
+                                let (cy_lo, cy_hi) = avx2_mask_u32_lo_hi(carry_mask);
+                                x_lo = _mm256_blendv_epi8(x_lo, x_cur_lo, cy_lo);
+                                x_hi = _mm256_blendv_epi8(x_hi, x_cur_hi, cy_hi);
+                            }
+                            let (dm_lo, dm_hi) = avx2_mask_u32_lo_hi(decode_mask);
+                            x_lo = _mm256_blendv_epi8(x_lo, x_dec_lo, dm_lo);
+                            x_hi = _mm256_blendv_epi8(x_hi, x_dec_hi, dm_hi);
+                        }
+                    } else if carry_mask != 0 {
+                        let (cy_lo, cy_hi) = avx2_mask_u32_lo_hi(carry_mask);
+                        x_lo = _mm256_blendv_epi8(x_lo, x_cur_lo, cy_lo);
+                        x_hi = _mm256_blendv_epi8(x_hi, x_cur_hi, cy_hi);
+                    }
+
+                    if end_frag != 0 {
+                        let zero_x = end_frag & reset_mask;
+                        if zero_x != 0 {
+                            let (zx_lo, zx_hi) = avx2_mask_u32_lo_hi(zero_x);
+                            x_lo = _mm256_andnot_si256(zx_lo, x_lo);
+                            x_hi = _mm256_andnot_si256(zx_hi, x_hi);
+                        }
+                        in_phase3 &= !end_frag;
+                        let mut em = end_frag;
+                        while em != 0 {
+                            let j = em.trailing_zeros() as usize;
+                            phase[j] = 0;
+                            em &= em - 1;
+                        }
+                    }
+                }
+            }
+
+            // 3. Round-robin byte schedule with branchless vpshufb scatter.
+            let waiting = out_valid & done;
+            let want = need & !waiting;
+            let (can_take, take_mask, overflow) = schedule_take(want, src.len() - src_pos);
+
+            if can_take > 0 {
+                let raw = read_u64_tail(src, src_pos);
+                let lo_m = (take_mask & 0xff) as usize;
+                let hi_m = (take_mask >> 8) as usize;
+                let lo_cnt = (lo_m as u32).count_ones();
+                let raw_hi = raw.checked_shr(lo_cnt * 8).unwrap_or(0);
+                unsafe {
+                    let src_vec = _mm_set_epi64x(raw_hi as i64, raw as i64);
+                    let shuf_lo = u64::from_le_bytes(EXPAND_SHUF[lo_m]);
+                    let shuf_hi = u64::from_le_bytes(EXPAND_SHUF[hi_m]) | 0x0808_0808_0808_0808;
+                    let shuf = _mm_set_epi64x(shuf_hi as i64, shuf_lo as i64);
+                    let expanded = _mm_shuffle_epi8(src_vec, shuf);
+                    let blend = avx2_mask_blend_u8(take_mask);
+                    latch_bytes = _mm_blendv_epi8(latch_bytes, expanded, blend);
+                }
+                has_latch |= take_mask;
+                src_pos += can_take;
+            }
+
+            stalled = waiting | overflow;
+
+            // 4. Deliver decoded symbols into current row; flush when all lanes finish `pos`.
+            let deliver = out_valid & !stalled;
+            if deliver != 0 {
+                unsafe {
+                    let deliv_b = avx2_mask_blend_u8(deliver);
+                    row_syms = _mm_blendv_epi8(row_syms, out_bytes, deliv_b);
+                }
+                out_valid &= !deliver;
+                done |= deliver;
+                if done == active_mask {
+                    unsafe {
+                        flush_row(records, n_lanes, per, stride, pos, &mut row0, row_syms);
+                    }
+                    pos += 1;
+                    done = 0;
+                }
+                idle = 0;
+            } else if can_take > 0 {
+                idle = 0;
+            } else {
+                idle += 1;
+                if idle > 3 {
+                    return Err(Error("the stream ends early or is corrupt"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 // Blocks.
 
 /// The record's endpoint and index references.
@@ -672,9 +1138,13 @@ fn references(s: &[u8], paired: bool) -> (usize, usize) {
 }
 
 /// Two 4-bit symbols, the first on the even bits.
+#[inline]
 fn interleave(a: u8, b: u8) -> u8 {
-    let spread = |v: u8| (0..4).fold(0, |acc, k| acc | (v >> k & 1) << (2 * k));
-    spread(a) | spread(b) << 1
+    const SPREAD4: [u8; 16] = [
+        0x00, 0x01, 0x04, 0x05, 0x10, 0x11, 0x14, 0x15, 0x40, 0x41, 0x44, 0x45, 0x50, 0x51, 0x54,
+        0x55,
+    ];
+    SPREAD4[usize::from(a & 15)] | (SPREAD4[usize::from(b & 15)] << 1)
 }
 
 /// Block `i`'s reference `r`: 0 none, else `r` blocks back, before the first
@@ -723,7 +1193,7 @@ fn plain<'a>(
     residual: impl Fn(&[u8]) -> Plain,
     pack: fn(&Plain, &mut [u8]),
 ) -> Result<(), Error> {
-    let mut history = vec![Plain::default(); HISTORY];
+    let mut history = [Plain::default(); HISTORY];
     let zero = Plain::default();
     for (i, (s, block)) in records.zip(out).enumerate() {
         let (ep_ref, ix_ref) = references(s, w.paired);
@@ -850,10 +1320,28 @@ fn bc5_pack(v: &Plain, out: &mut [u8]) {
 }
 
 /// A byte's even and odd bits as two zigzag-coded 4-bit residuals.
+#[inline]
 fn nibbles(b: u8, odd_first: bool) -> [i16; 2] {
-    let half = |v: u8| (0..4).fold(0u8, |acc, k| acc | (v >> (2 * k) & 1) << k);
-    let z = |u: u8| i16::from(u >> 1) ^ -i16::from(u & 1);
-    let (even, odd) = (z(half(b)), z(half(b >> 1)));
+    const LUT: [[i16; 2]; 256] = {
+        let mut table = [[0i16; 2]; 256];
+        let mut i = 0usize;
+        while i < 256 {
+            let mut even = 0u8;
+            let mut odd = 0u8;
+            let mut k = 0usize;
+            while k < 4 {
+                even |= (((i >> (2 * k)) & 1) as u8) << k;
+                odd |= (((i >> (2 * k + 1)) & 1) as u8) << k;
+                k += 1;
+            }
+            let ze = ((even >> 1) as i16) ^ -((even & 1) as i16);
+            let zo = ((odd >> 1) as i16) ^ -((odd & 1) as i16);
+            table[i] = [ze, zo];
+            i += 1;
+        }
+        table
+    };
+    let [even, odd] = LUT[usize::from(b)];
     if odd_first { [odd, even] } else { [even, odd] }
 }
 
@@ -951,12 +1439,10 @@ fn bc7<'a>(
     out: impl Iterator<Item = &'a mut [u8]>,
     t: &Tables,
 ) -> Result<(), Error> {
-    let mut history = Ring::take(&BC7_HISTORY);
+    let mut history = [(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
     let zero = (Bc7Ep::default(), Bc7Ix::default());
-    let mut through_dictionary = 0u64;
     for (i, (s, block)) in records.zip(out).enumerate() {
         let (ep_ref, ix_ref) = references(s, true);
-        through_dictionary += u64::from(ix_ref > i);
         let ctrl = t.ctrl7[usize::from(s[31] & 15) << 5 | usize::from(s[30] & 31)];
         if ctrl == 0 {
             return Err(Error("unused BC7 control code"));
@@ -1035,7 +1521,6 @@ fn bc7<'a>(
         history[i % HISTORY] = (ep, ix);
         bc7_pack(&ep, &ix, prec, block);
     }
-    DICT_BLOCKS.fetch_add(through_dictionary, std::sync::atomic::Ordering::Relaxed);
     Ok(())
 }
 
@@ -1254,7 +1739,7 @@ fn bc6<'a>(
     out: impl Iterator<Item = &'a mut [u8]>,
     dictionary: &[(Bc6Ep, Bc6Ix)],
 ) -> Result<(), Error> {
-    let mut history = Ring::take(&BC6_HISTORY);
+    let mut history = [(Bc6Ep::default(), Bc6Ix::default()); HISTORY];
     let zero = (
         Bc6Ep::default(),
         Bc6Ix {
@@ -1354,557 +1839,4 @@ fn bc6<'a>(
 }
 
 #[cfg(test)]
-mod ring_tests {
-    use super::{BC7_HISTORY, HISTORY, Ring};
-
-    #[test]
-    fn should_reuse_the_threads_history_ring() {
-        let first = Ring::take(&BC7_HISTORY);
-        assert_eq!(first.len(), HISTORY);
-        let at = first.as_ptr();
-        drop(first);
-        let again = Ring::take(&BC7_HISTORY);
-        assert_eq!(again.as_ptr(), at);
-        assert_eq!(again.len(), HISTORY);
-    }
-
-    #[test]
-    fn should_give_a_new_ring_while_the_threads_is_in_use() {
-        let outer = Ring::take(&BC7_HISTORY);
-        let inner = Ring::take(&BC7_HISTORY);
-        assert_eq!(inner.len(), HISTORY);
-        assert_ne!(inner.as_ptr(), outer.as_ptr());
-    }
-}
-#[cfg(test)]
-mod dict_tests {
-    use super::*;
-
-    fn tables(fix: bool) -> Tables {
-        Tables::parse_with(BUILTIN, fix).expect("the built-in tables parse")
-    }
-
-    fn flat(e: &(Bc7Ep, Bc7Ix)) -> [i16; 32] {
-        let mut out = [0i16; 32];
-        out.copy_from_slice(e.1.ix.as_flattened());
-        out
-    }
-
-    /// A mode 6 record that has no residuals and points both references at
-    /// dictionary entry `k`; the block it unpacks to.
-    fn block_of_entry(t: &Tables, k: usize) -> u128 {
-        let reference = k + 1;
-        let (a, b) = (0..16u8)
-            .flat_map(|a| (0..16u8).map(move |b| (a, b)))
-            .find(|&(a, b)| usize::from(interleave(a, b)) == reference)
-            .expect("every reference below 256 has two nibbles");
-        let code = (0..512)
-            .find(|&c| t.ctrl7[c] != 0 && t.ctrl7[c] & 7 == 6)
-            .expect("the tables have a mode 6 control code");
-        let mut s = [0u8; 32];
-        (s[2], s[3]) = (a, b);
-        (s[30], s[31]) = ((code & 31) as u8, (code >> 5) as u8);
-        let mut block = [0u8; 16];
-        bc7(
-            std::iter::once(&s[..]),
-            std::iter::once(&mut block[..]),
-            t,
-        )
-        .expect("the record decodes");
-        u128::from_le_bytes(block)
-    }
-
-    /// Mode 6 index of `pixel` (pixel 0 is the anchor, 3 bits).
-    fn mode6_index(block: u128, pixel: usize) -> u16 {
-        let (at, bits) = if pixel == 0 { (65, 3) } else { (68 + 4 * (pixel - 1), 4) };
-        (block >> at) as u16 & ((1 << bits) - 1)
-    }
-
-    #[test]
-    fn should_only_move_the_index_words_when_the_dictionary_fix_is_on() {
-        let (old, new) = (tables(false), tables(true));
-        for (k, (o, n)) in old.bc7.iter().zip(&new.bc7).enumerate() {
-            assert_eq!(o.0.ctrl, n.0.ctrl, "entry {k}");
-            assert_eq!(o.0.rows, n.0.rows, "entry {k}");
-            assert_eq!(o.1.bits, n.1.bits, "entry {k}");
-            let (fo, fn_) = (flat(o), flat(n));
-            // The old reading held pixel p + 1's word at pixel p.
-            assert_eq!(&fn_[1..], &fo[..31], "entry {k}");
-        }
-        assert_eq!(old.bc1.len(), new.bc1.len());
-    }
-
-    #[test]
-    fn should_keep_the_word_after_the_widths_equal_to_them_in_all_but_the_first_entry() {
-        let t = tables(true);
-        for (k, e) in t.bc7.iter().enumerate().skip(1) {
-            let widths = i16::from(e.1.bits[0]) | i16::from(e.1.bits[1]) << 8;
-            assert_eq!(e.1.ix[0][0], widths, "entry {k}");
-        }
-    }
-
-    #[test]
-    fn should_leave_set_one_empty_but_for_the_spilled_word_where_its_width_is_zero() {
-        for (k, e) in tables(true).bc7.iter().enumerate() {
-            if e.1.bits[1] == 0 {
-                assert!(e.1.ix[1][1..].iter().all(|&v| v == 0), "entry {k}");
-            }
-        }
-    }
-
-    #[test]
-    fn should_unpack_dictionary_words_pixel_for_pixel_with_the_fix() {
-        let t = tables(true);
-        for k in [2usize, 7, 100, 254] {
-            assert_eq!(t.bc7[k].1.bits[0], 4, "entry {k} is a 4 bit set");
-            let block = block_of_entry(&t, k);
-            let words = flat(&t.bc7[k]);
-            for p in 0..16 {
-                let want = words[p] as u16 & if p == 0 { 7 } else { 15 };
-                assert_eq!(mode6_index(block, p), want, "entry {k} pixel {p}");
-            }
-        }
-    }
-
-    /// A record whose index reference points past the block's own history is counted
-    /// (other tests decode in parallel: the count only goes up between two looks).
-    #[test]
-    fn should_count_a_block_that_is_read_through_the_dictionary() {
-        let t = tables(true);
-        let before = DICT_BLOCKS.load(std::sync::atomic::Ordering::Relaxed);
-        block_of_entry(&t, 7);
-        assert!(DICT_BLOCKS.load(std::sync::atomic::Ordering::Relaxed) > before);
-    }
-
-    #[test]
-    fn should_unpack_dictionary_words_one_pixel_early_without_the_fix() {
-        let (old, new) = (tables(false), tables(true));
-        for k in [2usize, 7, 100, 254] {
-            let block = block_of_entry(&old, k);
-            let words = flat(&new.bc7[k]);
-            for p in 0..15 {
-                // The word the fix puts at pixel p + 1 lands on pixel p.
-                let want = words[p + 1] as u16 & if p == 0 { 7 } else { 15 };
-                assert_eq!(mode6_index(block, p), want, "entry {k} pixel {p}");
-            }
-        }
-    }
-}
-#[cfg(test)]
-mod avx2_tests {
-    use super::*;
-
-    /// Tables we made: uniform models, identity ranks, a BC7 code per mode,
-    /// empty dictionaries.
-    fn tables() -> Vec<u8> {
-        let mut t = Vec::new();
-        for m in 0..MODELS {
-            let g = m / 16;
-            for b in 0..BUCKETS {
-                let f: u16 = if b < g + 2 { 1 << (15 - g) } else { 0 };
-                t.extend_from_slice(&f.to_le_bytes());
-            }
-        }
-        t.extend((0..=255u8).map(|v| v & 0x77)); // rank1 (unused by the tests beyond 2-bit fields)
-        t.extend(0..64u8); // rank3a
-        t.extend(0..=255u8); // rank3c
-        t.extend((0..64u8).map(|v| (v & 7) | (v >> 3) << 4)); // rank4: low 3 bits, next 3 bits
-        t.extend(0..64u8); // rank5
-        for code in 0..512u16 {
-            // Code c: mode 6 (one subset), the only one the tests use.
-            let ctrl: u16 = if code == 0 { 0x46 } else { 0 };
-            t.extend_from_slice(&ctrl.to_le_bytes());
-        }
-        t.resize(TABLES_SIZE, 0);
-        t
-    }
-
-    /// A lane's symbols as one fragment: uniform model, rANS from 2^24, no
-    /// reset, so the lane keeps 2^24 when it ends.
-    fn fragment(width: u8, symbols: &[u8]) -> Vec<u8> {
-        let f = 1u32 << (15 - width);
-        let mut x = LOW;
-        let mut bytes = Vec::new();
-        for &s in symbols.iter().rev() {
-            let (freq, start) = if s == 0 {
-                (f - 1, 1)
-            } else {
-                (f, u32::from(s) * f)
-            };
-            while x >= (freq << 16) {
-                bytes.push(x as u8);
-                x >>= 8;
-            }
-            x = ((x / freq) << 16) + x % freq + start;
-        }
-        bytes.extend_from_slice(&x.to_le_bytes());
-        bytes.reverse();
-        let mut out = vec![0];
-        if bytes.len() > 256 {
-            out[0] |= 0x20;
-            let n = bytes.len() - 257;
-            out.extend_from_slice(&[n as u8, (n >> 8) as u8]);
-        } else {
-            out.push((bytes.len() - 1) as u8);
-        }
-        out.extend(bytes);
-        out
-    }
-
-    /// Interleaves per-lane fragments the way the decoder takes bytes. A lane
-    /// that has finished still asks: a filler fragment (two payload bytes)
-    /// brings its state to 2^24 with a byte latched, which parks it for good.
-    fn stream(t: &Tables, widths: &[u8], per: usize, records: &[Vec<u8>]) -> Vec<u8> {
-        let stride = widths.len() * per;
-        let mut queues: Vec<std::collections::VecDeque<u8>> = (0..widths.len())
-            .map(|j| {
-                let syms: Vec<u8> = records
-                    .iter()
-                    .flat_map(|r| r[j * per..j * per + per].to_vec())
-                    .collect();
-                let mut bytes = fragment(widths[j], &syms);
-                bytes.extend([0, 1, 0, 0]);
-                bytes.into()
-            })
-            .collect();
-        let mut out = Vec::new();
-        let mut check = vec![0; records.len() * stride];
-        let fetch = |j: usize| {
-            let b = queues[j]
-                .pop_front()
-                .expect("a parked lane asked for input");
-            out.push(b);
-            Some(b)
-        };
-        lanes(t, widths, per, records.len(), fetch, &mut check).unwrap();
-        assert_eq!(check, records.concat());
-        out
-    }
-
-    /// One rANS decode as first written: scan for the bucket, divide for the
-    /// symbol, rebuild its frequency and start from the symbol.
-    fn reference_decode(t: &Tables, model: u8, x: u32) -> (u8, u32) {
-        let (freq, start) = (&t.freq[usize::from(model)], &t.start[usize::from(model)]);
-        let slot = x & 0xffff;
-        let b = start[1..BUCKETS].iter().filter(|&&s| s <= slot).count();
-        let sym = match b {
-            0 => 0,
-            1 => 1,
-            _ => (1u32 << (b - 1)) + (slot - start[b]) / freq[b],
-        } as u8;
-        let (f, c) = if sym == 0 {
-            (freq[0] - 1, 1)
-        } else {
-            let k = (8 - sym.leading_zeros()) as usize;
-            let f = freq[k];
-            (
-                f,
-                ((u32::from(sym) - (1 << (k - 1))) * f + start[k]) & 0xffff,
-            )
-        };
-        (
-            sym,
-            (x >> 16).wrapping_mul(f).wrapping_sub(c).wrapping_add(slot),
-        )
-    }
-
-    /// Pseudo-random records that fit each lane's alphabet; BC7 keeps control
-    /// code 0 (mode 6), the only one the synthetic tables define.
-    fn random_records(widths: &[u8], per: usize, blocks: usize, bc7: bool) -> Vec<Vec<u8>> {
-        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-        (0..blocks)
-            .map(|_| {
-                let mut r: Vec<u8> = (0..widths.len() * per)
-                    .map(|k| {
-                        seed ^= seed << 13;
-                        seed ^= seed >> 7;
-                        seed ^= seed << 17;
-                        let alphabet = 1u32 << (widths[k / per] + 1);
-                        (seed as u32 % alphabet) as u8
-                    })
-                    .collect();
-                if bc7 {
-                    r[30] = 0;
-                    r[31] = 0;
-                }
-                r
-            })
-            .collect()
-    }
-
-    /// xorshift64.
-    struct Rng(u64);
-
-    impl Rng {
-        fn next(&mut self) -> u64 {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            self.0
-        }
-        fn below(&mut self, n: u64) -> u64 {
-            self.next() % n
-        }
-    }
-
-    /// A payload in any model of `t`: rANS from 2^24 backwards, as
-    /// [`fragment`] for the uniform one. The symbols decode from a lane
-    /// state of 0 and leave it at 2^24.
-    fn payload(t: &Tables, model: usize, symbols: &[u8]) -> Vec<u8> {
-        let (freq, start) = (&t.freq[model], &t.start[model]);
-        let mut x = LOW;
-        let mut bytes = Vec::new();
-        for &s in symbols.iter().rev() {
-            let (f, c) = if s == 0 {
-                (freq[0] - 1, 1)
-            } else {
-                let k = (8 - s.leading_zeros()) as usize;
-                (
-                    freq[k],
-                    start[k] + (u32::from(s) - (1 << (k - 1))) * freq[k],
-                )
-            };
-            while x >= (f << 16) {
-                bytes.push(x as u8);
-                x >>= 8;
-            }
-            x = ((x / f) << 16) + x % f + c;
-        }
-        bytes.extend_from_slice(&x.to_le_bytes());
-        bytes.reverse();
-        bytes
-    }
-
-    /// A symbol of `model` as often as the model codes it (a random slot's).
-    fn sample(t: &Tables, model: u8, rng: &mut Rng) -> u8 {
-        loop {
-            let slot = rng.below(1 << 16) as u32;
-            if slot != 0 {
-                return reference_decode(t, model, 0x100 << 16 | slot).0;
-            }
-        }
-    }
-
-    /// A valid stream in the tables `t`: per lane, fragments of random models
-    /// (alphabets shrunk by the header's top bits, all 16 shapes), short and
-    /// long, each but the last ending with a reset, symbols drawn as each
-    /// model codes them; BC7's control lane (`ctrl`) only draws pairs that
-    /// name a control code. Returns the stream and its records.
-    fn random_stream(
-        t: &Tables,
-        widths: &[u8],
-        per: usize,
-        blocks: usize,
-        ctrl: bool,
-        rng: &mut Rng,
-    ) -> (Vec<u8>, Vec<u8>) {
-        let stride = widths.len() * per;
-        let mut records = vec![0u8; blocks * stride];
-        let mut queues = Vec::new();
-        for (j, &w) in widths.iter().enumerate() {
-            let count = blocks * per;
-            let (mut syms, mut bytes) = (Vec::with_capacity(count), Vec::new());
-            while syms.len() < count {
-                let most = if rng.below(4) == 0 { 2000 } else { 120 };
-                let n = (per * (1 + rng.below(most) as usize)).min(count - syms.len());
-                let shrink = rng.below(u64::from(w.min(3)) + 1) as u8;
-                let shape = rng.below(16) as u8;
-                let model = (w - shrink) * 16 + shape;
-                let mut frag = Vec::with_capacity(n);
-                while frag.len() < n {
-                    let pair = [
-                        sample(t, model, rng),
-                        if per == 2 { sample(t, model, rng) } else { 0 },
-                    ];
-                    if ctrl
-                        && j == 15
-                        && t.ctrl7[usize::from(pair[1] & 15) << 5 | usize::from(pair[0] & 31)] == 0
-                    {
-                        continue;
-                    }
-                    frag.extend_from_slice(&pair[..per]);
-                }
-                let last = syms.len() + n == count;
-                let body = payload(t, usize::from(model), &frag);
-                let mut head = shrink << 6 | shape | if last { 0 } else { 0x10 };
-                if body.len() > 256 {
-                    head |= 0x20;
-                    let k = body.len() - 257;
-                    bytes.extend_from_slice(&[head, k as u8, (k >> 8) as u8]);
-                } else {
-                    bytes.extend_from_slice(&[head, (body.len() - 1) as u8]);
-                }
-                bytes.extend(body);
-                syms.extend(frag);
-            }
-            // The filler that parks the lane (see `stream`).
-            bytes.extend([0, 1, 0, 0]);
-            for (i, &sym) in syms.iter().enumerate() {
-                records[(i / per) * stride + j * per + i % per] = sym;
-            }
-            queues.push(std::collections::VecDeque::from(bytes));
-        }
-        let mut src = Vec::new();
-        let mut check = vec![0; records.len()];
-        let fetch = |j: usize| {
-            let b = queues[j]
-                .pop_front()
-                .expect("a parked lane asked for input");
-            src.push(b);
-            Some(b)
-        };
-        lanes(t, widths, per, blocks, fetch, &mut check).unwrap();
-        assert_eq!(check, records, "the reference lanes decode what was coded");
-        (src, records)
-    }
-
-    const LAYOUTS: [(u8, &[u8], usize); 6] = [
-        (1, &[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1),
-        (3, &[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2),
-        (4, &[7, 7, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 1),
-        (5, &[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2),
-        (6, &[3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4], 2),
-        (7, &[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
-    ];
-
-    /// The AVX2 lanes give what the scalar lanes give, result and every
-    /// record byte, on every layout in our tables and the shipped ones:
-    /// valid streams (all model shapes, short and long fragments, resets),
-    /// the uniform-model ones, and the same with flipped bits, cut short,
-    /// or noise.
-    #[test]
-    fn avx2_lanes_are_the_scalar_lanes() {
-        if !std::is_x86_feature_detected!("avx2") {
-            return;
-        }
-        let mut rng = Rng(0x0dd5_eed5_a5a5_1234);
-        let (mut runs, mut errors) = (0, 0);
-        for (shipped, t) in [
-            (false, Tables::parse(&tables()).unwrap()),
-            (true, Tables::builtin().unwrap()),
-        ] {
-            for (bc, widths, per) in LAYOUTS {
-                for blocks in [1, 2, 3, 17, 255, 256, 257, 1000, 3000] {
-                    let (src, records) =
-                        random_stream(&t, widths, per, blocks, shipped && bc == 7, &mut rng);
-                    let mut inputs = vec![
-                        src.clone(),
-                        stream(&t, widths, per, &random_records(widths, per, blocks, false)),
-                    ];
-                    for _ in 0..6 {
-                        let mut bad = src.clone();
-                        for _ in 0..=rng.below(3) {
-                            let k = rng.below(bad.len() as u64) as usize;
-                            bad[k] ^= 1 << rng.below(8);
-                        }
-                        inputs.push(bad);
-                    }
-                    inputs.push(src[..rng.below(src.len() as u64) as usize].to_vec());
-                    inputs.push((0..src.len()).map(|_| rng.next() as u8).collect());
-                    for (n, input) in inputs.iter().enumerate() {
-                        let (mut want, mut got) =
-                            (vec![0x5au8; records.len()], vec![0xa5u8; records.len()]);
-                        let mut next = input.iter().copied();
-                        let w = lanes(&t, widths, per, blocks, |_| next.next(), &mut want);
-                        let g = avx2::lanes(&t, widths, per, blocks, input, &mut got);
-                        assert_eq!(g, w, "BC{bc}, {blocks} blocks, input {n}");
-                        if w.is_ok() {
-                            assert!(got == want, "BC{bc}, {blocks} blocks, input {n}");
-                        } else {
-                            errors += 1;
-                        }
-                        if n == 0 {
-                            assert!(got == records, "BC{bc}, {blocks} blocks: the coded records");
-                        }
-                        runs += 1;
-                    }
-                }
-            }
-        }
-        // Both outcomes were exercised.
-        assert!(errors > 0 && errors < runs, "{errors} errors in {runs}");
-    }
-
-    /// `BOGDY_BCPACK_REUSE`: a kept (dirty, larger or smaller) records
-    /// buffer gives the same result and the same output bytes as a new
-    /// zeroed one, for every layout, including bad and short streams.
-    #[test]
-    fn reused_records_buffer_is_byte_exact() {
-        let mut rng = Rng(0x5eed_0bcb_ac4e_0001);
-        let t = Tables::builtin().unwrap();
-        let mut kept: Vec<u8> = vec![0xc3; 1 << 16];
-        for (bc, widths, per) in LAYOUTS {
-            let block = if matches!(bc, 1 | 4) { 8 } else { 16 };
-            for blocks in [1, 17, 257, 3000, 2] {
-                let (src, _) = random_stream(&t, widths, per, blocks, bc == 7, &mut rng);
-                let mut bad = src.clone();
-                let k = rng.below(bad.len() as u64) as usize;
-                bad[k] ^= 0x10;
-                for input in [&src, &bad, &src[..src.len() / 2].to_vec()] {
-                    let (mut want, mut got, mut public) =
-                        (vec![0u8; blocks * block], vec![0u8; blocks * block], vec![0u8; blocks * block]);
-                    let mut fresh = Vec::new();
-                    let w = decode_with(bc, block, widths, per, blocks, input, &mut want, &t, &mut fresh);
-                    kept.iter_mut().for_each(|b| *b = 0xc3);
-                    let g = decode_with(bc, block, widths, per, blocks, input, &mut got, &t, &mut kept);
-                    assert_eq!(g, w, "BC{bc}, {blocks} blocks");
-                    assert!(got == want, "BC{bc}, {blocks} blocks: output bytes");
-                    // The public entry (kept per-thread buffer by default).
-                    let p = decode(bc, input, &mut public, &t);
-                    assert_eq!(p, w, "BC{bc}, {blocks} blocks: decode()");
-                    assert!(public == want, "BC{bc}, {blocks} blocks: decode() bytes");
-                }
-            }
-        }
-    }
-
-    /// Scalar against AVX2 lanes on synthetic streams (no game data):
-    /// `cargo test --release -p bogdy-formats bcpack_avx2_speedup -- --ignored --nocapture`.
-    #[test]
-    #[ignore = "benchmark"]
-    fn bcpack_avx2_speedup() {
-        assert!(std::is_x86_feature_detected!("avx2"));
-        let mut rng = Rng(0x1234_5678_9abc_def1);
-        let shipped = Tables::builtin().unwrap();
-        let uniform = Tables::parse(&tables()).unwrap();
-        let (mut all_scalar, mut all_avx2) = (0.0, 0.0);
-        for (name, t) in [("shipped", &shipped), ("uniform", &uniform)] {
-            for (bc, widths, per) in LAYOUTS {
-                let blocks = 1 << 14;
-                let src = if name == "uniform" {
-                    stream(t, widths, per, &random_records(widths, per, blocks, false))
-                } else {
-                    random_stream(t, widths, per, blocks, bc == 7, &mut rng).0
-                };
-                let mut out = vec![0u8; blocks * widths.len() * per];
-                let runs = 40;
-                let mut time = |f: &mut dyn FnMut(&mut [u8])| {
-                    let mut best = f64::MAX;
-                    for _ in 0..runs {
-                        let started = std::time::Instant::now();
-                        f(std::hint::black_box(&mut out));
-                        best = best.min(started.elapsed().as_secs_f64());
-                    }
-                    best
-                };
-                let scalar = time(&mut |o| {
-                    let mut next = std::hint::black_box(&src).iter().copied();
-                    lanes(t, widths, per, blocks, |_| next.next(), o).unwrap();
-                });
-                let fast = time(&mut |o| {
-                    avx2::lanes(t, widths, per, blocks, std::hint::black_box(&src), o).unwrap()
-                });
-                all_scalar += scalar;
-                all_avx2 += fast;
-                println!(
-                    "BC{bc} {name}: {blocks} blocks, {} input bytes; lanes scalar {:.1} ns/block, AVX2 {:.1} ns/block, {:.2}x",
-                    src.len(),
-                    scalar * 1e9 / blocks as f64,
-                    fast * 1e9 / blocks as f64,
-                    scalar / fast
-                );
-            }
-        }
-        println!("all layouts: {:.2}x", all_scalar / all_avx2);
-    }
-}
+mod tests;

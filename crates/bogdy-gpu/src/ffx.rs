@@ -27,6 +27,14 @@ pub const PARAMETER: u32 = 6;
 /// `ffx_framegeneration.h`).
 pub const QUERY_GET_VERSIONS: u64 = 4;
 pub const OVERRIDE_VERSION: u64 = 5;
+
+/// `ffxOverrideVersion`: forces a FidelityFX provider version ID
+/// (`BOGDY_FSR_VERSION`, or the settings file's `fsr_version`).
+#[repr(C)]
+pub struct OverrideVersion {
+    pub header: Header,
+    pub version_id: u64,
+}
 pub const QUERY_GET_PROVIDER_VERSION: u64 = 6;
 pub const CREATE_BACKEND_DX12: u64 = 0x0000_0002;
 pub const CREATE_UPSCALE: u64 = 0x0001_0000;
@@ -43,11 +51,9 @@ pub const DISPATCH_FRAMEGENERATION_PREPARE_CAMERAINFO: u64 = 0x0002_000A;
 pub const QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE: u64 = 0x0002_0007;
 pub const DISPATCH_FRAMEGENERATION_PREPARE_V2: u64 = 0x0002_000C;
 pub const CREATE_FRAMEGENERATION_VERSION: u64 = 0x0002_000E;
-/// The frame generation swap chain (`ffx_api_framegeneration_dx12.h`):
-/// wrapping a swap chain, its version, and waiting for its presents.
+/// AMD's frame generation swap chain (`ffx_framegeneration.h`, DX12).
 pub const CREATE_FGSWAPCHAIN_WRAP_DX12: u64 = 0x0003_0001;
 pub const DISPATCH_FGSWAPCHAIN_WAIT_FOR_PRESENTS_DX12: u64 = 0x0003_0007;
-/// `FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_KEYVALUE_DX12`.
 pub const CONFIGURE_FGSWAPCHAIN_KEYVALUE_DX12: u64 = 0x0003_0008;
 pub const CREATE_FGSWAPCHAIN_VERSION_DX12: u64 = 0x0003_000B;
 
@@ -56,14 +62,6 @@ pub const CREATE_FGSWAPCHAIN_VERSION_DX12: u64 = 0x0003_000B;
 pub const STATE_UNORDERED_ACCESS: u32 = 1 << 1;
 pub const STATE_COMPUTE_READ: u32 = 1 << 2;
 pub const STATE_PIXEL_COMPUTE_READ: u32 = (1 << 3) | (1 << 2);
-
-/// `ffxOverrideVersion`: forces a specific FidelityFX provider version ID
-/// (e.g. forcing FSR 3.1.x on RDNA 4 via `BOGDY_FSR_VERSION=3`).
-#[repr(C)]
-pub struct OverrideVersion {
-    pub header: Header,
-    pub version_id: u64,
-}
 
 /// `FfxApiResourceDescription`.
 #[repr(C)]
@@ -258,6 +256,15 @@ static API: OnceLock<Api> = OnceLock::new();
 /// The runtime, once [`prepare`] loaded it.
 pub fn api() -> Option<&'static Api> {
     API.get()
+}
+
+/// Whether the host device is removed. The runtime is then not called: its
+/// frame generation makes objects of the device, which a removed device
+/// does not make, and calls them through the null it was given (an access
+/// violation reading 0 in `amd_fidelityfx_framegeneration_dx12.dll`, with
+/// `this` null, while the title's work had removed the device).
+pub fn device_removed() -> bool {
+    crate::descriptor::host::device_removed().is_some()
 }
 
 /// A [`BackendDx12`] for the host device; `None` before the device is made.

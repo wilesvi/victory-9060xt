@@ -1,10 +1,7 @@
-//! Builds libdeflate's decompression (Eric Biggers, MIT; its COPYING beside
-//! its sources) from `third-party/libdeflate-1.27` of this workspace (or the
-//! folder `BOGDY_DEFLATE_SRC` names): the DEFLATE and zlib decompressors,
-//! Adler-32, its utilities and its processors' feature detection (the fast
-//! paths are chosen at run time). No compression, no gzip, no CRC-32.
-//!
-//! Port of skuza-oss/vodka `crates/larp-deflate/build.rs` (682324b), GPL-3.0.
+//! Builds libdeflate's decompression (Eric Biggers, MIT; its COPYING beside its sources) from the source folder
+//! `BOGDY_DEFLATE_SRC` names, by default `third-party/libdeflate-1.27` of this workspace: the DEFLATE
+//! and zlib decompressors, Adler-32, its utilities and its processors' feature detection (x86 and ARM; the fast paths
+//! are chosen at run time, so one binary suits every processor). No compression, no gzip, no CRC-32.
 
 use std::path::PathBuf;
 
@@ -14,7 +11,9 @@ fn main() {
     });
     println!("cargo:rerun-if-env-changed=BOGDY_DEFLATE_SRC");
     println!("cargo:rerun-if-changed={}", root.display());
-    assert!(root.join("libdeflate.h").exists(), "libdeflate: no sources at {} (set BOGDY_DEFLATE_SRC)", root.display());
+    if !root.join("libdeflate.h").exists() {
+        panic!("libdeflate: no sources at {} (set BOGDY_DEFLATE_SRC)", root.display());
+    }
     let lib = root.join("lib");
     cc::Build::new()
         .include(&root)

@@ -17,11 +17,8 @@
 //! and none is free, or the piece is a buffer of its own, it says what is
 //! wanted ([`Want`]). The user lets its lock go, has it made
 //! ([`Want::make`]), takes the lock again and cuts the piece from what was
-//! made ([`Staging::cut_with`]). An arena made by a thread that another
-//! thread's arena overtook meanwhile is a spare. Idle spares of the buffer
-//! objects' uploads go back after the load ([`Staging::trim`], port of larp
-//! e1594294 #1256; `BOGDY_UPLOAD_TRIM=0` keeps every arena, as V1.5). The
-//! fed heap's arenas are never trimmed.
+//! made ([`Staging::cut_with`]). Arenas are only ever added: one made by a
+//! thread that another thread's arena overtook meanwhile is a spare.
 //!
 //! What the users keep for it: a piece's bytes are read and its copy queued
 //! in one section of the user's lock, the cut included, so that a later
@@ -35,34 +32,20 @@ use crate::host::host;
 const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
-/// A spare arena unused this long (ms) goes back ([`Staging::trim`]).
+/// Maximum number of idle spare arenas retained per [`Staging`] after each sweep (#1403).
+const MAX_IDLE_ARENAS: usize = 4;
 const IDLE_MS: u64 = 5_000;
 
-/// `BOGDY_UPLOAD_TRIM=0`: idle upload arenas are kept for the whole run (V1.5).
-pub(crate) fn upload_trim_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_upload_trim(std::env::var("BOGDY_UPLOAD_TRIM").ok().as_deref()))
+/// VIctory Bogdy V2.2 `BOGDY_STAGING_IDLE_MS` (1000-600000, default
+/// [`IDLE_MS`]): how long a spare upload arena is kept unused (`60000`
+/// avoids upload-heap churn in short pauses and menus, at some RAM).
+fn parse_idle_ms(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok()).map_or(IDLE_MS, |ms| ms.clamp(1_000, 600_000))
 }
 
-fn parse_upload_trim(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| matches!(v.trim(), "0" | "off" | "false"))
-}
-
-/// A spare arena unused this long (ms) goes back when the trim is lazy
-/// ([`upload_trim_lazy`]).
-const LAZY_IDLE_MS: u64 = 30_000;
-/// No arena goes back this long (ms) after one was added (lazy trim).
-const LAZY_GROWN_HOLD_MS: u64 = 30_000;
-
-/// `BOGDY_UPLOAD_TRIM_LAZY=0`: a spare arena idle 5 s goes back, as
-/// V1.6-test2. Default on: idle 30 s, never within 30 s of an arena being
-/// added, and one spare stays. In traffic that comes and goes the 5 s trim
-/// gave back an arena between two busy stretches, and the next one made a
-/// 16 MB upload buffer again (on the uploading thread, its pages touched
-/// anew): make and release over and over.
-pub(crate) fn upload_trim_lazy() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_upload_trim(std::env::var("BOGDY_UPLOAD_TRIM_LAZY").ok().as_deref()))
+fn idle_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| parse_idle_ms(std::env::var("BOGDY_STAGING_IDLE_MS").ok().as_deref()))
 }
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
@@ -78,8 +61,8 @@ pub(crate) struct Piece {
 }
 
 /// One arena of upload memory.
-struct Arena {
-    buffer: ID3D12Resource,
+struct Arena<B = ID3D12Resource> {
+    buffer: B,
     data: *mut u8,
     /// Bytes cut since it was last (re)started.
     used: u64,
@@ -93,7 +76,6 @@ struct Usage {
     /// The highest submission that took a piece of it: it is used again
     /// once that one has finished and nothing waits in it.
     sent_in: u64,
-    /// When [`Staging::trim`] first saw it reusable (ms); none while in use.
     idle_since: Option<u64>,
 }
 
@@ -103,51 +85,71 @@ impl Usage {
     }
 
     fn expired(&mut self, finished: u64, now: u64) -> bool {
-        self.expired_after(finished, now, IDLE_MS)
-    }
-
-    fn expired_after(&mut self, finished: u64, now: u64, idle_ms: u64) -> bool {
-        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= idle_ms
+        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= idle_ms()
     }
 }
 
 /// A user's arenas.
-pub(crate) struct Staging {
-    /// Indices stay put while queued pieces name them: a trimmed arena
-    /// leaves a hole that the next arena made fills.
-    arenas: Vec<Option<Arena>>,
+pub(crate) struct Staging<B = ID3D12Resource> {
+    arena_bytes: u64,
+    // Keep indices stable while queued pieces still refer to them.
+    arenas: Vec<Option<Arena<B>>>,
     /// The arena pieces are cut from now.
     current: Option<usize>,
     /// The name its arenas are given on the host.
     name: &'static str,
     /// Told of every upload buffer made: whether an arena, and its bytes.
     made: fn(bool, u64),
-    /// Arenas added so far; and as [`Staging::trim`] last saw that count,
-    /// with when it last saw it grow (ms).
-    grown: u64,
-    grown_seen: (u64, u64),
-    /// Bytes of each of its arenas ([`ARENA`] unless [`Staging::with_arena`]).
-    arena: u64,
 }
 
 // SAFETY: the arenas' mappings are written only by the holder of the
 // `Staging` (each user keeps it behind its own lock); D3D12 objects are
 // free-threaded.
-unsafe impl Send for Staging {}
+unsafe impl<B: Send> Send for Staging<B> {}
+
+impl<B> Staging<B> {
+    /// Takes spare arenas beyond [`MAX_IDLE_ARENAS`] or unused for [`IDLE_MS`].
+    /// Keeps the current arena ready for the next cut. The caller drops the
+    /// returned buffers outside its lock.
+    pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<B> {
+        let mut idle = 0usize;
+        let mut released = Vec::new();
+        for (i, slot) in self.arenas.iter_mut().enumerate() {
+            if Some(i) == self.current {
+                continue;
+            }
+            let Some(arena) = slot.as_mut() else {
+                continue;
+            };
+            if arena.usage.reusable(finished) {
+                if arena.usage.expired(finished, now) || idle >= MAX_IDLE_ARENAS {
+                    released.push(slot.take().unwrap().buffer);
+                } else {
+                    idle += 1;
+                }
+            }
+        }
+        while self.arenas.last().is_some_and(Option::is_none) {
+            self.arenas.pop();
+        }
+        if self.arenas.is_empty() && self.arenas.capacity() > MAX_IDLE_ARENAS {
+            self.arenas.shrink_to_fit();
+        }
+        released
+    }
+}
 
 impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
     /// `made`: told of each upload buffer made (whether an arena, bytes).
     pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
-        Staging { arenas: Vec::new(), current: None, name, made, grown: 0, grown_seen: (0, 0), arena: ARENA }
+        Staging { arenas: Vec::new(), current: None, name, made, arena_bytes: ARENA }
     }
 
-    /// The same, with arenas of `bytes` (at least [`ARENA_PIECE_MOST`], so a
-    /// piece that is not a buffer of its own always fits one): the fed heap's
-    /// per-thread queues (`BOGDY_FEED_QUEUES`, `crate::heapfeed`) keep many
-    /// small ones instead of a few of [`ARENA`].
-    pub(crate) const fn with_arena(mut self, bytes: u64) -> Staging {
-        self.arena = if bytes < ARENA_PIECE_MOST { ARENA_PIECE_MOST } else { bytes };
+    /// The 32 writer queues each keep a 4 MiB current arena, the same
+    /// aggregate capacity as eight ordinary 16 MiB arenas.
+    pub(crate) const fn for_writer(mut self) -> Self {
+        self.arena_bytes = ARENA_PIECE_MOST;
         self
     }
 
@@ -156,24 +158,23 @@ impl Staging {
     /// memory not yet made, what is wanted, which the caller makes with its
     /// lock let go and cuts from with [`Staging::cut_with`].
     pub(crate) fn cut(&mut self, len: u64) -> Result<Piece, Want> {
-        let (name, made, arena) = (self.name, self.made, self.arena);
-        let want = |own| Want { len, own, name, made, arena };
+        let (name, made) = (self.name, self.made);
+        let arena_bytes = self.arena_bytes;
+        let want = |own| Want { len, own, name, made, arena_bytes };
         if len > ARENA_PIECE_MOST {
             return Err(want(true));
         }
         let piece = len.max(1).next_multiple_of(16);
         if !self.has_room(piece) {
             let finished = crate::host::finished();
-            let current = self.current;
             let free = self
                 .arenas
                 .iter()
-                .enumerate()
-                .position(|(i, a)| Some(i) != current && a.as_ref().is_some_and(|a| a.usage.reusable(finished)));
+                .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished)));
             let Some(i) = free else {
                 return Err(want(false));
             };
-            self.arenas[i].as_mut().expect("a free arena is there").used = 0;
+            self.arenas[i].as_mut().unwrap().used = 0;
             self.current = Some(i);
         }
         Ok(self.cut_current(piece))
@@ -194,7 +195,7 @@ impl Staging {
             }
             return Ok(Piece { buffer: made.buffer, offset: 0, data: made.data, arena: None });
         }
-        if len > ARENA_PIECE_MOST {
+        if len > ARENA_PIECE_MOST || made.len < self.arena_bytes {
             return Err(made);
         }
         let arena = Some(Arena { buffer: made.buffer, data: made.data, used: 0, usage: Usage::default() });
@@ -204,7 +205,6 @@ impl Staging {
         } else {
             self.arenas[i] = arena;
         }
-        self.grown += 1;
         let piece = len.max(1).next_multiple_of(16);
         if !self.has_room(piece) {
             self.current = Some(i);
@@ -226,21 +226,20 @@ impl Staging {
         }
     }
 
-    /// A piece of `piece` bytes (on 16) from the current arena, which has
-    /// room for it.
     fn has_room(&self, piece: u64) -> bool {
-        self.current
-            .is_some_and(|i| self.arenas[i].as_ref().is_some_and(|a| a.used + piece <= self.arena))
+        self.current.is_some_and(|i| self.arenas[i].as_ref().unwrap().used + piece <= self.arena_bytes)
     }
 
+    /// A piece of `piece` bytes (on 16) from the current arena, which has
+    /// room for it.
     fn cut_current(&mut self, piece: u64) -> Piece {
         let i = self.current.expect("an arena with room is current");
-        let a = self.arenas[i].as_mut().expect("the current arena is there");
+        let a = self.arenas[i].as_mut().unwrap();
         let at = a.used;
         a.used += piece;
         a.usage.waiting += 1;
         a.usage.idle_since = None;
-        // SAFETY: inside the arena's mapping (`ARENA` bytes).
+        // SAFETY: inside the arena's mapping (`self.arena_bytes` bytes).
         Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
     }
 
@@ -248,67 +247,22 @@ impl Staging {
     /// submission `number`: the arena is used again once that one has
     /// finished. Nothing for a buffer of its own.
     pub(crate) fn taken(&mut self, arena: Option<usize>, number: u64) {
-        if let Some(usage) = arena.and_then(|i| self.arenas[i].as_mut()).map(|a| &mut a.usage) {
+        if let Some(i) = arena {
+            let usage = &mut self.arenas[i].as_mut().unwrap().usage;
             usage.waiting = usage.waiting.saturating_sub(1);
             usage.sent_in = usage.sent_in.max(number);
         }
     }
-
-    /// Takes the spare arenas no upload has used for [`IDLE_MS`] (nothing
-    /// waits in them and their last submission has finished); the current
-    /// one stays for the next cut. The caller drops the returned buffers
-    /// with its lock let go.
-    pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
-        self.trim_with(finished, now, upload_trim_lazy())
-    }
-
-    /// [`Staging::trim`], lazily ([`upload_trim_lazy`]) or as V1.6-test2.
-    fn trim_with(&mut self, finished: u64, now: u64, lazy: bool) -> Vec<ID3D12Resource> {
-        let mut released = Vec::new();
-        if !lazy {
-            for (i, slot) in self.arenas.iter_mut().enumerate() {
-                if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now)) {
-                    released.extend(slot.take().map(|a| a.buffer));
-                }
-            }
-            return released;
-        }
-        if self.grown != self.grown_seen.0 {
-            self.grown_seen = (self.grown, now);
-        }
-        // (Every spare's idle time is still noted, so one that stays idle
-        // goes once the hold is over.)
-        let held = held_after_growth(self.grown_seen, now);
-        let mut spares = self.arenas.iter().enumerate().filter(|(i, a)| Some(*i) != self.current && a.is_some()).count();
-        for (i, slot) in self.arenas.iter_mut().enumerate() {
-            if Some(i) == self.current || slot.is_none() {
-                continue;
-            }
-            let expired = slot.as_mut().is_some_and(|a| a.usage.expired_after(finished, now, LAZY_IDLE_MS));
-            if expired && !held && spares > 1 {
-                released.extend(slot.take().map(|a| a.buffer));
-                spares -= 1;
-            }
-        }
-        released
-    }
-}
-
-/// Whether the lazy trim holds back: an arena was added (count `seen.0`,
-/// first seen at `seen.1`) less than [`LAZY_GROWN_HOLD_MS`] ago.
-fn held_after_growth(seen: (u64, u64), now: u64) -> bool {
-    seen.0 != 0 && now.saturating_sub(seen.1) < LAZY_GROWN_HOLD_MS
 }
 
 /// Upload memory a [`Staging::cut`] wants made: an arena, or a buffer of
 /// its own of `len` bytes.
 pub(crate) struct Want {
+    arena_bytes: u64,
     len: u64,
     own: bool,
     name: &'static str,
     made: fn(bool, u64),
-    /// Bytes of an arena of the [`Staging`] that wants it.
-    arena: u64,
 }
 
 impl Want {
@@ -316,7 +270,7 @@ impl Want {
     /// call may wait). `None` if the host made no upload buffer.
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
-        let bytes = if self.own { self.len } else { self.arena };
+        let bytes = if self.own { self.len } else { self.arena_bytes };
         let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
         if !self.own {
             let name = self.name;
@@ -340,36 +294,60 @@ mod tests {
     use super::*;
 
     #[test]
-    fn should_expire_a_spare_only_after_its_pieces_its_submission_and_the_idle_time() {
+    fn a_spare_waits_for_every_piece_and_its_last_submission() {
         let mut usage = Usage { waiting: 1, sent_in: 12, idle_since: None };
         assert!(!usage.expired(12, 0));
-        assert!(!usage.expired(12, IDLE_MS));
         usage.waiting = 0;
-        usage.sent_in = 14;
-        assert!(!usage.expired(13, 2 * IDLE_MS));
-        let idle_since = 3 * IDLE_MS;
-        assert!(!usage.expired(14, idle_since));
-        assert!(!usage.expired(14, idle_since + IDLE_MS - 1));
-        assert!(usage.expired(14, idle_since + IDLE_MS));
+        assert!(!usage.expired(11, 0));
+        assert!(!usage.expired(12, 100));
+        assert_eq!(super::parse_idle_ms(None), IDLE_MS);
+        assert_eq!(super::parse_idle_ms(Some("60000")), 60_000);
+        assert_eq!(super::parse_idle_ms(Some("5")), 1_000);
+        assert!(!usage.expired(12, 100 + IDLE_MS - 1));
+        assert!(usage.expired(12, 100 + IDLE_MS));
     }
 
     #[test]
-    fn should_trim_lazily_after_thirty_idle_seconds_and_not_soon_after_growth() {
-        let mut usage = Usage { waiting: 0, sent_in: 3, idle_since: None };
-        assert!(!usage.expired_after(3, 1_000, LAZY_IDLE_MS));
-        assert!(!usage.expired_after(3, 1_000 + IDLE_MS, LAZY_IDLE_MS));
-        assert!(usage.expired_after(3, 1_000 + LAZY_IDLE_MS, LAZY_IDLE_MS));
-        assert!(!held_after_growth((0, 0), 5));
-        assert!(held_after_growth((2, 10_000), 10_000 + LAZY_GROWN_HOLD_MS - 1));
-        assert!(!held_after_growth((2, 10_000), 10_000 + LAZY_GROWN_HOLD_MS));
-        assert!(Staging::new("test", |_, _| {}).trim_with(0, 0, true).is_empty());
+    fn writer_arenas_hold_a_maximum_piece_without_growing_initial_capacity() {
+        let writer = Staging::new("writer", |_, _| {}).for_writer();
+        assert_eq!(writer.arena_bytes, ARENA_PIECE_MOST);
+        assert_eq!(32 * writer.arena_bytes, 8 * ARENA);
     }
 
     #[test]
-    fn should_trim_uploads_unless_switched_off() {
-        assert!(parse_upload_trim(None));
-        assert!(parse_upload_trim(Some("1")));
-        assert!(!parse_upload_trim(Some(" 0 ")));
-        assert!(!parse_upload_trim(Some("off")));
+    fn trim_evicts_excess_idle_arenas_and_pops_trailing_none() {
+        let make_arena = |id: usize, waiting: u32, sent_in: u64, idle_since: Option<u64>| {
+            Some(Arena {
+                buffer: id,
+                data: std::ptr::null_mut(),
+                used: ARENA,
+                usage: Usage { waiting, sent_in, idle_since },
+            })
+        };
+        let mut staging = Staging {
+            arena_bytes: ARENA,
+            arenas: vec![
+                None,
+                make_arena(1, 1, 5, Some(0)),
+                make_arena(2, 0, 11, Some(0)),
+                make_arena(3, 0, 5, Some(0)),
+                make_arena(4, 0, 5, Some(0)),
+                make_arena(5, 0, 5, Some(IDLE_MS)),
+                make_arena(6, 0, 5, Some(IDLE_MS)),
+                make_arena(7, 0, 5, Some(IDLE_MS)),
+                make_arena(8, 0, 5, Some(IDLE_MS)),
+                make_arena(9, 0, 5, Some(IDLE_MS)),
+                make_arena(10, 0, 5, Some(IDLE_MS)),
+                None,
+            ],
+            current: Some(3),
+            name: "test upload",
+            made: |_, _| {},
+        };
+        let released = staging.trim(10, IDLE_MS + 1);
+        assert_eq!(released, vec![4, 9, 10]);
+        assert_eq!(staging.arenas.len(), 9);
+        assert!(staging.arenas[0].is_none());
+        assert!(staging.arenas[4].is_none());
     }
 }

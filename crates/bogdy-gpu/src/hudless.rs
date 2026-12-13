@@ -1,21 +1,22 @@
 //! The colour of a presented frame without the title's interface, for
-//! frame generation's UI exclusion (DLSS-G's `DLSSG.HUDLess`, FSR's
-//! `hudless`): where the interface is drawn into the texture the title
-//! presents by one triangle of the interface composite, the texture as it
-//! is before that draw is copied into one of our textures in front of it,
-//! and the present after the list's submission tags the frame with the
-//! copy. Mirrors `victory-gpu`'s `streamline.rs` hudless capture.
+//! FSR frame generation's UI exclusion (its `hudless` input), on AMD cards
+//! with `BOGDY_FSR_HUDLESS=1` only: where the interface is drawn into the
+//! texture the title presents by one triangle of the interface composite,
+//! the texture as it is before that draw is copied into one of our
+//! textures in front of it, and the present after the list's submission
+//! hands the copy to FSR's generation, so the interface is not moved with
+//! the scene (ghosting of the interface in generated frames).
 //!
 //! A copy is recorded by [`before_target_draw`], called from
 //! `crate::draw` before a draw into a single colour target with no
-//! depth, while frame generation is on ([`wanted`]): the target is one
-//! the title presents ([`SHOWN`]) and the draw is the title's interface
-//! composite ([`INTERFACE_COMPOSITE`]; `triangle`: one triangle, one
-//! instance). One copy a list ([`crate::host::HostList::hudless`]); a
-//! list that recorded one has it taken at its submission
-//! ([`submitted`], from `crate::host`), and the present of its target
-//! ([`presented`], from `crate::dlssfg`) takes the first copy submitted
-//! for it since the target's last present.
+//! depth, while it is wanted ([`wanted`]): the target is one the title
+//! presents ([`SHOWN`]) and the draw is the title's interface composite
+//! ([`INTERFACE_COMPOSITE`]; `triangle`: one triangle, one instance). One
+//! copy a list ([`crate::host::HostList::hudless`]); a list that recorded
+//! one has it taken at its submission ([`submitted`], from `crate::host`),
+//! and the present of its target ([`presented`], from `crate::dlssfg`)
+//! takes the first copy submitted for it since the target's last present.
+//! DLSS (Streamline) is not touched: it keeps its own colour.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
@@ -34,61 +35,44 @@ use crate::pipeline::host::HostPipeline;
 /// present: one triangle that blends the interface target over the
 /// frame's colour, the frame's last draw into the texture it presents.
 /// The hashes are the shaders' content hashes (`pipeline.rs` `Shader::hash`,
-/// blake3's first 16 hex digits), as `victory-gpu` names the same draw.
+/// blake3's first 16 hex digits).
 pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
 
-/// Whether draws are looked at for the colour without the interface: frame
-/// generation is on (`crate::dlssfg`) and its generator takes the capture.
-/// By default only DLSS does: given to FSR it made the whole picture flicker
-/// (RX 9060 XT, FSR 4.0.2; gone without it), and MVFG reads none.
-/// `BOGDY_FG_HUDLESS=0` switches the capture off, `=1` gives it to any generator.
+/// Whether draws are looked at for the colour without the interface: FSR
+/// frame generation is on (`crate::dlssfg`) with [`fsr_hudless`].
 #[inline]
 pub(crate) fn wanted() -> bool {
-    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
-    let asked = *ASKED.get_or_init(|| parse_switch(std::env::var("BOGDY_FG_HUDLESS").ok().as_deref()));
-    let running = crate::dlssfg::running();
-    crate::dlssfg::generated_each() != 0
-        && (takes_capture(asked, running)
-            || (asked.is_none() && running == Some(crate::dlssfg::Generator::Fsr) && fsr_hudless() && !crate::fsrfg::proxy()))
+    fsr_hudless()
+        && crate::dlssfg::generated_each() != 0
+        && crate::dlssfg::running() == Some(crate::dlssfg::Generator::Fsr)
 }
 
-/// `BOGDY_FSR_HUDLESS=1` (V2.1 test3, off by default, AMD cards with FSR frame generation
-/// only; the FSR side of larpcity/larp PR #4335, 92aab2f5 + 02ad9ca9, Naitan): the colour
-/// without the interface is captured for FSR too (not under AMD's swap chain, which reads the
-/// back buffer), the copy ring grows from 4 to 6 textures, a copy FSR reads stays leased until
-/// the present's list has run ([`hold`]), and a copy of a list reset unsubmitted is let go
-/// ([`cancel`]). It is the race #4335 fixes (a ring texture written over while the generation
-/// still reads it) that may be behind the flicker that made 416e53fc keep the capture from FSR.
-/// Off, and with DLSS or on another vendor's card: as before.
+/// `BOGDY_FSR_HUDLESS=1` (off by default, as in V2.1; AMD cards with FSR
+/// frame generation only): the colour without the interface is captured
+/// for FSR, in a ring of 6 textures; a copy FSR reads stays leased until
+/// the present's list has run ([`hold`]), and a copy of a list reset
+/// unsubmitted is let go ([`cancel`]). Off, with DLSS, or on another
+/// vendor's card: nothing is captured, as before.
 pub(crate) fn fsr_hudless() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let asked = parse_switch(std::env::var("BOGDY_FSR_HUDLESS").ok().as_deref()) == Some(true);
+        let asked = parse_switch(bogdy_core::switches::var("BOGDY_FSR_HUDLESS").as_deref()) == Some(true);
         let amd = crate::vendor::card_vendor() == Some(crate::vendor::AMD);
         let on = asked && amd;
-        tracing::info!(on, asked, amd, "frame generation: colour without the interface for FSR, leased ring (BOGDY_FSR_HUDLESS; larp #4335)");
-        if on && crate::barriers::keep_dcc() {
-            // (V2.1 audit M6: KEEP_DCC brackets only two in-list copies; the hudless capture of a
-            // texture resting in SHADER_RESOURCE is not one of them.)
-            tracing::warn!(
-                "BOGDY_FSR_HUDLESS and BOGDY_AMD_KEEP_DCC are both on: the hudless copy may read a texture in a \
-                 layout that does not hold a copy; test them apart (and once with the D3D12 debug layer)"
-            );
-        }
+        tracing::info!(on, asked, amd, "frame generation: colour without the interface for FSR, leased ring (BOGDY_FSR_HUDLESS)");
         on
     })
 }
 
-/// The number of ring textures: 6 with [`fsr_hudless`], else 4 as before.
+/// The number of ring textures.
 fn ring_len() -> usize {
-    if fsr_hudless() { 6 } else { 4 }
+    6
 }
-
 /// Ring textures FSR's generation still reads (their addresses), with the lease that keeps
 /// them from being written over ([`hold`]; `BOGDY_FSR_HUDLESS`).
 static HUD_HELD: Mutex<Vec<(usize, Weak<()>)>> = Mutex::new(Vec::new());
 
-/// `BOGDY_FSR_HUDLESS` (larp #4335): a lease on `texture`, a copy handed to FSR's generation,
+/// `BOGDY_FSR_HUDLESS`: a lease on `texture`, a copy handed to FSR's generation,
 /// kept with what the present's list names until it has run; while it lives the ring does not
 /// write over the texture. None (no lease, as before) with the switch off or another generator.
 pub(crate) fn hold(texture: &ID3D12Resource) -> Option<Arc<()>> {
@@ -102,7 +86,7 @@ pub(crate) fn hold(texture: &ID3D12Resource) -> Option<Arc<()>> {
     Some(lease)
 }
 
-/// `BOGDY_FSR_HUDLESS` (larp #4335): the pending copy `id` of a list reset without being
+/// `BOGDY_FSR_HUDLESS`: the pending copy `id` of a list reset without being
 /// submitted is let go, so its ring texture is free at once.
 pub(crate) fn cancel(id: u64) {
     if id == 0 {
@@ -114,7 +98,7 @@ pub(crate) fn cancel(id: u64) {
     }
 }
 
-/// `BOGDY_FG_HUDLESS`: off, on, or not said.
+/// A switch's value: off, on, or not said.
 fn parse_switch(value: Option<&str>) -> Option<bool> {
     match value?.trim() {
         "0" | "off" | "false" | "no" => Some(false),
@@ -123,20 +107,6 @@ fn parse_switch(value: Option<&str>) -> Option<bool> {
     }
 }
 
-fn takes_capture(asked: Option<bool>, running: Option<crate::dlssfg::Generator>) -> bool {
-    asked.unwrap_or(running == Some(crate::dlssfg::Generator::Dlss))
-}
-
-#[cfg(test)]
-#[test]
-fn should_give_capture_only_to_dlss_unless_switched() {
-    use crate::dlssfg::Generator;
-    assert!(takes_capture(None, Some(Generator::Dlss)));
-    assert!(!takes_capture(None, Some(Generator::Fsr)));
-    assert!(!takes_capture(None, Some(Generator::Mvfg)));
-    assert!(takes_capture(parse_switch(Some("1")), Some(Generator::Fsr)));
-    assert!(!takes_capture(parse_switch(Some("0")), Some(Generator::Dlss)));
-}
 
 /// The host textures of the last presents (their addresses): the textures
 /// the title presents (it has two, in turn).
@@ -251,7 +221,6 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     // SAFETY: an open list; the source is in a copy-source layout in it,
     // ours is a copy's destination; same size, one level, formats of one
     // family.
-    list.must_run();
     unsafe { list.list.CopyResource(&copy, texture) };
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
     list.keep(&copy);
@@ -322,12 +291,12 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
     // A texture a copy still to be presented names is not written over.
     let pending = lock(&HUD_PENDING);
     let submitted = lock(&HUD_SUBMITTED);
-    // (`BOGDY_FSR_HUDLESS`: nor one FSR's generation still reads, [`hold`].)
-    let held = fsr_hudless().then(|| lock(&HUD_HELD));
+    // (nor one FSR's generation still reads, [`hold`].)
+    let held = lock(&HUD_HELD);
     let busy = |t: &ID3D12Resource| {
         let at = t.as_raw() as usize;
         pending.iter().chain(submitted.iter()).any(|c| c.texture.as_raw() as usize == at)
-            || held.as_ref().is_some_and(|h| h.iter().any(|(a, l)| *a == at && l.strong_count() > 0))
+            || held.iter().any(|(a, l)| *a == at && l.strong_count() > 0)
     };
     let count = textures.len();
     for i in 0..count {
@@ -403,8 +372,11 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
 
 #[cfg(test)]
 #[test]
-fn should_keep_four_ring_textures_and_no_lease_with_the_fsr_switch_off() {
+fn should_capture_nothing_when_the_fsr_switch_is_off() {
     // (The test process sets no BOGDY_FSR_HUDLESS and has no AMD card made.)
     assert!(!fsr_hudless());
-    assert_eq!(ring_len(), 4);
+    assert!(!wanted());
+    assert_eq!(parse_switch(Some("1")), Some(true));
+    assert_eq!(parse_switch(Some("off")), Some(false));
+    assert_eq!(parse_switch(Some("x")), None);
 }

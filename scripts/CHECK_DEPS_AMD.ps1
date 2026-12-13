@@ -1,5 +1,5 @@
 [CmdletBinding()]
-# VIctory Bogdy V2.1: checks, before the game starts, the files and Windows features the program needs and
+# VIctory Bogdy V2.2: checks, before the game starts, the files and Windows features the program needs and
 # fetches the ones that can be fetched safely. Used by PLAY_AMD.ps1 / PREPARE_AMD.ps1 (and START_PACKAGE.cmd).
 #
 # What is fetched (only when the file is missing, only from its maker, and only if the SHA-256 is the
@@ -116,7 +116,7 @@ foreach ($rel in $pins.Keys) {
     $bad = -not (Test-Present $path)
     if (-not $bad -and (Get-Sha256 $path) -ne $pins[$rel]) {
         # A file that is there but not the pinned one is left alone (a newer SDK may be wanted on purpose) - only said.
-        Write-Host (T "Aviso: $rel no es el archivo fijado de V2.1 (se usa tal cual)." "Note: $rel is not the pinned V2.1 file (used as it is).")
+        Write-Host (T "Aviso: $rel no es el archivo fijado de V2.2 (se usa tal cual)." "Note: $rel is not the pinned V2.2 file (used as it is).")
     }
     if ($bad) {
         if ($NoDownload) { $problems.Add((T "Falta $rel (descarga automatica desactivada)." "$rel is missing (automatic download is off).")); continue }
