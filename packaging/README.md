@@ -1,4 +1,4 @@
-# VIctory Bogdy V2.2
+# VIctory Bogdy V2.3
 
 ## Español
 

@@ -1,67 +1,24 @@
 //! The Picture page's first-person slider. Preview changes through the
 //! camera's live value, saving only on confirmation or mouse release.
 
-use windows_sys::Win32::Foundation::{POINT, RECT};
-use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
-use windows_sys::Win32::UI::WindowsAndMessaging as wm;
-
-use super::{
-    BACK, Band, CONFIRM, DOWN, LABEL_AT, LEFT, RIGHT, Row, State, Tone, UP, VALUE_AT, WHEN_AT,
-};
-use super::{change, mnk, overlay, pick, span};
-use crate::settings::{Opt, RUN_OUTPUT, ours};
-
-const START: u16 = VALUE_AT;
-const END: u16 = WHEN_AT - 3;
-const RESET: &str = "[Reset]";
-
-pub(super) fn row(opt: &Opt, selected: bool, edit: Option<usize>) -> Row {
-    let value = edit.map_or(opt.wanted, pick);
-    // Like the launcher, the leftmost stop restores the game's own FOV.
-    let mark = (super::index(value) * usize::from(u16::MAX) / opt.def.choices.len()) as u16;
-    Row {
-        band: Band::Slider {
-            selected,
-            start: START,
-            end: END,
-            mark,
-        },
-        spans: vec![
-            span(
-                LABEL_AT,
-                opt.def.label,
-                if selected { Tone::Heading } else { Tone::Text },
-            ),
-            span(21, opt.text(value), Tone::Value),
-            span(
-                WHEN_AT,
-                RESET,
-                if value.is_some() {
-                    Tone::Text
-                } else {
-                    Tone::Dim
-                },
-            ),
-            span(WHEN_AT + 10, "now", Tone::Now),
-        ],
-    }
-}
+use super::view::{RESET_END, RESET_START, TRACK_END, TRACK_START, row_middle};
+use super::{BACK, CONFIRM, DOWN, LEFT, RIGHT, State, UP, change, pick};
+use crate::settings::ours;
 
 pub(super) struct Slider {
-    row: usize,
+    pub(super) row: usize,
+    /// Which of the shown rows it is.
+    pub(super) slot: usize,
     option: usize,
-    held: bool,
     dragging: bool,
 }
 
 impl Slider {
     pub(super) fn new(row: usize, option: usize) -> Self {
-        // A press that predates the row becoming visible cannot start a drag.
         Self {
             row,
+            slot: 0,
             option,
-            held: true,
             dragging: false,
         }
     }
@@ -101,68 +58,29 @@ pub(super) fn adjust(s: &mut State, o: usize, index: usize, act: u32) {
     }
 }
 
-fn cursor() -> Option<[f32; 2]> {
-    let mut pid = 0;
-    let mut point = POINT::default();
-    let mut rect = RECT::default();
-    // SAFETY: query only the foreground client of this process. All output
-    // pointers refer to stack storage valid for the duration of each call.
-    unsafe {
-        let hwnd = wm::GetForegroundWindow();
-        if hwnd.is_null()
-            || wm::GetWindowThreadProcessId(hwnd, &mut pid) == 0
-            || pid != std::process::id()
-            || wm::GetClientRect(hwnd, &mut rect) == 0
-            || rect.right <= 0
-            || rect.bottom <= 0
-            || wm::GetCursorPos(&mut point) == 0
-            || ScreenToClient(hwnd, &mut point) == 0
-        {
+/// The mouse on the slider: `Some` (whether to draw again) while it has
+/// the button, from a press on the track or its reset to the release.
+pub(super) fn mouse(s: &mut State, [x, y]: [f32; 2], down: bool, held: bool) -> Option<bool> {
+    let slider = s.menu.slider.as_ref()?;
+    if !slider.dragging {
+        let on_row = (y - row_middle(slider.slot)).abs() <= 20.0;
+        let target = (TRACK_START - 8.0..=TRACK_END + 8.0).contains(&x) || (RESET_START..RESET_END).contains(&x);
+        // A press that predates the menu cannot start a drag.
+        if !(down && !held && on_row && target) {
             return None;
         }
     }
-    Some([
-        point.x as f32 / rect.right as f32,
-        point.y as f32 / rect.bottom as f32,
-    ])
+    Some(drag(s, x, down))
 }
 
-/// No wheel, capture or cursor changes. Only poll the button while the
-/// slider is visible and no other setting is being edited.
-pub(super) fn mouse(s: &mut State) -> bool {
-    let Some(slider) = &mut s.menu.slider else {
-        return false;
-    };
-    if !mnk::enabled() {
-        return false;
-    }
-    // SAFETY: read the held bit of the left button, never the press latch.
-    let down = unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) } < 0;
-    let held = std::mem::replace(&mut slider.held, down);
-    if !slider.dragging && (!down || held) {
-        return false;
-    }
-    let output = RUN_OUTPUT.lock().unwrap_or_else(|e| e.into_inner()).size;
-    let Some(column) =
-        cursor().and_then(|p| overlay::menu_slider_column(output, p, slider.dragging))
-    else {
-        let cancel_drag = slider.dragging;
-        if cancel_drag {
-            cancel(s);
-        }
-        return cancel_drag;
-    };
-    drag(s, column, down)
-}
-
-fn drag(s: &mut State, column: f32, down: bool) -> bool {
+fn drag(s: &mut State, x: f32, down: bool) -> bool {
     let Some(slider) = &mut s.menu.slider else {
         return false;
     };
     let o = slider.option;
-    let (start, end) = (f32::from(START), f32::from(END));
-    let reset = (f32::from(WHEN_AT)..f32::from(WHEN_AT) + RESET.len() as f32).contains(&column);
-    if !slider.dragging && !reset && !(start..=end).contains(&column) {
+    let (start, end) = (TRACK_START, TRACK_END);
+    let reset = (RESET_START..RESET_END).contains(&x);
+    if !slider.dragging && !reset && !(start - 8.0..=end + 8.0).contains(&x) {
         return false;
     }
     s.menu.cursor[s.menu.page] = slider.row;
@@ -173,7 +91,7 @@ fn drag(s: &mut State, column: f32, down: bool) -> bool {
         return true;
     }
     let last = s.opts[o].def.choices.len();
-    let fraction = ((column - start) / (end - start)).clamp(0.0, 1.0);
+    let fraction = ((x - start) / (end - start)).clamp(0.0, 1.0);
     let index = (fraction * last as f32).round() as usize;
     let changed = s.menu.edit != Some(index) || !slider.dragging;
     slider.dragging = down;
@@ -190,7 +108,7 @@ fn drag(s: &mut State, column: f32, down: bool) -> bool {
 mod tests {
     use super::*;
     use crate::settings::menu::{Menu, act_on, close, show};
-    use crate::settings::{file, first_person_fov, parse};
+    use crate::settings::{Opt, file, first_person_fov, parse};
     use bogdy_game::settings::{SETTINGS, Target};
 
     #[test]
@@ -216,6 +134,7 @@ mod tests {
             }],
             menu: Menu {
                 open: true,
+                page: 6,
                 ..Menu::default()
             },
             manager: None,
@@ -262,23 +181,23 @@ mod tests {
         assert_eq!(first_person_fov(), None);
         close(&mut s);
         assert_eq!(first_person_fov(), Some(91.0));
-        assert!(!mouse(&mut s));
-        assert!(!drag(&mut s, 50.0, true));
+        assert!(mouse(&mut s, [TRACK_START, row_middle(0)], true, false).is_none());
+        assert!(!drag(&mut s, TRACK_START, true));
         assert_eq!(s.file.text(), text);
 
         s.menu.open = true;
         show(&mut s);
-        assert!(!drag(&mut s, 3.0, true));
-        assert!(drag(&mut s, f32::from(START), true));
+        assert!(!drag(&mut s, 300.0, true));
+        assert!(drag(&mut s, TRACK_START, true));
         assert_eq!(first_person_fov(), None);
         for (i, choice) in def.choices.iter().enumerate() {
             let fraction = (i + 1) as f32 / def.choices.len() as f32;
-            let column = f32::from(START) + f32::from(END - START) * fraction;
+            let column = TRACK_START + (TRACK_END - TRACK_START) * fraction;
             assert!(drag(&mut s, column, true));
             assert_eq!(first_person_fov(), Some(choice.value as f32));
         }
         assert_eq!(s.file.text(), text);
-        assert!(drag(&mut s, 80.0, false));
+        assert!(drag(&mut s, TRACK_END + 100.0, false));
         assert_eq!(first_person_fov(), Some(120.0));
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
@@ -299,7 +218,7 @@ mod tests {
         act_on(&mut s, RIGHT);
         act_on(&mut s, CONFIRM);
         assert_eq!(first_person_fov(), Some(70.0));
-        assert!(drag(&mut s, f32::from(WHEN_AT) + 1.0, true));
+        assert!(drag(&mut s, RESET_START + 1.0, true));
         assert_eq!(first_person_fov(), None);
         assert_eq!(s.opts[0].running, None);
         assert_eq!(

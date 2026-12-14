@@ -169,6 +169,21 @@ pub(crate) fn presents() -> bool {
 }
 
 static PRESENTS: AtomicBool = AtomicBool::new(false);
+/// The swap chain was made without Intel's ([`declined`]), and though it was
+/// asked for ([`failed`]).
+static DECLINED: AtomicBool = AtomicBool::new(false);
+static FAILED: AtomicBool = AtomicBool::new(false);
+
+/// The swap chain of this run is not Intel's (asked for or not).
+pub(crate) fn declined() -> bool {
+    DECLINED.load(Acquire)
+}
+
+/// XeSS frame generation was asked for and could not start (missing
+/// libraries, or the card does not support it): FSR's stands in.
+pub(crate) fn failed() -> bool {
+    FAILED.load(Acquire)
+}
 
 /// The frames shown to each of the title's while XeSS FG generates now (0: not generating).
 static SHOWN_EACH: AtomicU32 = AtomicU32::new(0);
@@ -382,9 +397,26 @@ pub(crate) fn swap_chain(
     hwnd: HWND,
     desc: &DXGI_SWAP_CHAIN_DESC1,
 ) -> Option<IDXGISwapChain3> {
-    if !on() {
-        return None;
+    let asked = on();
+    let made = if asked { intel_swap_chain(factory, device, queue, hwnd, desc) } else { None };
+    if made.is_none() {
+        DECLINED.store(true, Release);
+        if asked {
+            FAILED.store(true, Release);
+            tracing::warn!("XeSS frame generation: not started; FSR frame generation stands in where the card runs it");
+        }
     }
+    made
+}
+
+/// [`swap_chain`]'s, once XeSS is asked for.
+fn intel_swap_chain(
+    factory: &IDXGIFactory2,
+    device: &ID3D12Device,
+    queue: &ID3D12CommandQueue,
+    hwnd: HWND,
+    desc: &DXGI_SWAP_CHAIN_DESC1,
+) -> Option<IDXGISwapChain3> {
     let api = api()?;
     let mut xell = null_mut();
     // SAFETY: the host device and room for the handle.

@@ -1,5 +1,5 @@
 [CmdletBinding()]
-# VIctory Bogdy V2.2: starts victory-amd.exe (the engine with VIctory Bogdy's AMD layer) for the
+# VIctory Bogdy V2.3: starts victory-amd.exe (the engine with VIctory Bogdy's AMD layer) for the
 # AMD launcher and by hand. It takes the launcher's arguments of the earlier betas; those that belonged
 # to the old engine are accepted and have no effect here (the F1 menu in the game holds the picture
 # options now, in its own settings file beside the saves).
@@ -25,7 +25,7 @@ param([string]$GameDirectory, [string]$Executable, [string]$LogDirectory,
     [switch]$MemoryLog,
     [ValidateSet('default','detail','detail-and-streaming','max-distance','model-distance','model-distance-max','far-levels','far-levels-max','far-textures-only','model-distance-only')][string]$TextureProfile='default',
     # Comparison runs only. (No comments inside this ValidateSet: the AMD launcher reads its names from the text.)
-    [ValidateSet('none','wave64','threads-default','feed-unlocked','pager-backoff','detile-bands','arena-keep','cpu-pack','reverb-bypass','mip-bias-auto','tree-lod','skyline-lod')][string]$Experiment='none'
+    [ValidateSet('none','wave64','threads-default','feed-unlocked','pager-backoff','detile-bands','arena-keep','cpu-pack','reverb-bypass','mip-bias-auto','tree-lod','skyline-lod','no-speed-drop')][string]$Experiment='none'
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -57,6 +57,14 @@ foreach ($running in 'victory-amd','game_scarlett_master') {
 
 $home_ = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'VIctoryBogdy'
 if ([string]::IsNullOrWhiteSpace($LogDirectory)) { $LogDirectory = Join-Path $home_ 'amd-preload-v1\logs' }
+# Without -CacheDirectory (the .cmd files), the folder chosen in the launcher.
+if ([string]::IsNullOrWhiteSpace($CacheDirectory)) {
+    $note = Join-Path $home_ 'launcher-cache-dir.txt'
+    if (Test-Path -LiteralPath $note) {
+        $chosen = (Get-Content -LiteralPath $note -Raw).Trim()
+        if ($chosen -and (Split-Path $chosen -Leaf) -eq 'bogdy-cache' -and (Test-Path -LiteralPath (Split-Path $chosen -Parent))) { $CacheDirectory = $chosen }
+    }
+}
 $cache = if ([string]::IsNullOrWhiteSpace($CacheDirectory)) { Join-Path $home_ 'bogdy-cache' } else { $CacheDirectory }
 # The saves and the F1 menu's settings file: the same data folder as the earlier betas (the launcher's
 # save manager works on it).
@@ -109,6 +117,8 @@ if ($FlushDenormals) {
 
 switch ($Experiment) {
     'reverb-bypass' { $env:BOGDY_REVERB_BYPASS = '1' }
+    # V2.3: finer road and ground textures are not lowered while driving fast (A/B, not tried in game).
+    'no-speed-drop' { $env:BOGDY_NO_SPEED_DROP = '1' }
     'wave64' { Remove-Item env:BOGDY_HOST_MAX_WAVE -ErrorAction SilentlyContinue }
     'threads-default' { Remove-Item env:BOGDY_PRELOAD_THREADS -ErrorAction SilentlyContinue }
     'arena-keep' { $env:BOGDY_ARENA_KEEP = '256' }
@@ -117,7 +127,7 @@ switch ($Experiment) {
 }
 if ($noEffect.Count) { Write-Host "No effect in this engine: $($noEffect -join ', ')" }
 
-# The F1 menu's picture mode (picture_mode in the settings file beside the saves, or VICTORY_PICTURE_MODE)
+# The F10 menu's console profile (picture_mode in the settings file beside the saves, or VICTORY_PICTURE_MODE)
 # decides the console, as beta22's saved picture did; 'default' (custom) leaves -Console as given.
 $pictureMode = $env:VICTORY_PICTURE_MODE
 if ([string]::IsNullOrWhiteSpace($pictureMode)) {
@@ -171,6 +181,16 @@ if ($env:VICTORY_STREAM_BUDGET_MB -match '^\s*\d+\s*$') {
 }
 # VRAM saving (kept mips 1024 MB, target 88%) is set by ENV_AMD.ps1 on AMD cards.
 # The launcher's texture room (-TextureRoomPercent) is set by ENV_AMD.ps1, the same for PREPARE.
+# V2.3 (pop-in; game files and decoded cache on a SATA SSD): with 32 GB of RAM or more on AMD, the ranges
+# the title reads are read ahead into Windows' file cache (the first run records them, later runs read
+# ahead; stops under 4 GB free). VICTORY_PREFETCH=0 turns it off; BOGDY_DSTORAGE_PREFETCH_MB wins.
+if ($vendor -eq 'AMD' -and "$env:VICTORY_PREFETCH" -notmatch '^\s*0\s*$' -and [string]::IsNullOrWhiteSpace($env:BOGDY_DSTORAGE_PREFETCH_MB)) {
+    $ram = (Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue).TotalPhysicalMemory
+    if ($ram -and [Math]::Round($ram / 1GB) -ge 32) {
+        $env:BOGDY_DSTORAGE_PREFETCH_MB = '6144'
+        Write-Host 'Read-ahead: 6144 MB of the game files into the file cache (VICTORY_PREFETCH=0: off)'
+    }
+}
 # The card memory budget the layer goes by (VICTORY_CARD_BUDGET_MB, MB; lower than the system's only).
 $cardBudget = $null
 if ("$env:VICTORY_CARD_BUDGET_MB" -match '^\s*\d+\s*$' -and [int]$env:VICTORY_CARD_BUDGET_MB -ge 1024) {
@@ -182,7 +202,7 @@ if ($streamBudget) { $arguments += @('--stream-budget', "$streamBudget") }
 if ($cardBudget) { $arguments += @('--card-budget', "$cardBudget") }
 $arguments += '--'
 if (!$Intro) { $arguments += '-skipToIIS' }
-Write-Host "BY BOGDY 6 PC EDITION (V2.2): Xbox Series $(if ($Console -eq 'series-x') { 'X' } else { 'S' })"
+Write-Host "BY BOGDY 6 PC EDITION (V2.3): Xbox Series $(if ($Console -eq 'series-x') { 'X' } else { 'S' })"
 Write-Host 'The first start makes every pipeline before the game takes input: wait for the count at the top to finish.'
 Write-Host "Log: $log"
 $process = Start-Process -FilePath $Executable -ArgumentList $arguments -WorkingDirectory $root -NoNewWindow -PassThru `

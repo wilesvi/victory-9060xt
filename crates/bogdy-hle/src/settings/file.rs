@@ -178,10 +178,16 @@ pub(super) fn default_text() -> String {
             ),
         }
         out.push_str(&format!("[{}]\n", section(page)));
-        for s in SETTINGS.iter().filter(|s| s.page == page && !s.at_launch() && !s.ini_only() && !s.read_only()) {
+        for s in SETTINGS.iter().filter(|s| s.page == page && !s.ini_only() && !s.read_only()) {
             out.push('\n');
             out.push_str(&format!("; {}. {}\n", s.label, s.about));
-            let mut tail = format!("Values: {}. {}", values(s), when(s.when));
+            let mut tail = match s.target {
+                // Intel's swap chain is made once, at the start.
+                bogdy_game::settings::Target::FrameGenerator => {
+                    format!("Values: {}. To or from XeSS takes effect at the next start.", values(s))
+                }
+                _ => format!("Values: {}. {}", values(s), when(s.when)),
+            };
             if let Some(var) = s.env {
                 tail.push_str(&format!(" {var} wins over it."));
             }

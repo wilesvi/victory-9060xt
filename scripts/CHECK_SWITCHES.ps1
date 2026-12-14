@@ -1,4 +1,4 @@
-# VIctory Bogdy V2.2: every switch PLAY_AMD.ps1 lets through (launcher keys of VICTORY_LAUNCHER_SWITCHES and the
+# VIctory Bogdy V2.3: every switch PLAY_AMD.ps1 lets through (launcher keys of VICTORY_LAUNCHER_SWITCHES and the
 # BOGDY_* the start scripts set) must be read by the engine, and (with -LauncherRoot) every key the launcher writes
 # must be accepted by PLAY_AMD.ps1. Exit 1 lists what is loose.
 # -ScriptsDirectory: check other copies of the start scripts (default: this folder).

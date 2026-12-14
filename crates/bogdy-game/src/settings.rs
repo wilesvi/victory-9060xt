@@ -89,6 +89,10 @@ pub enum Target {
     /// title's own). Off and lite put low values into the title's `rt_*`
     /// fields and `bvh_quality` left at default, at each apply.
     RtPreset,
+    /// VIctory Bogdy's picture mode (`VICTORY_PICTURE_MODE`, [`PICTURE_MODES`]):
+    /// the index of a mode, which sets the console the launcher starts the
+    /// title as and the picture options of [`PictureMode::sets`] together.
+    PictureMode,
     /// A value the launcher gives through its variable, shown read-only
     /// (it is part of the pipeline cache's identity: PLAY and PREPARE must
     /// see the same).
@@ -244,9 +248,9 @@ pub enum Vendor {
 }
 
 /// Rows kept in the file but not offered by the menu: the title's own
-/// render scale and anti-aliasing, which the upscaler overrides, and its
-/// sync interval, which the layer's swap chain decides.
-const MENU_HIDDEN: [&str; 3] = ["scaling_mode", "taa", "sync_interval"];
+/// anti-aliasing, which the upscaler overrides, and its sync interval, which
+/// the layer's swap chain decides.
+const MENU_HIDDEN: [&str; 2] = ["taa", "sync_interval"];
 
 impl Target {
     /// The text of what the layer does with one of its own options left
@@ -256,7 +260,7 @@ impl Target {
         match self {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
-            Target::UpscalerScale => Some("performance"),
+            Target::UpscalerScale => Some("quality"),
             Target::Sharpening => Some("0.2"),
             Target::RayReconstruction => Some("off"),
             Target::Sharpener => Some("rcas"),
@@ -288,6 +292,7 @@ impl Target {
             Target::Switch(Switch::FpsMode | Switch::NvapiCvv) => Some("off"),
             Target::Switch(Switch::PadButton(n)) => Some(PAD_BUTTON_NAMES[n as usize]),
             Target::RtPreset => Some("full"),
+            Target::PictureMode => Some("custom"),
             Target::Readout => Some("launcher"),
         }
     }
@@ -317,6 +322,7 @@ impl Target {
             | Target::PanelScale
             | Target::Switch(_)
             | Target::RtPreset
+            | Target::PictureMode
             | Target::Readout => false,
         }
     }
@@ -337,6 +343,62 @@ pub enum ScreenEffect {
     /// Heat-haze shimmer distortion in `PS_EarlyComposite_HeatHaze_*` and
     /// `CS_*ApplyDiffusionInScattering_HeatHaze` (`bogdy_gpu::shader_cache`).
     HeatHaze,
+}
+
+/// One of VIctory Bogdy's picture modes (V2.1's): the console the launcher
+/// starts the title as (`scripts/PLAY_AMD.ps1`), and the options a pick of it
+/// sets, as the file's key and value. Frame generation is its own option; a
+/// mode without a PC upscaler turns it off, since it needs one. The resolution
+/// of each mode is also in `scripts/ENV_AMD.ps1` (`Get-BogdyPictureMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PictureMode {
+    /// The file's value, and the `picture_mode` choice's text.
+    pub key: &'static str,
+    /// `series-s` or `series-x`: the launcher's `--console`.
+    pub console: &'static str,
+    pub sets: &'static [(&'static str, &'static str)],
+}
+
+/// The modes, in the order of the `picture_mode` choices. None renders below
+/// 720 lines on a 1080p or larger output.
+pub const PICTURE_MODES: &[PictureMode] = &[
+    PictureMode {
+        key: "series-s-fsr",
+        console: "series-s",
+        sets: &[("resolution", "default"), ("upscaler", "fsr"), ("upscaler_mode", "quality"), ("scaling_mode", "default")],
+    },
+    PictureMode {
+        key: "series-s",
+        console: "series-s",
+        sets: &[("resolution", "default"), ("upscaler", "off"), ("scaling_mode", "default"), ("frame_generation", "off")],
+    },
+    // Series X, 2560x1440 output, the scene at 1920x1080 (3/4) by the title's own upscaler.
+    PictureMode {
+        key: "1080p-to-1440p",
+        console: "series-x",
+        sets: &[("resolution", "2560x1440"), ("upscaler", "off"), ("scaling_mode", "3/4"), ("frame_generation", "off")],
+    },
+    // Series X, AMD FSR at its ultra quality ratio (0.77) into 2560x1440.
+    PictureMode {
+        key: "1080p-fsr",
+        console: "series-x",
+        sets: &[("resolution", "2560x1440"), ("upscaler", "fsr"), ("upscaler_mode", "ultra quality"), ("scaling_mode", "default")],
+    },
+    PictureMode {
+        key: "native-1440p",
+        console: "series-x",
+        sets: &[("resolution", "2560x1440"), ("upscaler", "off"), ("scaling_mode", "1/1"), ("frame_generation", "off")],
+    },
+    PictureMode {
+        key: "series-x",
+        console: "series-x",
+        sets: &[("resolution", "default"), ("upscaler", "off"), ("scaling_mode", "default"), ("frame_generation", "off")],
+    },
+];
+
+/// The mode whose key is `key` (any case).
+pub fn picture_mode(key: &str) -> Option<&'static PictureMode> {
+    PICTURE_MODES.iter().find(|m| m.key.eq_ignore_ascii_case(key.trim()))
 }
 
 /// A size as one number, a [`Choice`]'s value for [`Target::OutputSize`]:
@@ -423,8 +485,7 @@ pub enum When {
     /// The change goes to the same set as one that takes
     /// effect at once.
     Reset,
-    /// At the next start, for the reason given. Only [`Setting::at_launch`]
-    /// options are excluded from the file and menu.
+    /// At the next start, for the reason given.
     Start(&'static str),
 }
 
@@ -454,8 +515,7 @@ pub struct Choice {
     pub value: f64,
 }
 
-/// One option: of the file and the menu, or given at the launch alone
-/// ([`Setting::at_launch`]).
+/// One option of the file and the menu.
 #[derive(Debug, Clone, Copy)]
 pub struct Setting {
     /// The file's key (ours, not the title's); the option's name in the log.
@@ -479,13 +539,6 @@ impl Setting {
     }
 
 
-    /// Whether the option is given at the launch alone, by its environment
-    /// variable: the output size, which the launcher passes through
-    /// `BOGDY_RESOLUTION` instead of writing into `settings.ini`.
-    pub const fn at_launch(&self) -> bool {
-        matches!(self.target, Target::OutputSize { .. })
-    }
-
     /// Shown read-only: never written to the file ([`Target::Readout`]).
     pub const fn read_only(&self) -> bool {
         matches!(self.target, Target::Readout)
@@ -506,13 +559,12 @@ impl Setting {
         }
     }
 
-    /// Whether the menu offers this row on a `gpu` card: not one given at
-    /// the launch alone or kept for the file alone, not one of
+    /// Whether the menu offers this row on a `gpu` card: not one kept for
+    /// the file alone, not one of
     /// [`MENU_HIDDEN`], and for every card or for this card's maker (an
     /// unknown maker is offered every row, as before).
     pub fn in_menu(&self, gpu: Vendor) -> bool {
-        !self.at_launch()
-            && !self.ini_only()
+        !self.ini_only()
             && !MENU_HIDDEN.contains(&self.key)
             && (gpu == Vendor::Any || self.vendor() == Vendor::Any || self.vendor() == gpu)
     }
@@ -537,15 +589,6 @@ impl Setting {
 pub fn offered(gpu: Vendor) -> Vec<&'static Setting> {
     SETTINGS.iter().filter(|s| s.in_menu(gpu)).collect()
 }
-
-/// An option given at the launch alone has a variable to be given by.
-const _: () = {
-    let mut i = 0;
-    while i < SETTINGS.len() {
-        assert!(!SETTINGS[i].at_launch() || SETTINGS[i].env.is_some());
-        i += 1;
-    }
-};
 
 const fn c(text: &'static str, value: f64) -> Choice {
     Choice { text, value }
@@ -692,10 +735,27 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("BOGDY_LANGUAGE"),
     },
     Setting {
+        key: "picture_mode",
+        page: Page::Picture,
+        label: "Picture mode",
+        about: "Xbox Series S or Series X with its picture: sets console, resolution, upscaler and render size together. Series S + FSR is fastest; 1440p native is sharpest. Custom: each option as set.",
+        target: Target::PictureMode,
+        choices: &[
+            c("series-s-fsr", 0.0),
+            c("series-s", 1.0),
+            c("1080p-to-1440p", 2.0),
+            c("1080p-fsr", 3.0),
+            c("native-1440p", 4.0),
+            c("series-x", 5.0),
+        ],
+        when: When::Start("the console model is chosen when the game starts"),
+        env: Some("VICTORY_PICTURE_MODE"),
+    },
+    Setting {
         key: "resolution",
         page: Page::Picture,
         label: "Resolution",
-        about: "Output size the title renders at: its window, its back buffers and the targets sized from the output (the render size is a part of it).",
+        about: "Output size: the window and everything sized from it. The first start after a change prepares pipelines again.",
         // video.resolutionFullscreen: frame_settings_fill_device_cfg copies
         // it into the device config and takes the mode of that size from
         // the title's own fixed list ([`TITLE_SIZES`]; one not in it
@@ -850,9 +910,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one, two or three to each (2x to 4x; FSR is 2x; XeSS is 2x on NVIDIA/AMD and up to 4x on Intel Arc). Needs DLSS, FSR or XeSS upscaling.",
+        about: "Pictures generated between the title's frames: one, two or three to each (2x to 4x; 6x on RTX 50; FSR is 2x; XeSS is 2x on NVIDIA/AMD and up to 4x on Intel Arc). Needs DLSS, FSR or XeSS upscaling.",
         target: Target::FrameGeneration,
-        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0)],
+        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("6x", 5.0)],
         when: When::Now,
         env: Some("BOGDY_FRAME_GENERATION"),
     },
@@ -1122,7 +1182,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "scaling_mode",
         page: Page::Picture,
-        label: "Render scale (title's)",
+        label: "Native render scale",
         about: "The title's own render size as a part of the output size; while DLSS or FSR upscales its size is used instead.",
         // advancedGraphics.scalingMode: frame_render_ratio_by_mode_q.
         target: field(0x594, Kind::I32),
@@ -1457,9 +1517,8 @@ mod tests {
     }
 
     #[test]
-    fn ultrawide_preset_requests_the_any_resolution_patches_at_launch() {
+    fn ultrawide_preset_requests_the_any_resolution_patches() {
         let def = SETTINGS.iter().find(|s| s.key == "resolution").unwrap();
-        assert!(def.at_launch());
         assert_eq!(def.env, Some("BOGDY_RESOLUTION"));
         let (w, h) = output_choice(" 3440X1440 ").unwrap();
         assert_eq!((w, h), (3440, 1440));
@@ -1485,7 +1544,7 @@ mod tests {
         assert_eq!(def.page, Page::Picture);
         assert_eq!(def.target, Target::PanelScale);
         assert_eq!(def.target.layer_default(), Some("100%"));
-        assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
+        assert!(!def.target.in_block() && !def.ini_only());
         assert_eq!(def.when, When::Now);
         assert_eq!(def.env, Some("BOGDY_PANEL_SCALE"));
         assert!(def.label.len() < 32 && lines(def.about, 74) <= 2);
@@ -1557,7 +1616,6 @@ mod tests {
             assert_eq!(s.choices, SWITCH, "{key}");
             assert_eq!(s.target.layer_default(), Some("on"), "{key}");
             assert!(!s.target.in_block(), "{key}");
-            assert!(!s.at_launch(), "{key}");
             assert!(matches!(s.when, When::Start(_)), "{key}");
             assert_eq!(s.env, Some(format!("BOGDY_{}", key.to_ascii_uppercase()).as_str()), "{key}");
             assert!(s.about.starts_with("Experimental"), "{key}");

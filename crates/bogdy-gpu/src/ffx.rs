@@ -63,6 +63,33 @@ pub const STATE_UNORDERED_ACCESS: u32 = 1 << 1;
 pub const STATE_COMPUTE_READ: u32 = 1 << 2;
 pub const STATE_PIXEL_COMPUTE_READ: u32 = (1 << 3) | (1 << 2);
 
+/// `FfxApiResourceState` bits as the legacy D3D12 states the runtime's
+/// barriers give them (`ffxGetDX12StateFromResourceState`). FSR historically
+/// uses the known bits. Optional inputs need a checked source layout.
+pub(crate) fn legacy_state(state: u32) -> u32 {
+    const MAP: [(u32, u32); 9] = [
+        (STATE_UNORDERED_ACCESS, 0x8),
+        (STATE_COMPUTE_READ, 0x40),
+        (1 << 3, 0x80),   // pixel read
+        (1 << 4, 0x800),  // copy source
+        (1 << 5, 0x400),  // copy destination
+        (1 << 6, 0x200),  // indirect argument
+        (1 << 8, 0x4),    // render target
+        (1 << 9, 0x10),   // depth attachment
+        (1 << 0, 0),      // common
+    ];
+    MAP.iter().filter(|(bit, _)| state & bit != 0).fold(0, |s, (_, legacy)| s | legacy)
+}
+
+/// A texture may combine read states, but a write layout stands alone.
+/// Neither an unsupported bit nor an empty state means COMMON (bit 0).
+pub(crate) fn texture_legacy_state(state: u32) -> Option<u32> {
+    const READS: u32 = STATE_PIXEL_COMPUTE_READ | (1 << 4);
+    const SINGLE: u32 = (1 << 0) | STATE_UNORDERED_ACCESS | (1 << 5) | (1 << 8) | (1 << 9);
+    let readable = state != 0 && state & !READS == 0;
+    (readable || (state.is_power_of_two() && state & SINGLE != 0)).then(|| legacy_state(state))
+}
+
 /// `FfxApiResourceDescription`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -326,6 +353,19 @@ pub fn versions(create_desc_type: u64) -> Vec<(u64, String)> {
         .collect()
 }
 
+/// The providers to try making an effect with, in order: the one asked for
+/// (`None`: the runtime's own pick), then the runtime's pick, then each 3.x
+/// it offers (FSR 3.1 runs on every card: where a newer one is listed and
+/// then refused, the effect still comes up).
+pub(crate) fn attempts(offered: &[(u64, String)], asked: Option<u64>) -> Vec<Option<u64>> {
+    let mut order = vec![asked];
+    if asked.is_some() {
+        order.push(None);
+    }
+    order.extend(offered.iter().filter(|(id, name)| name.starts_with("3.") && asked != Some(*id)).map(|(id, _)| Some(*id)));
+    order
+}
+
 /// The version a made context runs, as the runtime names it.
 pub fn provider(context: &mut Context) -> Option<String> {
     let api = api()?;
@@ -387,4 +427,24 @@ fn load() -> Result<String, String> {
     let upscaler = names(CREATE_UPSCALE);
     let framegeneration = names(CREATE_FRAMEGENERATION);
     Ok(format!("FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::attempts;
+
+    fn offered() -> Vec<(u64, String)> {
+        vec![(4, "4.1.2".to_owned()), (31, "3.1.6".to_owned()), (23, "2.3.4".to_owned())]
+    }
+
+    #[test]
+    fn should_fall_back_to_fsr_3_when_the_runtimes_pick_is_refused() {
+        assert_eq!(attempts(&offered(), None), [None, Some(31)]);
+    }
+
+    #[test]
+    fn should_try_the_asked_version_first_and_no_version_twice() {
+        assert_eq!(attempts(&offered(), Some(4)), [Some(4), None, Some(31)]);
+        assert_eq!(attempts(&offered(), Some(31)), [Some(31), None]);
+    }
 }

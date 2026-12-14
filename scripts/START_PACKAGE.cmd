@@ -1,5 +1,5 @@
 @echo off
-rem VIctory Bogdy V2.2: double-click start of the ZIP without the launcher (JUGAR.cmd / PLAY.cmd /
+rem VIctory Bogdy V2.3: double-click start of the ZIP without the launcher (JUGAR.cmd / PLAY.cmd /
 rem PREPARAR.cmd call this). %1 = es | en, %2 = play | prepare.
 rem Play: checks PowerShell 7 and the x64 Visual C++ runtime, asks the game folder once and keeps it
 rem in game-folder.txt beside victory-amd.exe, then starts scripts\PLAY_AMD.ps1 (reverb bypass on).

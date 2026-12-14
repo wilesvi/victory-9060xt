@@ -200,15 +200,16 @@ impl VertexStubs {
 
 fn check_pipeline(
     (h, stub_ps): &(Host, emit::HostShader),
+    hash: &str,
     shader: &emit::HostShader,
     stubs: &mut VertexStubs,
 ) -> Result<(), String> {
-    match shader.stage {
+    bogdy_gpu::pipeline::with_offline_shader(hash, shader.stage, || match shader.stage {
         HwStage::Vs => h.pipeline(shader, stub_ps).map(drop),
         HwStage::Cs => h.compute_pipeline(shader).map(drop),
         HwStage::Ms => h.mesh_pipeline(shader, stub_ps).map(drop),
         _ => h.pipeline(stubs.vertex(shader)?.as_ref(), shader).map(drop),
-    }
+    })
 }
 
 pub fn run(
@@ -231,6 +232,12 @@ pub fn run(
         s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
     });
     bogdy_shader::emit::set_host_nvidia(nvidia);
+    // `BOGDY_HOST_AMD=1`: translate as for an AMD host on Windows (the forms the runtime
+    // picks on one, `crate::host`), so offline output matches what a run translates.
+    if std::env::var("BOGDY_HOST_AMD").is_ok_and(|v| v.trim() == "1") {
+        bogdy_shader::emit::set_host_amd(true);
+        bogdy_shader::emit::set_amd_loops(true, false);
+    }
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
@@ -635,7 +642,7 @@ fn check(
     if let Some(device) = checks.host
         && !bogdy_gpu::pipeline::left_out_on_amd(hash)
     {
-        match check_pipeline(device, &shader, &mut checks.stubs) {
+        match check_pipeline(device, hash, &shader, &mut checks.stubs) {
             Ok(()) => {
                 *counter(t, shader.stage, 3) += 1;
                 if t.list {

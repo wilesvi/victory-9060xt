@@ -2,7 +2,8 @@
 
 VIctory Bogdy is a modified version of the following GPL-3.0 programs:
 
-- VODKA v0.7.0 (commit ad61e45; earlier base v0.6.3, commit b419376), by skuza and contributors -
+- VODKA v0.7.1 (commit 0585b40; merged into V2.3 on 2026-12-14; earlier bases v0.7.0, commit ad61e45, and
+  v0.6.3, commit b419376), by skuza and contributors -
   https://github.com/skuza-oss/vodka - GPL-3.0. v0.7.0 credits, among others, Altroo, kstaff123, rinsrevenge
   and huesss (see its CHANGELOG.md).
 - vodka-rdna, by VGLALALA - https://github.com/VGLALALA/vodka-rdna - GPL-3.0 (Radeon RT/reflection fixes up to
@@ -37,6 +38,16 @@ V2.2 performance ports (GPL-3.0 / GPL-3.0-or-later, adapted and renamed):
 - vodka-rdna PR #80 (Sting Zhang), from VictoryX-dev/Revive PR #107: adaptive DirectStorage staging and worker cap,
   longer spare upload arena retention (as opt-in switches).
 - larp 336c190 (Xyzstk, #3392): repeated checksum/fetch dispatches coalesced for disjoint buffer writes.
+
+V2.3 fork fixes (GPL-3.0, adapted and renamed):
+- larp 98afe781 (#4123, volkra; found by garlique): whole mip chain per depth slab of thick 3D textures.
+- skuza-oss/vodka PR #1578 commit 22272e8a (hodenbaer; #1099 ilovetoscam; larp b43e9f4e, mythical): secondary
+  console LOD bias.
+- larp 3f516a15 (#6026, #6271, aptenstudio, Duan, yahiake, mihalij): zeros for pooled textures the title discards.
+- VGLALALA/vodka-rdna 9cd83d0 (v1.4.1-pre.1; VRAM part also vodka PR #1377): deferred in-place TLAS swap, global
+  UAV barriers, streaming pressure and heap release past the system's VRAM budget.
+- shelbykb2/larp-rx6800 1529774d32 (shadow9owo): 4095-candidate end for ray query loops in 20 replacement shaders.
+- larp fad4e5d2 (#6555, vanya890, ows): streaming loads for unsent mip reads from upload memory.
 
 ## Ported code
 
@@ -97,3 +108,65 @@ crates/bogdy-gpu/d3d12ma (D3D12 Memory Allocator, MIT).
 The release package also ships, unchanged, files of Microsoft (DirectX Agility SDK), AMD (FidelityFX SDK / FSR),
 Intel (XeSS SDK), SDL 3 and, when included, Bogdy Menu (MIT); their licences are in the package's licenses\ folder
 and listed in licenses\THIRD-PARTY.txt. The Visual C++ runtime is not included (licenses\VCRedist-NOTICE.txt).
+
+## Sources of ported code (moved here from source comments)
+
+- `crates/bogdy-formats/src/bcpack.rs`: state. See @wish131400's single-block streams (larpcity/bogdy#1855) and
+- `crates/bogdy-formats/src/bcpack.rs`: @SergeAx's fast-bcpack decoder (skuza-oss/vodka#470).
+- `crates/bogdy-formats/src/bcpack/tests.rs`: (larpcity/bogdy#1855), via @SergeAx in skuza-oss/vodka#470, GPL-3.0-or-later.
+- `crates/bogdy-formats/src/bcpack/tests.rs`: https://github.com/SergeAx/vodka/blob/f099b08011fc508d6c58969e36fb8616b28046ce/crates/bogdy-formats/src/bcpack.rs#L50-L62
+- `crates/bogdy-formats/src/texture.rs`: Each thick slab repeats the whole chain (oVolkra, VODKA #991,
+- `crates/bogdy-formats/src/texture.rs`: larpcity/bogdy#4123). Thin layouts have one depth slice per slab.
+- `crates/bogdy-formats/src/texture.rs`: Multi-threaded row-band detile for large (>= 16 MiB) mips (`larpcity/bogdy#3635`).
+- `crates/bogdy-formats/src/texture.rs`: larpcity/bogdy#3845. Per 16-slice slab, addrlib places one 64 KiB
+- `crates/bogdy-formats/src/texture.rs`: Altroo's compiled addrlib case on larpcity/bogdy#4123. Coordinates
+- `crates/bogdy-gpu/src/cardmem.rs`: (LarpCity PR #5691.)
+- `crates/bogdy-gpu/src/cardmem.rs`: LarpCity PR #5691: the streaming pressure.
+- `crates/bogdy-gpu/src/descriptor/host.rs`: VGLALALA/bogdy-rdna 1d86ea3. Keep the original flags and slot tracking:
+- `crates/bogdy-gpu/src/dlss.rs`: Adapted from ZerefDragnee1l's LarpCity #1558. The title can leave the
+- `crates/bogdy-gpu/src/dlss/bias_mask.rs`: Inspired by ZerefDragnee1l's LarpCity #1558. BOGDY normally supplies the
+- `crates/bogdy-gpu/src/fillclose.rs`: Adapted from SnakeD's larpcity/bogdy #5409 (07309a08, GPL-3.0-or-later).
+- `crates/bogdy-gpu/src/heaps.rs`: Isolate the buffer part of iguessrob's LarpCity #4574, following Fr4nzz's
+- `crates/bogdy-gpu/src/heaps.rs`: (LarpCity PR #5691: HEAP on a large card, SMALL_CARD_HEAP under 10 GiB.)
+- `crates/bogdy-gpu/src/host.rs`: Only GPU work is joined (Xyzstk, larpcity/bogdy#3392). Each CardRange
+- `crates/bogdy-gpu/src/host/card_compare_tests.rs`: The two declaration densities from Xyzstk's larpcity/bogdy#3392.
+- `crates/bogdy-gpu/src/mips.rs`: does not stall on D3D12MA::CreateResource (larpcity #3092).
+- `crates/bogdy-gpu/src/mips/maintenance.rs`: Adapted from MrHumanRebel's BOGDY #947 (LarpCity #5698, 660b25f9,
+- `crates/bogdy-gpu/src/ownedslab.rs`: Owned-copy slab placement defaults on (VGLALALA, bogdy#1634).
+- `crates/bogdy-gpu/src/pipeline/make.rs`: Reuse the completed key only for identical inputs (mlmarcus, LarpCity #2905).
+- `crates/bogdy-gpu/src/pipeline/make.rs`: VGLALALA #1161, bogdy-rdna #27 and v1.3.0 (#41, #47). The breakable-glass
+- `crates/bogdy-gpu/src/pipeline/manifest.rs`: Ported from LarpCity (`gamingwithhomie69/larpcity` `pipeline/manifest.rs`,
+- `crates/bogdy-gpu/src/pipeline/manifest.rs`: switches. Per-identity storage adapted from wh0am-i
+- `crates/bogdy-gpu/src/pipeline/manifest.rs`: (skuza-oss/vodka#1314).
+- `crates/bogdy-gpu/src/poolheap.rs`: Issue #215 / larpcity #1816 (hasmangreg, ivorycrayon): two alias-pool members
+- `crates/bogdy-gpu/src/resource/texture_at_cache.rs`: Bounded per-thread lookup adapted from Bud-Open (LarpCity #1279,
+- `crates/bogdy-gpu/src/rt.rs`: Adapted from iceboerg00/bogdy-amd 5414ec2 via VGLALALA/bogdy-rdna 6b35050
+- `crates/bogdy-gpu/src/rt.rs`: and VGLALALA's BOGDY #1160.
+- `crates/bogdy-gpu/src/shader_replace.rs`: 939 (ly05010419, LarpCity #5603): only bypass the Blackwell workaround
+- `crates/bogdy-gpu/src/shadow.rs`: Adapted from ExzoTikStyle's LarpCity #6291, based on ZerefDragnee1l's #3987.
+- `crates/bogdy-gpu/src/shadow.rs`: card_dirty takes its lock-free O(1) fast path (LarpCity #5646).
+- `crates/bogdy-hle/src/modules/apu.rs`: (LarpCity #3858). Otherwise another producer can send a packet before
+- `crates/bogdy-hle/src/modules/dsp.rs`: in the ring for the entire response (LarpCity #5132).
+- `crates/bogdy-hle/src/modules/dstorage.rs`: Reuse the lane's allocation across batches (larpcity/bogdy #1984).
+- `crates/bogdy-hle/src/modules/dstorage.rs`: buffer to avoid kernel writes into guarded pages (larpcity/bogdy #339).
+- `crates/bogdy-hle/src/modules/dstorage.rs`: Synthetic GDK vectors from @wish131400 (larpcity/bogdy#1855) via @SergeAx
+- `crates/bogdy-hle/src/modules/dstorage.rs`: (skuza-oss/vodka#470, GPL-3.0-or-later). See bogdy-formats/src/bcpack/tests.rs.
+- `crates/bogdy-hle/src/modules/dstorage/scratch.rs`: larpcity/bogdy #1544). Archive reads and decoded store hits use the same
+- `crates/bogdy-hle/src/modules/xmem.rs`: low 4 GiB even on a machine with ample RAM (DriifterSelf, LarpCity #736).
+- `crates/bogdy-hle/src/modules/xmem/placeholder_tests/wine_sentinel.rs`: Adapted from jfm1894, larpcity/bogdy #6330, 5cd31811882b24fa6d38fa0741f84838d44297f3.
+- `crates/bogdy-shader/src/emit/bitcode/opt.rs`: Adapted from hodenbaer's ped_searches fixture in skuza-oss/vodka#1489
+- `crates/bogdy-shader/src/emit/bitcode/opt.rs`: LeagueRaINi (bogdy-amd#1026) and VGLALALA (bogdy#1162).
+- `crates/bogdy-shader/src/emit/bitcode/opt/amd_branches.rs`: VGLALALA/bogdy-rdna 6b35050 and 1d86ea3. Keep other programs and WARP
+- `crates/bogdy-shader/src/emit/bitcode/opt/amd_branches.rs`: record search (LeagueRaINi, bogdy-amd#1026, VGLALALA, bogdy#1162).
+- `crates/bogdy-shader/src/emit/buffer_tests.rs`: Synthetic Wave64 compute programs adapted from LarpCity #6131. These exercise
+- `crates/bogdy-shader/src/emit/by_hash.rs`: VGLALALA/bogdy-rdna 6b35050 and iceboerg00/bogdy-amd 526e909. This loses
+- `crates/bogdy-shader/src/emit/by_hash/code.rs`: geektechniquestudios (larpcity/bogdy #2998), via rinsrevenge (BOGDY #404).
+- `crates/bogdy-shader/src/emit/lower.rs`: Masked wave64 port from LarpCity #5857 and #5459 via lucasreis1, bogdy-rdna #51.
+- `crates/bogdy-shader/src/emit/lower.rs`: LarpCity #6131. When lanes leave a loop independently, the two halves can
+- `crates/bogdy-shader/src/emit/mod.rs`: VGLALALA, bogdy-rdna #76. Keep v0.7.0's default pass mask on the
+- `crates/bogdy-shader/src/emit/mod.rs`: Adapted from VGLALALA/bogdy-rdna 91aa79c. Fast math can spread NaN/Inf
+- `crates/bogdy-shader/src/emit/mod.rs`: VGLALALA, bogdy-rdna #63 (v1.3.3, retained in v1.4.0). Keep this
+- `crates/bogdy-shader/src/emit/mod.rs`: Adapted from LarpCity #6131 and #6509. Never use a known unsafe split form on a
+- `crates/bogdy-shader/src/emit/partial_wave_tests.rs`: Adapted from lanjak's LarpCity #5459 tests via lucasreis1, bogdy-rdna #51.
+- `crates/bogdy-ultrawide/CREDITS.txt`: VODKA's ultrawide support (launcher: Graphics > Ultrawide, or BOGDY_ULTRAWIDE=1)
+- `shaders/replace/0aa7934094794dbf.compute.hlsl`: Adapted from iws322112, LarpCity #183 via lucasreis1, bogdy-rdna #51.

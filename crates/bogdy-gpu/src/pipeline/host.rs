@@ -39,6 +39,9 @@ pub(crate) struct GraphicsState {
     pub(crate) topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE,
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     depth_format: DXGI_FORMAT,
+    /// The title's depth format was the console's 16-bit depth with stencil
+    /// (118-120), which the host has as 24-bit (`crate::resource::pc_format`).
+    dsv_was_d16: bool,
     samples: DXGI_SAMPLE_DESC,
     described: OnceLock<Box<str>>,
 }
@@ -91,6 +94,7 @@ impl Default for GraphicsState {
             topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED,
             targets: D3D12_RT_FORMAT_ARRAY::default(),
             depth_format: DXGI_FORMAT_UNKNOWN,
+            dsv_was_d16: false,
             samples: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
@@ -143,13 +147,27 @@ fn integer_format(f: DXGI_FORMAT) -> bool {
     )
 }
 
-/// The title's blend state as the host takes it: blending off on integer
-/// render targets. The console ignores blending there, and titles leave it
-/// on (the world sets it on an `R8_UINT` target), but D3D12 does not allow
-/// it: vkd3d-proton refuses such a pipeline with `E_INVALIDARG` ("using
-/// integer format is not supported"), and its draws are lost. With one
-/// description for every target, each target gets its own copy so the
-/// others keep theirs.
+// Adapted from hodenbaer #1498 (8ebc2323) and TokyoMkt #1043 via CGBJ/VIctory.
+/// Both pixel outputs feed RT0 when a blend factor uses source 1.
+fn dual_source(t: &D3D12_RENDER_TARGET_BLEND_DESC) -> bool {
+    t.BlendEnable.as_bool()
+        && [t.SrcBlend, t.DestBlend, t.SrcBlendAlpha, t.DestBlendAlpha]
+            .into_iter()
+            .any(|factor| {
+                matches!(
+                    factor,
+                    D3D12_BLEND_SRC1_COLOR
+                        | D3D12_BLEND_INV_SRC1_COLOR
+                        | D3D12_BLEND_SRC1_ALPHA
+                        | D3D12_BLEND_INV_SRC1_ALPHA
+                )
+            })
+}
+
+/// The console ignores blending on integer targets. The world enables it
+/// on an `R8_UINT` target, which causes vkd3d-proton to reject the pipeline
+/// with `E_INVALIDARG`. Expand shared blend descriptions so we can disable
+/// blending on those targets while preserving the other targets' settings.
 fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BLEND_DESC {
     let count = (targets.NumRenderTargets as usize).min(8);
     let per_target = blend.IndependentBlendEnable.as_bool();
@@ -158,23 +176,56 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
             .BlendEnable
             .as_bool()
     };
-    if !(0..count).any(|i| integer_format(targets.RTFormats[i]) && blends(i)) {
-        return *blend;
-    }
     let mut host = *blend;
-    if !per_target {
-        host.IndependentBlendEnable = true.into();
-        host.RenderTarget = [blend.RenderTarget[0]; 8];
-    }
-    for i in 0..count {
-        if integer_format(targets.RTFormats[i]) {
-            host.RenderTarget[i].BlendEnable = false.into();
+    if (0..count).any(|i| integer_format(targets.RTFormats[i]) && blends(i)) {
+        if !per_target {
+            host.IndependentBlendEnable = true.into();
+            host.RenderTarget = [blend.RenderTarget[0]; 8];
+        }
+        for i in 0..count {
+            if integer_format(targets.RTFormats[i]) {
+                host.RenderTarget[i].BlendEnable = false.into();
+            }
+        }
+    } else if count == 1 && per_target && dual_source(&blend.RenderTarget[0]) {
+        // D3D12 can reject a dual-source PSO if even an unbound target
+        // still enables blending. Keep RT0 and the title's cache key intact.
+        for target in &mut host.RenderTarget[1..] {
+            target.BlendEnable = false.into();
         }
     }
     host
 }
 
+/// `BOGDY_D16_BIAS=0` hands the host the console's 16-bit depth bias unscaled,
+/// as before (on by default).
+fn d16_bias_fix() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("BOGDY_D16_BIAS").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// A title's constant depth bias as the host takes it. On a UNORM depth
+/// buffer D3D12 applies `DepthBias * 2^-bits`: the console's 16-bit depth
+/// has a 24-bit stand-in on the host, where its bias would be 2^8 times too
+/// small (shadow acne), so it is scaled by 256. The slope-scaled bias and
+/// the clamp are in depth units and stay as they are.
+fn scale_depth_bias(bias: i32, dsv_was_d16: bool) -> i32 {
+    if dsv_was_d16 {
+        bias.saturating_mul(256)
+    } else {
+        bias
+    }
+}
+
 impl GraphicsState {
+    /// The title's rasterizer state as the host takes it ([`scale_depth_bias`]).
+    fn host_rasterizer(&self) -> D3D12_RASTERIZER_DESC {
+        D3D12_RASTERIZER_DESC {
+            DepthBias: scale_depth_bias(self.rasterizer.DepthBias, self.dsv_was_d16),
+            ..self.rasterizer
+        }
+    }
+
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers). Whether it took anything from it.
     ///
@@ -252,6 +303,7 @@ impl GraphicsState {
                 }
                 16 => {
                     let f = data.cast::<u32>().read_unaligned();
+                    self.dsv_was_d16 = matches!(f, 118..=120) && d16_bias_fix();
                     self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
@@ -295,6 +347,10 @@ impl GraphicsState {
             "] {} {} {:?} {} {:?}",
             self.strip_cut.0, self.topology.0, self.targets, self.depth_format.0, self.samples
         );
+        // Only when set, so every other state keeps its key across runs.
+        if self.dsv_was_d16 {
+            out.push_str(" d16");
+        }
         out
     }
 
@@ -316,8 +372,9 @@ impl GraphicsState {
         } else {
             ""
         };
+        let d16 = if self.dsv_was_d16 { " d16" } else { "" };
         format!(
-            "{:?} {} {:?} {:?}{bounds} {inputs:?} {} {} {:?} {} {:?}",
+            "{:?} {} {:?} {:?}{bounds} {inputs:?} {} {} {:?} {} {:?}{d16}",
             self.blend,
             self.sample_mask,
             self.rasterizer,
@@ -1360,7 +1417,7 @@ impl HostPipeline {
             }),
             BlendState: host_blend(&g.blend, &g.targets),
             SampleMask: sample_mask,
-            RasterizerState: g.rasterizer,
+            RasterizerState: g.host_rasterizer(),
             DepthStencilState: g.depth,
             InputLayout: if zero_gs_rect {
                 D3D12_INPUT_LAYOUT_DESC::default()
@@ -1699,7 +1756,7 @@ fn mesh_pipeline(
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
-            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.host_rasterizer()),
             depth,
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
@@ -1718,7 +1775,7 @@ fn mesh_pipeline(
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
-            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.host_rasterizer()),
             depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()),
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
@@ -1938,6 +1995,75 @@ fn root_signature(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // hodenbaer's #1498 controls for TokyoMkt's #1043 (CGBJ/VIctory).
+    #[test]
+    fn dual_source_blending_disables_only_unused_independent_targets() {
+        let mut g = GraphicsState::default();
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        g.blend.IndependentBlendEnable = true.into();
+        for target in &mut g.blend.RenderTarget {
+            target.BlendEnable = true.into();
+        }
+        assert_eq!(host_blend(&g.blend, &g.targets), g.blend);
+        for (field, factor) in [
+            (0, D3D12_BLEND_SRC1_COLOR),
+            (1, D3D12_BLEND_INV_SRC1_COLOR),
+            (2, D3D12_BLEND_SRC1_ALPHA),
+            (3, D3D12_BLEND_INV_SRC1_ALPHA),
+        ] {
+            let mut blend = g.blend;
+            let t = &mut blend.RenderTarget[0];
+            match field {
+                0 => t.SrcBlend = factor,
+                1 => t.DestBlend = factor,
+                2 => t.SrcBlendAlpha = factor,
+                _ => t.DestBlendAlpha = factor,
+            }
+            let mut expected = blend;
+            for target in &mut expected.RenderTarget[1..] {
+                target.BlendEnable = false.into();
+            }
+            let host = host_blend(&blend, &g.targets);
+            assert_eq!(host, expected);
+            assert_eq!(host_blend(&host, &g.targets), host);
+        }
+    }
+
+    #[test]
+    fn dual_source_blending_preserves_other_states_and_integer_rules() {
+        let mut g = GraphicsState::default();
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        g.blend.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC1_COLOR;
+        g.blend.RenderTarget[1].BlendEnable = true.into();
+        g.blend.IndependentBlendEnable = true.into();
+        assert_eq!(host_blend(&g.blend, &g.targets), g.blend);
+        g.blend.RenderTarget[0].BlendEnable = true.into();
+        g.blend.IndependentBlendEnable = false.into();
+        assert_eq!(host_blend(&g.blend, &g.targets), g.blend);
+        g.blend.IndependentBlendEnable = true.into();
+        g.targets.RTFormats[1] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        for n in [0, 2] {
+            g.targets.NumRenderTargets = n;
+            assert_eq!(host_blend(&g.blend, &g.targets), g.blend);
+        }
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8_UINT;
+        let mut expected = g.blend;
+        expected.RenderTarget[0].BlendEnable = false.into();
+        assert_eq!(host_blend(&g.blend, &g.targets), expected);
+
+        // A shared blend for mixed integer and normalized targets on vkd3d-proton.
+        g.targets.NumRenderTargets = 2;
+        g.blend.IndependentBlendEnable = false.into();
+        g.blend.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+        let host = host_blend(&g.blend, &g.targets);
+        assert!(host.IndependentBlendEnable.as_bool());
+        assert!(!host.RenderTarget[0].BlendEnable.as_bool());
+        assert_eq!(host.RenderTarget[1], g.blend.RenderTarget[0]);
+    }
 
     #[test]
     fn pso_bind_trace_requires_a_positive_microsecond_threshold() {
@@ -2293,6 +2419,44 @@ mod tests {
         assert_ne!(after_inputs, after_depth);
         assert_eq!(after_inputs, state.describe_legacy());
         assert_eq!(state.describe().as_ptr(), state.describe().as_ptr());
+    }
+
+    #[test]
+    fn scale_depth_bias_scales_only_the_16_bit_stand_in() {
+        assert_eq!(scale_depth_bias(10, true), 2560);
+        assert_eq!(scale_depth_bias(-10, true), -2560);
+        assert_eq!(scale_depth_bias(0, true), 0);
+        assert_eq!(scale_depth_bias(i32::MAX, true), i32::MAX);
+        assert_eq!(scale_depth_bias(i32::MIN, true), i32::MIN);
+        assert_eq!(scale_depth_bias(10, false), 10);
+        assert_eq!(scale_depth_bias(-10, false), -10);
+    }
+
+    #[test]
+    fn d16_depth_format_scales_the_host_bias_and_keys_the_state() {
+        let mut state = GraphicsState::default();
+        state.rasterizer.DepthBias = 10;
+        state.rasterizer.SlopeScaledDepthBias = 1.5;
+        state.rasterizer.DepthBiasClamp = 0.25;
+        assert!(feed_subobject(&mut state, 16, 45u32));
+        assert!(!state.dsv_was_d16);
+        assert_eq!(state.host_rasterizer().DepthBias, 10);
+        let d24 = state.describe().to_owned();
+        assert_eq!(d24, state.describe_legacy());
+
+        for f in [118u32, 119, 120] {
+            assert!(feed_subobject(&mut state, 16, f));
+            assert!(state.dsv_was_d16, "format {f}");
+            assert_eq!(state.depth_format.0 as u32, crate::resource::pc_format(f));
+            let r = state.host_rasterizer();
+            assert_eq!(r.DepthBias, 2560);
+            assert_eq!(r.SlopeScaledDepthBias, 1.5);
+            assert_eq!(r.DepthBiasClamp, 0.25);
+            assert_eq!(state.describe(), state.describe_legacy());
+        }
+        // Same host format as the 24-bit state, but a different key.
+        assert!(feed_subobject(&mut state, 16, 118u32));
+        assert_ne!(state.describe(), d24);
     }
 
     #[test]

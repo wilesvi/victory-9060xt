@@ -18,9 +18,8 @@
 //! boundary before it makes the renderer's resources again
 //! (`bogdy_game::settings::When::Reset`).
 //!
-//! An option the title takes only at its start (the output size) is given
-//! at the launch by its environment variable and is in neither the file nor
-//! the menu (`bogdy_game::settings::Setting::at_launch`).
+//! The output size the title takes only at its start: the row is saved to
+//! the file, and the start script hands it on in `BOGDY_RESOLUTION`.
 
 mod file;
 mod menu;
@@ -32,6 +31,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use bogdy_game::hooks::SettingsManager;
 use bogdy_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Switch, Target, When, size, size_of};
 
+pub(crate) use menu::{BACK_PADS, BackPads, PAD_BACK, SCRIPT_BACK, input_with_pad_ids};
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input,
     input_with_keys,
@@ -93,6 +93,11 @@ impl Opt {
             Some(i) if self.def.target == Target::FirstPersonFov => format!("{} deg", self.def.choices[i].text),
             Some(i) if matches!(self.def.target, Target::Upscaler) && self.def.choices[i].text == "off" => {
                 "Game Default (TAAU)".to_owned()
+            }
+            Some(i) if self.def.target == Target::PictureMode => {
+                let text = self.def.choices[i].text;
+                bogdy_core::i18n::lookup(&format!("menu.choice.picture_mode.{}", text.replace('-', "_")))
+                    .map_or_else(|| text.to_owned(), str::to_owned)
             }
             Some(i) => self.def.choices[i].text.to_owned(),
             None if let Some((text, _)) = &self.suggested => format!("launcher ({text})"),
@@ -156,6 +161,7 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     if value.eq_ignore_ascii_case("default") {
         return Some(None);
     }
+    let value = carried_over(s.key, value);
     if let Some(i) = s
         .choices
         .iter()
@@ -168,6 +174,67 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         .iter()
         .position(|c| (c.value - n).abs() < 1e-4)
         .map(Some)
+}
+
+/// A V2.1 value under the name it has now: its picture modes named the
+/// console with a resolution and an upscaler (kept in their own rows), and
+/// its own frame generator is gone (FSR's runs on every card).
+fn carried_over<'a>(key: &str, value: &'a str) -> &'a str {
+    let is = |names: &[&str]| names.iter().any(|n| value.eq_ignore_ascii_case(n));
+    match key {
+        "picture_mode" if is(&["series-s-fsr"]) => "series-s",
+        "picture_mode" if is(&["1080p-to-1440p", "1080p-fsr", "native-1440p"]) => "series-x",
+        "frame_generator" if is(&["mvfg"]) => "fsr",
+        _ => value,
+    }
+}
+
+/// V2.1 keys that changed nothing there either (no reader of them was found).
+const RETIRED: [&str; 4] = ["desired_fps", "texture_quality", "graphics_quality_preset", "sharpen_intensity"];
+
+/// V2.1's mouse rows, moved into `bindings.ini`: `(key, value)` of the lines
+/// that still say something.
+fn old_mouse_choices(file: &file::File) -> Vec<(&'static str, String)> {
+    ["mouse_sensitivity", "mouse_invert_y"]
+        .into_iter()
+        .filter_map(|key| {
+            let value = file.entries().filter(|e| e.key == key).last()?.value.to_owned();
+            (!value.eq_ignore_ascii_case("default")).then_some((key, value))
+        })
+        .collect()
+}
+
+/// Puts an old mouse choice into `bindings.ini`, unless that already says
+/// something else than its default. `true`: done with the old line.
+fn carry_mouse(key: &str, value: &str) -> bool {
+    use crate::modules::gameinput::mnk;
+    if !mnk::enabled() {
+        return false;
+    }
+    let saved = match key {
+        "mouse_sensitivity" => match value.parse::<f32>() {
+            // V2.1's was a multiplier of its default.
+            Ok(times) if times.is_finite() && times > 0.0 => {
+                let default = mnk::DEFAULT_AIM_SENSITIVITY;
+                if (mnk::aim_sensitivity() - default).abs() > 1e-6 {
+                    return true;
+                }
+                mnk::set_aim_sensitivity(default * times).map(drop)
+            }
+            _ => return true,
+        },
+        _ => {
+            if mnk::invert_y() || !matches!(value.to_ascii_lowercase().as_str(), "on" | "1" | "true") {
+                return true;
+            }
+            mnk::set_invert_y(true).map(drop)
+        }
+    };
+    match saved {
+        Ok(()) => println!("settings       {key} = {value} moved to bindings.ini"),
+        Err(ref e) => tracing::warn!("settings: {key} not moved to bindings.ini ({e})"),
+    }
+    saved.is_ok()
 }
 
 /// BOGDY_PANEL_SCALE accepts either a percentage (120 or 120%) or the
@@ -203,6 +270,20 @@ const LAUNCHER_DEFAULTS: [(&str, &str); 2] = [
     ("BOGDY_UPSCALER_SCALE", "BOGDY_UPSCALER_SCALE_DEFAULT"),
     ("BOGDY_FRAME_GENERATION", "BOGDY_FRAME_GENERATION_DEFAULT"),
 ];
+
+/// The frame generator the launcher asks for at this start: it takes the
+/// place of the file's, and the row stays the player's to change.
+const START_GENERATOR: &str = "BOGDY_FRAME_GENERATOR_START";
+
+/// The choice `value` ([`START_GENERATOR`]) names for `s`, if `s` is the
+/// frame generator's row.
+fn start_choice(s: &Setting, value: Option<&str>) -> Option<usize> {
+    if s.target != Target::FrameGenerator {
+        return None;
+    }
+    let value = value?.trim();
+    s.choices.iter().position(|c| c.text.eq_ignore_ascii_case(value))
+}
 
 /// The launcher's suggestion for `s` ([`LAUNCHER_DEFAULTS`]).
 fn suggested(s: &Setting) -> Option<(String, f64)> {
@@ -257,6 +338,7 @@ fn env_named(s: &Setting, var: &str) -> Option<(String, f64)> {
             "1" | "2" => Some(1.0),
             "3" => Some(2.0),
             "4" => Some(3.0),
+            "5" | "6" => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // One of the title's sizes, by its text (`2560x1440`).
@@ -296,7 +378,7 @@ fn env_named(s: &Setting, var: &str) -> Option<(String, f64)> {
                 .find(|c| c.text.eq_ignore_ascii_case(text.trim()))
                 .map_or(-1.0, |c| c.value),
         ),
-        Target::RtPreset => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::RtPreset | Target::PictureMode => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         Target::Readout => Some(0.0),
     };
     match value {
@@ -325,7 +407,7 @@ fn ours(target: Target, value: Option<f64>) {
             bogdy_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
         Target::Upscaler => bogdy_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
-        Target::UpscalerScale => bogdy_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
+        Target::UpscalerScale => bogdy_gpu::dlss::ask_scale(value),
         Target::Sharpening => bogdy_gpu::sharpen::ask(value.unwrap_or(0.2)),
         Target::Sharpener => bogdy_gpu::sharpen::ask_mode(value.unwrap_or(0.0) as u32),
         Target::RayReconstruction => bogdy_gpu::rr::ask(value.map(|v| v != 0.0)),
@@ -385,6 +467,11 @@ fn ours(target: Target, value: Option<f64>) {
         // the host (V2.1's lite; `BOGDY_RT_REFIT_EVERY` wins).
         Target::RtPreset => bogdy_gpu::rt_set_lite(value.is_some_and(|v| v < 1.5)),
         Target::Readout => {}
+        // What the launch script starts the next run as, and what the status says.
+        Target::PictureMode => bogdy_core::switches::set(
+            "VICTORY_PICTURE_MODE",
+            value.and_then(|v| bogdy_game::settings::PICTURE_MODES.get(v as usize)).map(|m| m.key),
+        ),
         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
@@ -398,6 +485,58 @@ fn choice_text(target: Target, v: f64) -> Option<&'static str> {
         .iter()
         .find(|c| (c.value - v).abs() < 1e-4)
         .map(|c| c.text)
+}
+
+/// The options picture mode `mode` (an index of
+/// [`bogdy_game::settings::PICTURE_MODES`]) sets, as (index into `opts`,
+/// pick); those a variable fixes are left out (the variable wins).
+fn picture_mode_picks(opts: &[Opt], mode: usize) -> Vec<(usize, Pick)> {
+    let Some(m) = bogdy_game::settings::PICTURE_MODES.get(mode) else {
+        return Vec::new();
+    };
+    m.sets
+        .iter()
+        .filter_map(|(key, value)| {
+            let o = opts.iter().position(|o| o.def.key == *key)?;
+            if opts[o].env.is_some() {
+                return None;
+            }
+            Some((o, parse(opts[o].def, value)?))
+        })
+        .collect()
+}
+
+/// A picture mode the environment fixes (`VICTORY_PICTURE_MODE`, the
+/// launcher's choice) sets its options over the file's, as a variable wins
+/// over the file. One the file gives set them when it was picked in the menu,
+/// which wrote them.
+fn apply_env_picture_mode(opts: &mut [Opt]) {
+    let Some((text, mode)) = opts.iter().find(|o| o.def.target == Target::PictureMode).and_then(|o| o.env.clone())
+    else {
+        return;
+    };
+    let picks = picture_mode_picks(opts, mode as usize);
+    for &(o, pick) in &picks {
+        opts[o].wanted = pick;
+    }
+    println!(
+        "settings       picture mode {text} (VICTORY_PICTURE_MODE): {}",
+        picks.iter().map(|&(o, pick)| format!("{}={}", opts[o].def.key, opts[o].text(pick))).collect::<Vec<_>>().join(", ")
+    );
+}
+
+/// The console of this run, and the one the picture mode asks the launch
+/// script for, when that is the other one.
+fn picture_status() -> String {
+    use bogdy_gpu::console::{Console, current};
+    let now = current();
+    let asked = bogdy_core::switches::var("VICTORY_PICTURE_MODE")
+        .and_then(|k| bogdy_game::settings::picture_mode(&k))
+        .map(|m| if m.console == "series-s" { Console::SeriesS } else { Console::SeriesX });
+    match asked {
+        Some(next) if next != now => bogdy_core::i18n::format("status.picture_mode_next", &[&now.name(), &next.name()]),
+        _ => bogdy_core::i18n::format("status.picture_mode_running", &[&now.name()]),
+    }
 }
 
 /// The title's ray-tracing fields a preset below full sets where they are
@@ -480,6 +619,7 @@ fn ours_status(target: Target) -> String {
         }
         Target::RtPreset => format!("Host refits moving structures every {} frame(s).", bogdy_gpu::rt_refit_every()),
         Target::Switch(_) | Target::Readout => String::new(),
+        Target::PictureMode => picture_status(),
         Target::FirstPerson
         | Target::FirstPersonFov
         | Target::ScreenEffect(_)
@@ -544,6 +684,22 @@ fn save_choice(
     Ok(())
 }
 
+/// Offline translation needs the same screen effects as gameplay before
+/// the first cache lookup. Do not create settings, initialize the F10 menu,
+/// or apply unrelated options when preparing shaders.
+pub fn prepare_screen_effects(path: &Path) {
+    let text = read_settings(path).unwrap_or_else(|e| {
+        tracing::warn!(error = ?e.kind(), "settings: could not read the screen effects for shader preparation, using defaults");
+        None
+    });
+    let file = file::File::parse(text.as_deref().unwrap_or_default());
+    for o in options(path, &file) {
+        if matches!(o.def.target, Target::ScreenEffect(_)) {
+            ours(o.def.target, o.written());
+        }
+    }
+}
+
 /// Reads the settings file at `path`, writing it with its defaults first
 /// if there is none, and says in the log what it changes. Call before the
 /// title runs.
@@ -572,7 +728,29 @@ pub fn load(path: PathBuf) {
             String::new()
         }
     };
-    let file = file::File::parse(&text);
+    let mut file = file::File::parse(&text);
+    for (key, value) in old_mouse_choices(&file) {
+        if carry_mouse(key, &value) {
+            let before = file.text();
+            file.set(key, "default", bogdy_game::settings::Page::Picture);
+            if let Err(e) = save(&path, Some(&before), &file.text()) {
+                tracing::warn!("settings: {} not written ({e})", path.display());
+            }
+        }
+    }
+    let opts = options(&path, &file);
+    for o in &opts {
+        ours(o.def.target, o.written());
+        if o.def.key == "frame_rate" {
+            bogdy_gpu::frame::configure_fps(o.written().map(|v| v.round() as u32));
+        }
+    }
+    install(path, file, opts);
+}
+
+/// The last valid file choice wins, with environment overrides taking
+/// precedence through `Opt::written` on both startup paths.
+fn options(path: &Path, file: &file::File) -> Vec<Opt> {
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
         .map(|def| Opt {
@@ -593,6 +771,9 @@ pub fn load(path: PathBuf) {
     }
     for e in file.entries() {
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
+            if RETIRED.contains(&e.key) || e.key.starts_with("mouse_") {
+                continue;
+            }
             tracing::warn!(
                 "settings: {} line {}: unknown key `{}`, ignored",
                 path.display(),
@@ -601,17 +782,7 @@ pub fn load(path: PathBuf) {
             );
             continue;
         };
-        if o.def.at_launch() || o.def.read_only() {
-            // Not read from the file; `default` there asks for nothing.
-            if !e.value.eq_ignore_ascii_case("default") {
-                tracing::warn!(
-                    "settings: {} line {}: {} is given at the launch ({}), not in this file; ignored",
-                    path.display(),
-                    e.line,
-                    e.key,
-                    o.def.env.unwrap_or_default()
-                );
-            }
+        if o.def.read_only() {
             continue;
         }
         match parse(o.def, e.value) {
@@ -626,10 +797,34 @@ pub fn load(path: PathBuf) {
             ),
         }
     }
+    apply_env_picture_mode(&mut opts);
     for o in &mut opts {
+        // AMD's alone, by the card the game renders on (the start script
+        // says AMD for a GeForce beside a Radeon iGPU).
+        if let Some(pick) = start_choice(o.def, std::env::var(START_GENERATOR).ok().as_deref())
+            && bogdy_gpu::vendor::is_amd()
+        {
+            tracing::info!(
+                key = o.def.key,
+                value = o.def.choices[pick].text,
+                "settings: the launcher's choice for this start ({START_GENERATOR}); the file is left as it is"
+            );
+            o.wanted = Some(pick);
+        }
+        // The start script hands the file's own resolution back in
+        // BOGDY_RESOLUTION: that is the file's choice, not a fixed one.
+        if matches!(o.def.target, Target::OutputSize { .. })
+            && let (Some((_, given)), Some(i)) = (&o.env, o.wanted)
+            && (o.def.choices[i].value - given).abs() < 0.5
+        {
+            o.env = None;
+        }
         o.running = o.wanted;
-        ours(o.def.target, o.written());
     }
+    opts
+}
+
+fn install(path: PathBuf, file: file::File, opts: Vec<Opt>) {
     let set: Vec<String> = opts
         .iter()
         .filter(|o| o.wanted.is_some())
@@ -652,7 +847,7 @@ pub fn load(path: PathBuf) {
             format!(
                 "{} of {} options set: {}",
                 set.len(),
-                opts.iter().filter(|o| !o.def.at_launch()).count(),
+                opts.len(),
                 set.join(", ")
             )
         },
@@ -663,9 +858,10 @@ pub fn load(path: PathBuf) {
         }
     );
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
-        let given = match &o.env {
-            Some((_, v)) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
-            None => "the title's own, its saved setting".to_owned(),
+        let given = match (&o.env, o.wanted) {
+            (Some((_, v)), _) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
+            (None, Some(i)) => format!("{} from this file", o.def.choices[i].text),
+            (None, None) => "the title's own, its saved setting".to_owned(),
         };
         println!("resolution     the title's output size this run: {given}");
     }
@@ -680,13 +876,14 @@ pub fn load(path: PathBuf) {
     });
 }
 
-/// The output size this run asks for (the environment's); `None` where the
-/// title keeps its own saved one. Known from [`load`] on.
+/// The output size this run asks for (the environment's, else the file's at
+/// the start); `None` where the title keeps its own saved one.
 pub fn output_size() -> Option<(u32, u32)> {
     let guard = state();
     let s = guard.as_ref()?;
     let o = s.opts.iter().find(|o| matches!(o.def.target, Target::OutputSize { .. }))?;
-    o.env.as_ref().map(|(_, v)| size_of(*v))
+    let running = o.env.as_ref().map(|(_, v)| *v).or_else(|| o.running.map(|i| o.def.choices[i].value));
+    running.map(size_of)
 }
 
 /// Whether this run keeps one of the title's screen effects (the variable's value, else the
@@ -868,6 +1065,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::PanelScale
             | Target::Switch(_)
             | Target::RtPreset
+            | Target::PictureMode
             | Target::Readout => None,
         }
     }
@@ -909,6 +1107,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::PanelScale
             | Target::Switch(_)
             | Target::RtPreset
+            | Target::PictureMode
             | Target::Readout => {}
         }
     }
@@ -1274,13 +1473,16 @@ pub unsafe fn asking(manager: usize) {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
     let mut given = Vec::new();
-    let mut live_frame_rate: Option<Option<u32>> = None;
+    let mut live_frame_rate = None;
     let mut recalc_draw_scale = false;
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
             continue;
         };
         o.running = pick;
+        if o.def.key == "frame_rate" {
+            live_frame_rate = Some((o.written(), o.title));
+        }
         if o.def.target == Target::DrawScale {
             recalc_draw_scale = true;
             given.push(format!(
@@ -1293,14 +1495,9 @@ pub unsafe fn asking(manager: usize) {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
             given.push(format!("{}={}", o.def.key, o.number(v)));
-            if o.def.key == "frame_rate" {
-                live_frame_rate = Some(Some(v.round() as u32));
-            }
             if is_draw_scale_controlled(o.def.key) && pick.is_none() {
                 recalc_draw_scale = true;
             }
-        } else if o.def.key == "frame_rate" {
-            live_frame_rate = Some(None);
         }
     }
     if recalc_draw_scale {
@@ -1310,11 +1507,17 @@ pub unsafe fn asking(manager: usize) {
     }
     QUEUED.store(false, Ordering::Release);
     drop(guard);
+    // Clearing the cap also clears the clock override when the title has
+    // supplied no value to write back to its settings block.
+    if let Some((configured, title)) = live_frame_rate {
+        if let Some(fps) = configured {
+            bogdy_gpu::frame::apply_live_fps(Some(fps.round() as u32));
+        } else {
+            bogdy_gpu::frame::restore_title_fps(title.map(|v| v.round() as u32));
+        }
+    }
     if given.is_empty() {
         return;
-    }
-    if let Some(fps) = live_frame_rate {
-        bogdy_gpu::frame::apply_live_fps(fps);
     }
     // SAFETY: the manager's vtable and its set slot (the table); the set
     // reads the copy (frame_settings_copy into its pending block) and does
@@ -1348,7 +1551,53 @@ fn thread() -> String {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn should_take_the_launchers_start_generator_for_its_row_alone() {
+        let row = |key: &str| bogdy_game::settings::SETTINGS.iter().find(|s| s.key == key).unwrap();
+        let generator = row("frame_generator");
+        let pick = super::start_choice(generator, Some("fsr")).unwrap();
+        assert_eq!(generator.choices[pick].text, "fsr");
+        assert_eq!(super::start_choice(generator, Some("nothing")), None);
+        assert_eq!(super::start_choice(generator, None), None);
+        assert_eq!(super::start_choice(row("upscaler"), Some("fsr")), None);
+    }
+
     use super::*;
+
+    #[test]
+    fn frame_rate_uses_the_effective_setting_and_keeps_the_title_default_separate() {
+        let file = file::File::parse("[picture]\nframe_rate = 30\nframe_rate = 40\nframe_rate = 45\n");
+        let mut opts = options(Path::new("settings.ini"), &file);
+        let rate = opts.iter_mut().find(|o| o.def.key == "frame_rate").unwrap();
+        rate.env = None;
+        assert_eq!(rate.written(), Some(40.0));
+        rate.env = Some(("60".to_owned(), 60.0));
+        assert_eq!(rate.written(), Some(60.0));
+        rate.env = Some(("40".to_owned(), 40.0));
+        rate.running = parse(rate.def, "30").unwrap();
+        assert_eq!(rate.written(), Some(40.0));
+        rate.env = None;
+        rate.title = Some(40.0);
+        rate.running = parse(rate.def, "default").unwrap();
+        assert_eq!(rate.written(), None);
+        assert_eq!(rate.title, Some(40.0));
+    }
+
+    #[test]
+    fn offline_screen_effects_use_the_runtime_file_and_override_precedence() {
+        let file = file::File::parse(
+            "[picture]\nvignette = on\nvignette = OFF\nvignette = typo\nheat_haze = off\nheat_haze = default\n",
+        );
+        let mut opts = options(Path::new("settings.ini"), &file);
+        let vignette = opts.iter_mut().find(|o| o.def.key == "vignette").unwrap();
+        vignette.env = None;
+        assert_eq!(vignette.written(), Some(0.0));
+        vignette.env = Some(("on".to_owned(), 1.0));
+        assert_eq!(vignette.written(), Some(1.0));
+        let haze = opts.iter_mut().find(|o| o.def.key == "heat_haze").unwrap();
+        haze.env = None;
+        assert_eq!(haze.written(), None);
+    }
 
     #[test]
     fn panel_scale_env_takes_a_percent_or_a_factor_within_bounds() {
@@ -1400,12 +1649,7 @@ mod tests {
             assert!(input(action, true));
             input(0, false);
         };
-        let row = SETTINGS.iter()
-            .filter(|s| {
-                s.page == bogdy_game::settings::Page::Picture && s.in_menu(bogdy_game::settings::Vendor::Any)
-            })
-            .position(|s| s.target == Target::PanelScale)
-            .unwrap();
+        let row = menu::row_of("panel_scale");
         press(TOGGLE);
         for _ in 0..row {
             press(DOWN);
@@ -1453,6 +1697,50 @@ mod tests {
         for invalid in ["", "0", "69", "121", "90.5", "NaN", "inf"] {
             assert_eq!(parse(def, invalid), None);
         }
+    }
+
+    #[test]
+    fn v21_values_carry_over() {
+        let of = |key: &str| bogdy_game::settings::SETTINGS.iter().find(|s| s.key == key).unwrap();
+        for (key, old, new) in [
+            ("picture_mode", "series-s-fsr", "series-s"),
+            ("picture_mode", "1080p-fsr", "series-x"),
+            ("picture_mode", "native-1440p", "series-x"),
+            ("frame_generator", "mvfg", "fsr"),
+        ] {
+            assert_eq!(parse(of(key), old), parse(of(key), new), "{key} = {old}");
+            assert!(matches!(parse(of(key), old), Some(Some(_))));
+        }
+        let file = file::File::parse("mouse_sensitivity = 1.5\nmouse_invert_y = default\n");
+        assert_eq!(old_mouse_choices(&file), [("mouse_sensitivity", "1.5".to_owned())]);
+    }
+
+    /// The start script hands the file's resolution back in the environment:
+    /// that does not fix the row; another size does.
+    #[test]
+    fn the_files_own_resolution_stays_editable() {
+        const CHILD: &str = "BOGDY_TEST_RESOLUTION_ROW";
+        let Some(given) = std::env::var_os(CHILD) else {
+            for given in ["2560x1440", "1920x1080"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                    .env(CHILD, given)
+                    .env("BOGDY_RESOLUTION", given)
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(output.status.success() && stdout.contains("1 passed;"), "{stdout}");
+            }
+            return;
+        };
+        let path = std::env::temp_dir().join(format!("bogdy-resolution-{}.ini", std::process::id()));
+        std::fs::write(&path, "[picture]\nresolution = 2560x1440\n").unwrap();
+        load(path.clone());
+        let fixed = state().as_ref().unwrap().opts.iter().find(|o| o.def.key == "resolution").unwrap().env.is_some();
+        assert_eq!(fixed, given != "2560x1440");
+        let size = if fixed { (1920, 1080) } else { (2560, 1440) };
+        assert_eq!(output_size(), Some(size));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -1666,5 +1954,65 @@ mod tests {
         *state() = None;
         bogdy_gpu::rr::ask(None);
         std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod picture_mode_tests {
+    use bogdy_game::settings::{PICTURE_MODES, SETTINGS, Target};
+
+    use super::{Opt, apply_env_picture_mode, parse, picture_mode_picks};
+
+    fn opts() -> Vec<Opt> {
+        SETTINGS
+            .iter()
+            .map(|def| Opt { def, wanted: None, running: None, queued: None, title: None, env: None, suggested: None })
+            .collect()
+    }
+
+    fn picked(opts: &[Opt], key: &str) -> Option<&'static str> {
+        let o = opts.iter().find(|o| o.def.key == key).expect(key);
+        o.wanted.map(|i| o.def.choices[i].text)
+    }
+
+    #[test]
+    fn should_set_every_option_of_each_mode_and_offer_each_mode_as_a_choice() {
+        let def = SETTINGS.iter().find(|s| s.target == Target::PictureMode).expect("picture_mode");
+        assert_eq!(def.choices.len(), PICTURE_MODES.len());
+        for (i, m) in PICTURE_MODES.iter().enumerate() {
+            assert_eq!(def.choices[i].text, m.key);
+            assert_eq!(picture_mode_picks(&opts(), i).len(), m.sets.len(), "{}", m.key);
+            assert!(matches!(m.console, "series-s" | "series-x"));
+        }
+    }
+
+    #[test]
+    fn should_apply_the_launchers_series_s_mode_over_the_file() {
+        let mut opts = opts();
+        let res = opts.iter().position(|o| o.def.key == "resolution").unwrap();
+        opts[res].wanted = parse(opts[res].def, "2560x1440").unwrap();
+        let pm = opts.iter().position(|o| o.def.target == Target::PictureMode).unwrap();
+        opts[pm].env = Some(("series-s".to_owned(), 1.0));
+        apply_env_picture_mode(&mut opts);
+        assert_eq!(picked(&opts, "resolution"), None, "the title's own");
+        assert_eq!(picked(&opts, "upscaler"), Some("off"));
+        assert_eq!(picked(&opts, "frame_generation"), Some("off"));
+    }
+
+    #[test]
+    fn should_leave_an_option_a_variable_fixes() {
+        let mut opts = opts();
+        let res = opts.iter().position(|o| o.def.key == "resolution").unwrap();
+        opts[res].env = Some(("1920x1080".to_owned(), 0.0));
+        let mode = PICTURE_MODES.iter().position(|m| m.key == "native-1440p").unwrap();
+        assert!(picture_mode_picks(&opts, mode).iter().all(|&(o, _)| o != res));
+    }
+
+    #[test]
+    fn should_not_default_to_a_render_below_720_lines_at_1080p() {
+        let def = SETTINGS.iter().find(|s| s.target == Target::UpscalerScale).expect("upscaler_mode");
+        let layer = def.target.layer_default().expect("a layer default");
+        let scale = def.choices.iter().find(|c| c.text == layer).expect("a choice").value;
+        assert!(1080.0 * scale >= 719.0, "{layer}");
     }
 }

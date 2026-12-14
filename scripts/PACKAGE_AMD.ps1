@@ -1,5 +1,5 @@
 [CmdletBinding()]
-# VIctory Bogdy V2.2: makes the release ZIP that plays without the launcher ("extract and double-click"),
+# VIctory Bogdy V2.3: makes the release ZIP that plays without the launcher ("extract and double-click"),
 # from a BUILD_AMD.ps1 artifact folder. Adds, checked against pinned SHA-256s, the runtime files:
 # D3D12\D3D12Core.dll (DirectX Agility SDK 1.620.2), the three fsr\ DLLs (AMD FidelityFX SDK 2.4.0),
 # the three xess\ DLLs (Intel XeSS SDK 3.0.2) and SDL3.dll, with their licences (packaging\licenses),

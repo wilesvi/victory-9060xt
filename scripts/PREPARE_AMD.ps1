@@ -1,5 +1,5 @@
 [CmdletBinding()]
-# VIctory Bogdy V2.2: makes, without the game, every shader translation and pipeline the game
+# VIctory Bogdy V2.3: makes, without the game, every shader translation and pipeline the game
 # made in earlier starts (the list in <cache>\pipelines), so that the next start finds them all in its
 # caches: the translations (<cache>\shaders), the pipelines' blobs (<cache>\pipelines\blobs) and the
 # AMD driver's own shader cache. Same folders and BOGDY_ switches as PLAY_AMD.ps1 (ENV_AMD.ps1; a different
@@ -26,6 +26,14 @@ foreach ($running in 'victory-amd','game_scarlett_master') {
     if (Get-Process $running -ErrorAction SilentlyContinue) { throw 'The game is running: prepare before starting it.' }
 }
 $home_ = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'VIctoryBogdy'
+# Without -CacheDirectory (the .cmd files), the folder chosen in the launcher.
+if ([string]::IsNullOrWhiteSpace($CacheDirectory)) {
+    $note = Join-Path $home_ 'launcher-cache-dir.txt'
+    if (Test-Path -LiteralPath $note) {
+        $chosen = (Get-Content -LiteralPath $note -Raw).Trim()
+        if ($chosen -and (Split-Path $chosen -Leaf) -eq 'bogdy-cache' -and (Test-Path -LiteralPath (Split-Path $chosen -Parent))) { $CacheDirectory = $chosen }
+    }
+}
 if ([string]::IsNullOrWhiteSpace($CacheDirectory)) { $CacheDirectory = Join-Path $home_ 'bogdy-cache' }
 if ([string]::IsNullOrWhiteSpace($LogDirectory)) { $LogDirectory = Join-Path $home_ 'amd-preload-v1\logs' }
 $list = Join-Path $CacheDirectory 'pipelines\created-pipelines.bin'

@@ -1,4 +1,4 @@
-# VIctory Bogdy V2.2: the engine environment that PLAY_AMD.ps1 and PREPARE_AMD.ps1 both set (dot-sourced by
+# VIctory Bogdy V2.3: the engine environment that PLAY_AMD.ps1 and PREPARE_AMD.ps1 both set (dot-sourced by
 # both). Every BOGDY_ variable outside the engine's RUNTIME_ONLY list (crates/bogdy-gpu/src/pipeline/manifest.rs)
 # is part of the warm pipeline manifest's identity: when PREPARE and PLAY set different ones, the first start
 # throws away what PREPARE made. So the switches that shape pipelines are set here, once, for both.
@@ -30,17 +30,113 @@ function Get-BogdyGpuVendor {
     <#
     .SYNOPSIS
         AMD, NVIDIA or OTHER: the launcher's choice (GPU_VENDOR, for hybrid laptops) or BOGDY_GPU_VENDOR when
-        given, else AMD when an AMD display adapter is present, else NVIDIA when one is, else OTHER.
+        given, else NVIDIA for a GeForce without a Radeon card of its own, else AMD when an AMD display
+        adapter is present, else OTHER.
     #>
     [CmdletBinding()]
     [OutputType([string])]
     param([string]$Requested)
     if ($Requested -match '^(AMD|NVIDIA)$') { return $Requested.ToUpperInvariant() }
-    $ids = @()
-    try { $ids = @(Get-CimInstance -ClassName Win32_VideoController -ErrorAction Stop | ForEach-Object { "$($_.PNPDeviceID)" }) } catch { $ids = @() }
-    if ($ids -match 'VEN_1002') { return 'AMD' }
-    if ($ids -match 'VEN_10DE') { return 'NVIDIA' }
+    $cards = @()
+    try { $cards = @(Get-CimInstance -ClassName Win32_VideoController -ErrorAction Stop) } catch { $cards = @() }
+    $amd = @($cards | Where-Object { "$($_.PNPDeviceID)" -match 'VEN_1002' })
+    $nvidia = @($cards | Where-Object { "$($_.PNPDeviceID)" -match 'VEN_10DE' })
+    # A GeForce beside a Ryzen's own graphics ("AMD Radeon(TM) Graphics", "780M", "RX Vega 8 Graphics") is an
+    # NVIDIA PC: AMD then only with a Radeon card of its own.
+    $radeonCard = @($amd | Where-Object { "$($_.Name)" -match 'Radeon(\(TM\))? (RX|Pro|VII)' -and "$($_.Name)" -notmatch 'Vega \d+ Graphics' })
+    if ($nvidia.Count -and -not $radeonCard.Count) { return 'NVIDIA' }
+    if ($amd.Count) { return 'AMD' }
     'OTHER'
+}
+
+function Get-BogdyCardMemoryBytes {
+    <#
+    .SYNOPSIS
+        The largest display adapter's own memory in bytes, from the registry; 0: unknown.
+    #>
+    [CmdletBinding()]
+    [OutputType([long])]
+    param()
+    $bytes = 0L
+    foreach ($key in (Get-ChildItem -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue)) {
+        try {
+            $value = Get-ItemPropertyValue -LiteralPath $key.PSPath -Name 'HardwareInformation.qwMemorySize' -ErrorAction Stop
+            if ($value -is [byte[]]) { $value = [BitConverter]::ToInt64($value, 0) }
+            $bytes = [Math]::Max($bytes, [int64]$value)
+        } catch { continue }
+    }
+    $bytes
+}
+
+function Update-BogdyTestedSetting {
+    <#
+    .SYNOPSIS
+        V2.3: once, gives a settings.ini from an earlier release the tested anisotropy and texture distance
+        where it still says 'default'. A value the player chose stays; after this one time, 'default' stays too.
+    .PARAMETER TitleData
+        The folder of settings.ini.
+    .PARAMETER CardMB
+        The card's memory in MB (0: unknown). The texture distance is raised from 12 GB on only: it asks
+        for more texture memory.
+    #>
+    [CmdletBinding()]
+    [OutputType([void])]
+    param([Parameter(Mandatory)][string]$TitleData, [long]$CardMB)
+    $ini = Join-Path $TitleData 'settings.ini'
+    $marker = Join-Path $TitleData 'victory-tested-settings-v23'
+    if ("$env:VICTORY_KEEP_SETTINGS" -match '^\s*1\s*$' -or (Test-Path -LiteralPath $marker) -or
+        !(Test-Path -LiteralPath $ini -PathType Leaf)) { return }
+    $text = Get-Content -LiteralPath $ini -Raw -Encoding UTF8
+    if ([string]::IsNullOrEmpty($text)) { return }
+    $tested = [ordered]@{ anisotropy = '16x' }
+    if ($CardMB -ge 11264) { $tested['tex_lod_scale_global'] = '1.5' }
+    $changed = [System.Collections.Generic.List[string]]::new()
+    $seen = 0
+    foreach ($key in $tested.Keys) {
+        if ($text -match "(?m)^[ \t]*$key[ \t]*=") { $seen++ }
+        $pattern = "(?m)^([ \t]*$key[ \t]*=[ \t]*)default(?=[ \t]*\r?$)"
+        if ($text -match $pattern) {
+            $text = $text -replace $pattern, "`${1}$($tested[$key])"
+            $changed.Add("$key = $($tested[$key])")
+        }
+    }
+    if ($changed.Count) {
+        Copy-Item -LiteralPath $ini -Destination "$ini.bak-v23" -Force
+        Set-Content -LiteralPath $ini -Value $text -NoNewline -Encoding utf8NoBOM
+        Write-Host "Tested settings filled in where 'default' was: $($changed -join ', ') (before: settings.ini.bak-v23; F10 changes them)"
+    }
+    # A file that lacks a key yet (the engine adds it) is looked at again next time.
+    if ($seen -eq $tested.Count) { New-Item -ItemType File -Path $marker -Force | Out-Null }
+}
+
+function Get-BogdyPictureMode {
+    <#
+    .SYNOPSIS
+        The console and output size of a picture mode (BOGDY-PICTURE-MODES: VICTORY_PICTURE_MODE, the
+        launcher's choice, or settings.ini's picture_mode), as the engine's PICTURE_MODES; $null for
+        'default' (custom) or an unknown name. Resolution $null: the title's own.
+    #>
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param([string]$Name)
+    switch -Regex ("$Name".Trim()) {
+        '^(series-s-fsr|series-s)$' { return @{ Console = 'series-s'; Resolution = $null } }
+        '^(1080p-to-1440p|1080p-fsr|native-1440p)$' { return @{ Console = 'series-x'; Resolution = '2560x1440' } }
+        '^series-x$' { return @{ Console = 'series-x'; Resolution = $null } }
+    }
+    $null
+}
+
+function Test-BogdyOlderRadeon {
+    <#
+    .SYNOPSIS
+        A Radeon older than RDNA 2 (RX 400/500/5000, Vega, R7/R9, HD), by its name. Unknown names: no.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([string]$Name)
+    if ($Name -match 'RX\s*(6|7|9)\d{3}') { return $false }
+    [bool]($Name -match 'RX\s*(5\d{3}|[45]\d{2})(?!\d)|RX Vega|Radeon\s*(\(TM\))?\s*(Pro\s+)?(RX\s+)?(VII|Vega)|R[79] \d{3}|Radeon HD')
 }
 
 function Set-BogdyEngineEnvironment {
@@ -113,6 +209,7 @@ function Set-BogdyEngineEnvironment {
             # The launcher's VRAM/texture room (AMD path; the engine logs each).
             elseif ($k -in @('VRAM_TARGET_PCT', 'AMD_VRAM_PCT') -and $v -match '^\d{1,2}$') { Set-Item "env:BOGDY_$k" $v }
             elseif ($k -eq 'KEPT_MIPS_MB' -and $v -match '^\d{1,5}$') { $env:BOGDY_KEPT_MIPS_MB = $v }
+            elseif ($k -eq 'DSTORAGE_WORKERS' -and $v -match '^\d{1,2}$') { $env:BOGDY_DSTORAGE_WORKERS = $v }
             elseif ($k -eq 'INFLATE_CACHE_MB' -and $v -match '^\d{1,4}$') { $env:BOGDY_INFLATE_CACHE_MB = $v }
             elseif ($k -eq 'VRAM_GUARD' -and $v -match '^[01]$') { $env:BOGDY_VRAM_GUARD = $v }
         }
@@ -138,15 +235,43 @@ function Set-BogdyEngineEnvironment {
         Write-Host 'Texture test: mip bias -0.5'
     }
 
+    # The launcher's picture mode (VICTORY_PICTURE_MODE; every card): its output size instead of the file's
+    # line, as the engine sets the mode's other options over the file's. The caller's BOGDY_RESOLUTION wins.
+    $pictureMode = Get-BogdyPictureMode -Name $env:VICTORY_PICTURE_MODE
+    if ($pictureMode) {
+        if ($pictureMode.Resolution -and [string]::IsNullOrWhiteSpace($env:BOGDY_RESOLUTION)) { $env:BOGDY_RESOLUTION = $pictureMode.Resolution }
+        Write-Host "Picture mode $($env:VICTORY_PICTURE_MODE): Xbox $($pictureMode.Console), output size $(if ($env:BOGDY_RESOLUTION) { $env:BOGDY_RESOLUTION } else { "the title's own" })."
+    }
+
     # 4. AMD only. A value the caller set wins (0 turns a switch off).
     $vendor = Get-BogdyGpuVendor -Requested $env:BOGDY_GPU_VENDOR
     if ($vendor -ne 'AMD') {
         Write-Host "Card: $vendor; the engine's own defaults (no AMD-only settings)"
         return $vendor
     }
+    # V2.3: ray tracing fully off hung an RX 9060 XT (DEVICE_HUNG). From RDNA 2 on, 'off' (launcher or F10)
+    # runs the title's lowest ray-tracing preset instead.
+    $rtOff = $env:BOGDY_RT -eq 'off'
+    if ([string]::IsNullOrWhiteSpace($env:BOGDY_RT)) {
+        $rtOff = [bool](Get-ChildItem -LiteralPath $Data -Directory -ErrorAction SilentlyContinue |
+            ForEach-Object { Join-Path $_.FullName 'settings.ini' } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+            Where-Object { Select-String -LiteralPath $_ -Pattern '^\s*host_ray_tracing\s*=\s*off\s*$' -Quiet })
+    }
+    $cardNames = try { (Get-CimInstance Win32_VideoController -ErrorAction Stop).Name -join ' ' } catch { '' }
+    if ($rtOff -and -not (Test-BogdyOlderRadeon $cardNames)) {
+        $env:BOGDY_RT = 'hardware'
+        $env:BOGDY_RT_PRESET = 'off'
+        Write-Host 'Ray tracing off: the lowest preset (full off hangs some Radeon cards).'
+    }
     $amd = [ordered]@{
         # 32-lane waves: half the driver's compile time of the long compute pipelines (RX 9060 XT).
         'BOGDY_HOST_MAX_WAVE' = '32'
+        # V2.3 (user-tested): roads streamed in late without stopping; more staging and the decode
+        # workers above normal priority.
+        'BOGDY_DSTORAGE_STAGING_MB' = '256'
+        'BOGDY_DSTORAGE_PRIORITY' = 'above'
+        # FSR frame generation without AMD's own swap chain: with it, HUD and text showed doubled.
+        'BOGDY_FSR_FG_PROXY' = '0'
         # V1.3 CPU savings, off in the engine by default.
         'BOGDY_OPT_VIEW_MIRROR' = '1'
         'BOGDY_OPT_RELEASE_HELD' = '1'
@@ -160,9 +285,11 @@ function Set-BogdyEngineEnvironment {
     $logicalProcessors = [Environment]::ProcessorCount
     if ($logicalProcessors -le 12) { $amd['BOGDY_SUBRENDER_WORKERS'] = '6' }
     # VRAM saving (V1.8/V2.1, user-tested): kept mip levels capped at 1024 MB, card memory target 88%.
+    # V2.3: 2048 MB from 15 GB on: at 1024 a 16 GB card dropped thousands of kept textures every 5 s
+    # (#168); pressure past the target still trims them.
     # VICTORY_VRAM_SAVING=0 turns it off.
     $vramSaving = "$env:VICTORY_VRAM_SAVING" -notmatch '^\s*0\s*$'
-    if ($vramSaving) { $amd['BOGDY_KEPT_MIPS_MB'] = '1024'; $amd['BOGDY_VRAM_TARGET_PCT'] = '88' }
+    if ($vramSaving) { $amd['BOGDY_KEPT_MIPS_MB'] = $(if ((Get-BogdyCardMemoryBytes) -ge 15GB) { '2048' } else { '1024' }); $amd['BOGDY_VRAM_TARGET_PCT'] = '88' }
     # Frame generation pacing tuning, as the tested V2.2 road profile.
     $amd['BOGDY_FSR_FG_PACING_TUNING'] = '1'
     foreach ($name in $amd.Keys) {
@@ -183,13 +310,20 @@ function Set-BogdyEngineEnvironment {
         if ($card -match 'NVIDIA' -and $card -notmatch 'Radeon RX') {
             $settings = $settings -replace '(?m)^(frame_generator|ray_tracing|antilag2|reflex|directional_shadow_quality|local_shadow_quality|reflection_quality) = [^\r\n]+', '$1 = default'
         }
+        # Radeon before RDNA 2 (no DP4a on most; XeSS frame generation untested there): FSR 3.1's.
+        if (Test-BogdyOlderRadeon $card) { $settings = $settings -replace '(?m)^frame_generator = xess', 'frame_generator = fsr' }
         New-Item -ItemType Directory -Force $titleData | Out-Null
         Set-Content -LiteralPath (Join-Path $titleData 'settings.ini') -Value $settings -NoNewline -Encoding utf8NoBOM
+        New-Item -ItemType File -Path (Join-Path $titleData 'victory-tested-settings-v23') -Force | Out-Null
+    }
+    else {
+        Update-BogdyTestedSetting -TitleData $titleData -CardMB ([long]((Get-BogdyCardMemoryBytes) / 1MB))
     }
     # The output size the F10 menu saved (resolution in settings.ini). The engine reads it only from
     # BOGDY_RESOLUTION at the launch, and it is part of the pipeline manifest identity: PREPARE and PLAY
     # must agree. The caller's BOGDY_RESOLUTION wins.
-    if ([string]::IsNullOrWhiteSpace($env:BOGDY_RESOLUTION)) {
+    # A launcher picture mode has set it above (every card).
+    if ([string]::IsNullOrWhiteSpace($env:BOGDY_RESOLUTION) -and -not (Get-BogdyPictureMode -Name $env:VICTORY_PICTURE_MODE)) {
         $resolutionIni = Get-ChildItem -LiteralPath $Data -Directory -ErrorAction SilentlyContinue |
             ForEach-Object { Join-Path $_.FullName 'settings.ini' } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
             Sort-Object { (Get-Item -LiteralPath $_).LastWriteTime } -Descending | Select-Object -First 1

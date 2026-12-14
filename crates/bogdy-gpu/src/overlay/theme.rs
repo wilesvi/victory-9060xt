@@ -154,3 +154,38 @@ mod tests {
         assert!((1.4..3.0).contains(&ratio), "{ratio:.2}");
     }
 }
+
+/// V2.3 "dark luxury neon": the F10 menu's and the F9 panel's own tokens
+/// (the grid panels keep the colours above).
+pub mod neon {
+    use super::Rgb;
+
+    pub const GROUND: Rgb = [9, 8, 13];
+    pub const GROUND_TOP: Rgb = [19, 16, 27];
+    pub const SIDE: Rgb = [12, 10, 18];
+    pub const CARD: Rgb = [20, 18, 29];
+    pub const CARD_LIFT: Rgb = [33, 26, 44];
+    pub const LINE: Rgb = [46, 40, 62];
+    pub const IVORY: Rgb = [243, 238, 228];
+    pub const TEXT: Rgb = [204, 199, 210];
+    pub const DIM: Rgb = [146, 140, 160];
+    pub const GOLD: Rgb = [242, 196, 98];
+    pub const PINK: Rgb = [255, 72, 158];
+    pub const CYAN: Rgb = [74, 222, 255];
+    pub const VIOLET: Rgb = [154, 112, 255];
+    pub const MINT: Rgb = [110, 231, 168];
+    pub const AMBER: Rgb = [255, 179, 71];
+    pub const RED: Rgb = [255, 108, 108];
+}
+
+#[cfg(test)]
+#[test]
+fn neon_text_keeps_aa_contrast_on_its_grounds() {
+    use neon::*;
+    for ground in [GROUND, GROUND_TOP, SIDE, CARD, CARD_LIFT] {
+        for (name, text) in [("ivory", IVORY), ("text", TEXT), ("dim", DIM), ("gold", GOLD), ("pink", PINK), ("cyan", CYAN), ("mint", MINT), ("amber", AMBER), ("red", RED)] {
+            let ratio = contrast(text, ground);
+            assert!(ratio >= 4.5, "{name} on {ground:?}: {ratio:.2}");
+        }
+    }
+}
