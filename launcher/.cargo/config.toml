@@ -1,0 +1,6 @@
+# VIctory 9060 XT Control Deck (by wiles): build the launcher for this rig's
+# CPU exactly like the port (scripts/BUILD_AMD.ps1 -CpuTarget znver4 on the
+# Ryzen 5 7600X), instead of cargo's portable x86-64 baseline. This pins the
+# user's own build machine only; it is not a distributable configuration.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=znver4"]
