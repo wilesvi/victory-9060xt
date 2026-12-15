@@ -18,6 +18,9 @@ param(
     [string]$Sdl3License,
     # Optional Bogdy Menu build: a folder with mods\ (and its own licenses\ notes).
     [string]$MenuDirectory,
+    # Optional launcher (Control Deck) exe: copied beside victory-amd.exe so the ZIP is
+    # everything a fresh player needs, not just the game.
+    [string]$LauncherExe,
     [string]$OutDirectory,
     # A sane upper bound: the package is the program, ~330 shaders and a few dozen other files.
     [ValidateRange(50, 5000)][int]$MaxFiles = 800,
@@ -70,6 +73,10 @@ if (Test-Path -LiteralPath $package) {
 New-Item -ItemType Directory -Force (Join-Path $package 'scripts'), (Join-Path $package 'D3D12'), (Join-Path $package 'fsr'), (Join-Path $package 'xess') | Out-Null
 
 Copy-Item -LiteralPath $exe, $info -Destination $package
+if ($LauncherExe) {
+    Assert-File $LauncherExe
+    Copy-Item -LiteralPath $LauncherExe -Destination (Join-Path $package (Split-Path -Leaf $LauncherExe))
+}
 foreach ($set in $shaderSets) { Copy-Item -LiteralPath (Join-Path $Artifact $set) -Destination (Join-Path $package $set) -Recurse }
 Copy-Item -LiteralPath $Sdl3Dll -Destination (Join-Path $package 'SDL3.dll')
 Copy-Item -LiteralPath $Sdl3License -Destination (Join-Path $package 'SDL3-LICENSE.txt')

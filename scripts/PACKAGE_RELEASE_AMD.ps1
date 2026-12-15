@@ -13,8 +13,11 @@
 #      scripts, both shader sets, licences, SHA256SUMS.txt),
 #   3. reopens the ZIP and REFUSES unless every required entry is inside it
 #      (an exe-only zip can never pass), and
-#   4. with -Upload, attaches only the ZIP and SHA256SUMS.txt to the
-#      v<Version> GitHub release via gh (never the exe alone).
+#   4. with -Upload, attaches the ZIP, SHA256SUMS.txt and (when bundled) the
+#      launcher exe to the v<Version> GitHub release via gh (never the game exe alone).
+# The launcher (Control Deck) is a separate binary from the game: PACKAGE_AMD.ps1
+# only ships victory-amd.exe, so this script bundles victory-9060xt-launcher.exe
+# beside it when -LauncherExe is given or the default build output exists.
 # It builds nothing else and ships no build scripts (PACKAGE_AMD.ps1's banned
 # list already excludes this file).
 #
@@ -33,6 +36,7 @@ param(
     [string]$RuntimeDlls = $env:VICTORY_RUNTIME_DLLS,
     [string]$Sdl3Dll,
     [string]$MenuDirectory,
+    [string]$LauncherExe,
     [string]$OutDirectory,
     [switch]$Force,
     [switch]$Upload
@@ -77,6 +81,16 @@ if ([string]::IsNullOrWhiteSpace($Sdl3Dll)) {
 }
 Assert-File $Sdl3Dll
 
+# --- Launcher exe: explicit, else the default Tauri build output ----------------------
+if ($LauncherExe) {
+    $LauncherExe = (Resolve-Path -LiteralPath $LauncherExe).Path
+} else {
+    $defaultLauncher = Join-Path $root 'launcher\src-tauri\target\release\victory-9060xt-launcher.exe'
+    if (Test-Path -LiteralPath $defaultLauncher -PathType Leaf) { $LauncherExe = $defaultLauncher }
+    else { Write-Warning "Launcher exe not found at ${defaultLauncher}: packaging game-only (build it first with cargo build --release --manifest-path launcher\src-tauri\Cargo.toml, or pass -LauncherExe)." }
+}
+if ($LauncherExe) { Assert-File $LauncherExe }
+
 # --- Artifact: reuse -Artifact or build it -----------------------------------------
 if ($Artifact) {
     $Artifact = (Resolve-Path -LiteralPath $Artifact).Path
@@ -106,6 +120,7 @@ $pkgArgs = @{
     Force        = [bool]$Force
 }
 if ($MenuDirectory) { $pkgArgs['MenuDirectory'] = $MenuDirectory }
+if ($LauncherExe) { $pkgArgs['LauncherExe'] = $LauncherExe }
 $pkgOutput = & $packScript @pkgArgs 2>&1 | ForEach-Object { "$_" }
 $pkgOutput | ForEach-Object { Write-Host $_ }
 $zipLine = @($pkgOutput | Where-Object { $_ -match '^ZIP=' }) | Select-Object -Last 1
@@ -128,6 +143,7 @@ $required = @(
     'scripts\PLAY_9060XT.ps1', 'scripts\AB_9060XT.ps1', 'scripts\AB_DETILE_SCRATCH.ps1', 'scripts\START_PACKAGE.cmd',
     'JUGAR.cmd', 'PLAY.cmd', 'PREPARAR.cmd', 'README.md', 'LICENSE', 'NOTICE.md', 'licenses\THIRD-PARTY.txt'
 )
+if ($LauncherExe) { $required += Split-Path -Leaf $LauncherExe }
 $missing = @($required | Where-Object { $_ -notin $names })
 if (!($names | Where-Object { $_ -like 'shader-replace\*' })) { $missing += 'shader-replace\<files>' }
 if (!($names | Where-Object { $_ -like 'shader-replace-amd\*' })) { $missing += 'shader-replace-amd\<files>' }
@@ -145,9 +161,13 @@ $tag = "v$Version"
 if ($Upload) {
     & gh release view $tag *> $null
     if ($LASTEXITCODE -ne 0) { throw "No GitHub release $tag is visible to gh from this repo; create it first (nothing was uploaded)." }
-    & gh release upload $tag $zip $sums --clobber
+    $uploadAssets = @($zip, $sums)
+    if ($LauncherExe) { $uploadAssets += $LauncherExe }
+    & gh release upload $tag @uploadAssets --clobber
     if ($LASTEXITCODE) { throw "gh release upload failed ($LASTEXITCODE)" }
-    Write-Output "UPLOADED=$tag (ZIP + SHA256SUMS.txt)"
+    Write-Output "UPLOADED=$tag (ZIP + SHA256SUMS.txt$(if ($LauncherExe) { ' + launcher exe' }))"
 } else {
-    Write-Host "PACKAGE_RELEASE: to publish the full package: gh release upload $tag --clobber `"$zip`" `"$sums`" (create release $tag first if needed; never attach victory-amd.exe alone)"
+    $publishHint = "gh release upload $tag --clobber `"$zip`" `"$sums`""
+    if ($LauncherExe) { $publishHint += " `"$LauncherExe`"" }
+    Write-Host "PACKAGE_RELEASE: to publish the full package: $publishHint (create release $tag first if needed; never attach victory-amd.exe alone)"
 }
