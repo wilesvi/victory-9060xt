@@ -1,9 +1,9 @@
 [package]
-name = "victory-bogdy-launcher"
+name = "victory-9060xt-launcher"
 version = "1.6.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "VIctory Bogdy launcher"
+description = "VIctory 9060 XT launcher (by wiles)"
 
 # Its own workspace: not part of the runtime's.
 [workspace]

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! VIctory Bogdy launcher: lists the project's GitHub releases, installs one
+//! VIctory 9060 XT launcher (by wiles): lists the project's GitHub releases, installs one
 //! after checking its SHA-256 against GitHub's own digest and its build
 //! manifest, keeps the F1 menu's settings file, and starts the release's own
 //! PowerShell launcher. It never ships or downloads game files.
