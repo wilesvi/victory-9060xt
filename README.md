@@ -1,20 +1,15 @@
-> **VIctory 9060 XT — by wiles** is a personal fork of
-> **[ByBogdy/victory-bogdy](https://github.com/ByBogdy/victory-bogdy)** — Bogdy's
-> compatibility layer that runs the title on PC. All credit for the engine
-> itself belongs to Bogdy and the upstream project; this fork only tunes and
-> re-skins Bogdy's work for one specific rig, under the same GPL-3.0 license
-> (`LICENSE`). For upstream releases, issues and pull requests, see the
-> original repository linked above.
->
-> This branch (`victory-9060xt`) carries, on top of upstream:
-> - a tuned build for the **RX 9060 XT 16 GB + Ryzen 5 7600X** (`znver4`,
+> **VIctory 9060 XT — by wiles.** A tuned build on the Bogdy core — Bogdy's
+> compatibility layer ([ByBogdy/victory-bogdy](https://github.com/ByBogdy/victory-bogdy))
+> that runs the title on PC. The core engine is Bogdy's work, kept under its
+> GPL-3.0 license (`LICENSE`); everything in this repo on top of that core is
+> fitted for one specific rig:
+> - the **RX 9060 XT 16 GB + Ryzen 5 7600X** profile (`znver4` build via
 >   `scripts/BUILD_AMD.ps1 -CpuTarget znver4`; launch pins in
->   `scripts/PLAY_9060XT.ps1`),
-> - the **VIctory 9060 XT Control Deck** launcher (`launcher/`) — Bogdy's
->   launcher forked, restyled and diverged for the same rig,
-> - the electric-blue VI rebrand (game window/taskbar icon and headers).
+>   `scripts/PLAY_9060XT.ps1`), and
+> - the **VIctory 9060 XT Control Deck** launcher (`launcher/`), plus the
+>   electric-blue VI rebrand (game window/taskbar icon and headers).
 >
-> Upstream README (Bogdy's, Spanish) follows below.
+> The core project's own README (Bogdy's, Spanish) follows below.
 
 # VIctory Bogdy
 
