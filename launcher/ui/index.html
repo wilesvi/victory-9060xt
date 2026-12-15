@@ -3,18 +3,17 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>VIctory 9060 XT — by wiles</title>
+  <title>VIctory 9060 XT Control Deck — by wiles</title>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
   <div class="backdrop" aria-hidden="true">
-    <svg class="arcs" viewBox="0 0 1000 760" preserveAspectRatio="xMaxYMax slice" fill="none"><circle cx="1000" cy="760" r="150"/><circle cx="1000" cy="760" r="206"/><circle cx="1000" cy="760" r="262"/><circle cx="1000" cy="760" r="318"/><circle cx="1000" cy="760" r="374"/><circle cx="1000" cy="760" r="430"/><circle cx="1000" cy="760" r="486"/><circle cx="1000" cy="760" r="542"/><circle cx="1000" cy="760" r="598"/><circle cx="1000" cy="760" r="654"/><circle cx="1000" cy="760" r="710"/></svg>
   </div>
 
   <header class="titlebar" data-tauri-drag-region>
     <div class="brand" data-tauri-drag-region>
       <svg class="vi-mark" width="26" height="26" viewBox="0 0 26 26" aria-hidden="true"><rect x="1" y="1" width="24" height="24" rx="6" fill="#05070B" stroke="#007BFF" stroke-width="1.5"/><path d="M7 6.5 L13 19.5 L19 6.5" fill="none" stroke="#38BDF8" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
-      <span class="brand-text" data-tauri-drag-region>VIctory 9060 XT <em>BY WILES</em></span>
+      <span class="brand-text" data-tauri-drag-region>VIctory 9060 XT <em>CONTROL DECK · BY WILES</em></span>
     </div>
     <div class="win-buttons">
       <button id="btn-min" title="Minimize" aria-label="Minimize">&#xE921;</button>
@@ -23,19 +22,18 @@
     </div>
   </header>
 
-  <div class="shell">
-    <nav class="sidebar">
-      <button class="nav active" data-view="play" aria-current="page"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5l12 7-12 7z"/></svg><span data-i18n="nav.play">Play</span></button>
-      <button class="nav" data-view="saves"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3.5h12V21l-6-4.2L6 21z"/></svg><span data-i18n="nav.saves">Saved games</span></button>
-      <button class="nav" data-view="storage"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg><span data-i18n="nav.storage">Storage</span></button>
-      <button class="nav" data-view="versions"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5l9 4.5-9 4.5L3 8z"/><path d="M3 12.5l9 4.5 9-4.5"/><path d="M3 16.5l9 4.5 9-4.5"/></svg><span data-i18n="nav.versions">Versions</span></button>
-      <button class="nav" data-view="pc"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12.5" rx="1.5"/><path d="M8.5 20.5h7M12 16.5v4"/></svg><span data-i18n="nav.pc">My PC</span></button>
-      <button class="nav" data-view="perf"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19a9 9 0 1 1 16 0"/><path d="M12 15l4.5-5"/></svg><span data-i18n="nav.perf">Performance</span></button>
-      <button class="nav" data-view="settings"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1"/></svg><span data-i18n="nav.settings">Settings</span></button>
-      <div class="spacer"></div>
-      <div class="ver" id="launcher-version"></div>
-    </nav>
+  <nav class="topnav" aria-label="Primary">
+    <button class="nav active" data-view="play" aria-current="page"><span class="nav-index">01</span><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5l12 7-12 7z"/></svg><span data-i18n="nav.play">Launch Deck</span></button>
+    <button class="nav" data-view="saves"><span class="nav-index">02</span><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3.5h12V21l-6-4.2L6 21z"/></svg><span data-i18n="nav.saves">Save Vault</span></button>
+    <button class="nav" data-view="storage"><span class="nav-index">03</span><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg><span data-i18n="nav.storage">Cache &amp; Data</span></button>
+    <button class="nav" data-view="versions"><span class="nav-index">04</span><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5l9 4.5-9 4.5L3 8zM3 12.5l9 4.5 9-4.5M3 16.5l9 4.5 9-4.5"/></svg><span data-i18n="nav.versions">Build Library</span></button>
+    <button class="nav" data-view="pc"><span class="nav-index">05</span><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12.5" rx="1.5"/><path d="M8.5 20.5h7M12 16.5v4"/></svg><span data-i18n="nav.pc">Rig Check</span></button>
+    <button class="nav" data-view="perf"><span class="nav-index">06</span><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19a9 9 0 1 1 16 0M12 15l4.5-5"/></svg><span data-i18n="nav.perf">Frame Lab</span></button>
+    <button class="nav" data-view="settings"><span class="nav-index">07</span><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1"/></svg><span data-i18n="nav.settings">Tuning</span></button>
+    <div class="topnav-ver" id="launcher-version"></div>
+  </nav>
 
+  <div class="shell">
     <main>
         <div class="panel prep" id="prep" hidden>
           <div class="prep-text" id="prep-text" role="status"></div>
@@ -51,71 +49,88 @@
         <div class="hero">
           <img class="hero-logo" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAQAAAAEACAIAAADTED8xAAAesklEQVR4nO2dCXgTZf7H30kySdOk6UFbrnJXbkSucgmCKKciILCC97W4oK6seO7+vQVXUNhdFVzP9V5cOYRyyk0BlaOcckOhQOmdNlczSeb/pMFkMknT5E3m/n0eHp5kZt6ZafL9ZN6Z9515CVJnQACgVFRC7wAACAkIACgaEABQNCAAoGhAAEDRgACAogEBAEUDAgCKBgQAFA0IACgaEABQNCAAoGhAAAGgJqyNaTrAHSAA3/hSHpr1hqYDnAIC8Aoz39G8BrgGBOCP6H/1wQHeIOCGGH7AyDS5Ygw3+wIEgCMAH+D9osNxgAdAAM6JJ8fgANeAANwSf4LBAU4BATgkUdkFB7gDBOCKxKYWHOAIEIATuMgrOMAFIAASNqkxXesEBxIOCCB8+sEBAQEBhEw/NcfiLTXHAg4IBbQEC5z+wJQFRu7qTkBDwBFAFOmH44BQgACiSP+19UBdiHdAAOFrPkFrAwf4BQQQPv3ggICAAKL47QcHhAIEEEXNBxwQChBAFOkPOx3OB3gABBBL+sPOBQe4BgQQUfrDLgMOcAoIIK70h10SHOAOEEB06Q+7PDjAESCAGNMfthQ4wAUggEjTH7YsOJBwQADxpj/sGsCBxAICiDr9YdcDDiQQEEDs6Q+7NnAgUYAAEkh/2HWCAwkBBJBG+sOuGRyIHxBAMukPu35wIE5AACmlP+xWwIF4AAEklv6w2wIHsAEBpJf+sFsEB/AAASSZ/rDbBQcwAAGkmv6wWwcHYkXpAkg6/WH3ARyICUULIIP0+wAHsFGuALJJvw9wAA+FCiCz9PsABzBQogCyTL8PcCBWFCeAjNPvAxyICWUJIPv0+wAHokdB4wOEpr/9iBv0TVLw1laz45uSxX9E4kDfZUir/8MclaziRHHJwXOKHX9ApeTf/tJjF2iE8P6lDJlOqEkkDtJHz8T+QyrPlih5PDJFCNDQd2ktrY5ntUkd+iARQGi0hn6345X1uFzOWntDc5XggPwFiPAt0m5PbXE55i8njdLGPI5EQFKHvth/QtmRi5FXLnsHZC5Ao99f+Yli7JUb8yYQGi0SmrTRM7HLmi+WNrqMvB2QswDRfHOOSgt27ZlGKKljfyQohJo05E3A23mnzeGyO6PZiowdkK0AUX5nNE1XnrqMvZW0cbORoOjiOA+p/M8T0S8sVwfkKUBM35bl37djHwIMPUcS2iQkHGkj/4S989WDP4LxiWUoQKytXdbp+zwe/M3pOw1GAkGoSeOAO/HK2m3I44a+07ITAK+tt/wq/hbTx89BAqFr1wu7bPnvV/8pZY9LKSsBsHs6mCvjOA/uMoQQqDU9deRj2LttrQ2sR8kOyEeAePr5uCjkqryMLUFyt2GIdwi1xjhwKt4OW/eu0syH+8hkJED8vdyqlr2JvfX0O55FvKNtewN22apV70KfOfkIkJA+npZff8TeAV37Pio9Zqc6bFJvwe2K5/HUndvve0kq/n5iyQuQqB7OHmtV3YVD2FXq5B63IJ7rPzdOx9tV80//9l4ACvkElHk+IG0BEtu/v+qHudinAWl3PId4RNvmeuxd9QoQDKlgByQsQMLvbrEd2Yy9M9pW3VWGNMQXphGP4hX0OCxUyanQ6aRSHZCqAFzc20U7bbZDG7B3KbnnaMQPKnXK4Lvxilb/OB/RdNhZpCIdkKQA3N3ZWL3qHey9Sp/4AuIFXevrkQrzi7MUfBthLqk8B6QnAKf39dad/pmmEd4/TXYHdUoTxD0pwx/C20OqothV1UjPP1JhDkhMAK7vaqfdrtptn+PuHUrudRviGpU6Zej9eEWrlr0RzWKkkhyQkgD8PNOhZuMShEsa97Ugbavu2PUf2/7VUS5JKsYByQjA2xNNnMXHPJQDYaHJyFGnNkVckjLsIbyCzqKDHmsM90CTynBAGgLw+jwf2mPOX4R9JmDoNxFxh0qdctODeDuG0deDVIADEhCA/6dZWXZ8iXBJvZ3DfkHanK7Y9R/7sS0YpUi5OyB2AQR5lpurvMhTU4ZRECGkTs3WZLRE3GC86UG8gvbCdbSzwcefKNkBUQsg4JMMq1fOwy5r6D8ZcQGhMg3HPAGozl8Qz5ZJ+TogXgGEfY6n9Zfl2J1tUsfNQYhAiYZs2QURGpxdcnucZ/fGu/UF8nRApAII/hRbd22Z88pJPAUIQ7omszVKNMahD+DtT822z2i3K/4dIOXogBgFEDz9PqqXR9VsFBbDwLtQYiFU2B3gajfht2zI3gHRCSCS9HufmXV4A3YtyDRmNiISWQsiW3TCq/946mzU5eOJ3JMFsnJAXAKIJ/2+nsOOEzvwyqqSjGR2+wTujHEIZveHmvx3Gur+iY2cHBCRAKJKvw/zqr9jlzXceG/C9oNQmW7GvAHSWvA14gBSLg6IRQARpt/bOfTkLtxKEDKNejxRtSCyeUdao8XYB1d1iasS/+m/SnBAFAKIM/3eXhEup3X3UkwD1Elks04J2Q3vwQRrH8wr8R91oRAHhBdAtOn3UbvhX9hlDbgNt0EQhGnEn/CK2vauRBxDStwBgQUQefq9nSgvHkIezIvophEzEBHvJ0w2uw5hjULgLD7isVYi7iGl7ICQAog//V48bvPG9zHPBFQabU63OLefPPgevK2bV3Bb/5GHA4IJII3012Pd+inmaQCNDMMwW6+uQRCmW2bibdpxbBPiEVKaDggjgITS7+0cWnrWYzPjlTUOeQCp1Nib1jTNRRqc8QccRzbSdTbEL6QEHRBAAGmlvx66ZjVug4BKpW3dE3vDhkHT8QrWxNf9UzkO8C2ABNPvxfbzUuyyxhGPYZYkCOMts/CKOs/+ggSClJQDvAog0fR7O4eaS6iyIrx7EZMHYA6prclqT5DJGFu0bP+cdlNIOEjpOMCfANJNv4+aH/E7h5JtcYaySx44DW9zls0J6/4pewd4EkDq6feeVhauwS6bMvJJrPoP1kDcLgd16RgSAaQUHOBDABmk39seYDc7z/6KV1bfe3ysQ2prstqpknD+8Jq1CxEdx6B/CnOAcwHkkX4fNavnYT8uRdthQEzb0udNxduQrQD/kRYKdIBbAeSUfm/n0OPbscsaR8UypDZBGEc+hbEVT22Zq+ICEhmkiB3gUACZpd/bHEA57AdW4ZVN6n4rQUbbpKVp0gaz/rNqLhIlpFgd4EoA+aXfh2X9Quyy2o43RrmkPm8K3ibs+5YjsUKK0gFOBJBr+r0NTOf3IbcHr3OOacwz0W2E8NaXYl+/6/JxT205EjGk+BxIvAAyTr8Xj9uy7WO8rnHkdYOjGVJbndmaSDJhrD+elgrFOpBgAWSe/nqs29iDzEWPrnPjQ2rr+2I+WM5xdCOSAqSYHEikAEpIv7ehqeSExxG059FjHNvoo3MJ46i/YKy57sR2us6KJAIpGgcSJoBC0u+Fpi3r38E7DdC26UMkRRpSW52Ro9KnYqzZkv8WkhSkOBxIjAAKSn899t3f4p0G0AjpukUaUlvfdzLeap2ndyOpQYrAgQQIoLT0ezuHVhV7zCV4ZVPGRRpGyTAap/5j3/21sN0/petAvAIoMP0+ale9gXcI0DTvqkoOP6S2Oj1HpU/HWKd18/tIspCCOhCXAIpNv/eSy4EfscvqeoT/gpP6TMJZnctJFR9BUoYUzgF8AZScfm97gLXSdQkzdsZxz4efPuppjLVZNv1TPN0/JecApgAKT7+PmtVv4p2wqrM6qIyZrLWp01oQxiYYa7PtxB/YWFQI4gCOAJB+H85jmzCvBNFI15M9pHZS74kY6/FYq9zlRUgukLw7ELMAkH4/tNNW9xvms3dSxrJrQYaRWPWf1XPrVZAPJL8OxCYApJ+Fdd38mD7AwOeenqMyNfO/Vac2V5myMdbj2PcDkh0kjw7EIACkPxTn2Z9xK0EoqfcE/3p0vSZgrIG6espTW4rkCMmXA9EKAOkPj5uy7/oCzwDDmOeC6j+xr8G6mr+nf8rVgagEgPRHwLblg2i/E9ZHb8xSp3uH1FalNlOlBqpD0VN3dD2SNST3DkQlQPRblesVzwi4Lh9DLgde2aS+U73/9xyPUdZ5uoB21CK5Q8bhQDRLJvQIkDtEaen3QnusP/0Tr2jyyDmIIAyj5mCUta6VWPdP/h1I2BEgGkL3SRHpr8e+6wu8R5gQ+tTk4Y8TqS0wylKnC5BiIEOyFFNdiKf7AUJNRcrAXVHksVTglTVOmodRyrF3Ke1yIsVAhWSJ1/sBoj/iKNUB2roGJ8fY2Dbjj1wmOaiQenWU6ef9HEDBDtQd4LFByuNyFR9CyoDCTb8wV4EU64D3kWwlp7C7BsX0z7b5feRxIwVAxZH+RB4BwIFosK7B7Bwa6z97wadIAVDcpz+2k2A4DkTGeYyPZimP3ewuO4vkDsVL+mO+CgQORIB21PJwadLmvfwvq+6fAqYf5zIoOBAB27q3uK4A1e37Hskaisf0Y7YDgAMN4TxTwGn+vQ0ONZhPo5AEFL/px28IAwfC43Jy+gttXfM6ki8U7+mPqyUYHAiLfQuHTVTOw/jjlIkcSoj0x9sVAhwIxVV8ELldXFSAXOd+oR01SI5QAqU/AX2BwAE2Hrd9K+YdApGxrRPp6C/STX9iOsOBAywcuz/l4gyYOrUDyQ5K0PQnrDcoOMDEXXqGttckNv7OwhW0qw7JC0ro9HN7P4CC+wvR9vV/T+wa7ZvwxyYTJ5QI0p/gATLAAT91+5cm8INFHo+ruBDJCEoc6U/8EEnggA+P+Yq76mKiakD2HYvl1P2TEk36ORkkDxzwYV/zeqJOAOoKPkFygRJT+rkaJhUc8DZaHclPzKfpqHGXnUKygBJZ+jkcKBscoO1m14V98X+Sto3zvffASx9KfOnnUABwwFsLWp+Apivnvu+Q9KFEmX5uBQAHXKe24T0uxf+vfjCyK0jiUGJNP+cCKNwBmnJQ8Z0J2NdKvvsnJeL08yGAwh1wbH43nuJx+iM4lLjT7x2XnNQZEC/AE3aVBiX69PN0BPCh5OOAAqGkkH5eBQAHlAMlkfTzLQA4oAQo6aRfAAHAAXlDSSr9wggADsgVSmrpF0wAcEB+UBJMv5ACgANygpJm+gUWAByQB5Rk0y+8AOCA1KGknH5RCAAOSBdK4ukXiwDggBShpJ9+EQkADkgLShbpF5cA4IBUoOSSftEJAA6IH0pG6RejAOCAmKHklX6RCgAOiBNKdukXrwDggNig5Jh+UQsADogHSqbpF7sA4IAYoOSbfl7vCY6HsJ+4VkP072DqlmNolqY1JqntTk+l1XWs2HpgyaTS+04wl2TdXemnRbsufYdPvq7noNSMpmoNaamuuHCqsHBn/tFfNka5Y2069eo5+Lbc7v1NGU11eoO1tvrS2aMHC/IP7lztdrsil41/637Uas2T85c3b9OZOXH5R6/sXvd1Q0Ue/tsnnXoNZU7Z8N2in75/P6dDjyffXoZwKa1xzlt5QSrpl4wAoQ50yzFMHZBl0mtCl3S56U1LF61v+zbdsAMEobrt/udvvO1+gghzDDx79Jev332qtroswv6Y0rPuePilHgNHh51bUnTiq3eeLL0UfkTr+LceSqvc62fNW6pSqf1T6uzWd54aW11+OXThPsMm/uGJt1k7/I9nJrjdrgQKIP70S6AK5If5afbPNT08rHnY9COENGpi1LTZd9d9QDR8HJ/6+Lwhtz8YNn8Iofbd8ma89pXBlNHQzqRnt5w5d2lD6UcINWvTacZrX6VntQw7N86th+Xi6UMF+V8wp+j0hjsfC/NYIWNa5u0P/pU5haY93y9+sdFDVkxIIv1SEsD/mbbJTJrSP4tgpjscfYZNHFsc9DX7Heh78519hk2KXDy7Zfuw6UEI6Q2mGa9+lZGdE3kNKWlZk//0Zuj0OLcegXXfLqwsLWZO6dRraJ9hE1mLTXz0lWRjKnPKztX/uXjqEFJe+qVUBfIz68PDbTKT/G9PXLGt2FteXku1bqK7My+rRbrOP8vtoRc+NfrStKCvNmlR+guLt5oysv1TDu9Zn/+ft+y22rwRU8be+wzzh/m9F6ZcOMkemWLSjNcHjLzL/9ZmMa/67M2jP28kdfp+IyaPmjabYNj5z2cnFp854n+r1pBxbj0y1/Uc/OhLnzOn2CzmBU+OspgrfG97DBh17zPvMReoLC1+96mxzjp75LPeXm2N9w1pxpw++8vTUk+/xI4A9SedvZnpLzU7P9p8paTa6XLTZ0sd/1p/qbyW8s9Vq4jBT3zPqv13fv0KM3/lV85/s3B2ZWmx3WLetvLjPRuCnkQ7cNR01g6YMrLzRkzxv6VpzydvPLRv63KH3VJbXbb5h8W/bgoaKJtVTeqWd0s8W2+UUwcL9m1dzpySbEyd8MjLvtd6Y+rER19hFflhyd8aTX/0OyCt9EtPgE69hjDf7j5d4/YEznUdlGdN4bWfOh892xg9k9YxHeiR4WAusG/rcrcr4Mye9d8y53btezPztBIh1PumCSp1YMrh3etZlYfCnfl2i/lK0fHj+7fu2fBdSVHQ9aju/UfGs/VoWPXZm/7fex/XDxrj2+74B/9qTMtkztq7ZdmpgwWKTb/3jBFJipbtujHfXqxgD5x4tNjqoZHq9zpIslbVLivpdP1z5nzfbgeTk7n82aO/MN9eKTput5j1v1eR9cbU5m06XTp3zL9A597DgjYXcsny9OFdL9/ft6H9b981L56tR4PNYv7x0zemzw4aVG/Co69oSC3rfMBSXb7687lKTr/0jgCG1KBrI7Y69shZThdttgVdzfCdFfietZhCelK1QUXKrpxnrYE1pXm7Lv7XKrW6VW4P5lxm/b5RjGmZzPpPrFuPnsKdq3/bu4U5xZSeNe0p9mN6V3zyms1iVnL6pXcEYFUJyK2z0A3s8UMpt4f5tlma9tr0CWvbLBuG+v7XP8tDI2twbQEhVFsVdAG+SbPW/tcZ2a1IbeAMxONxV5RcaNa649DxD+f2GJiSlmmzVBefOXpg+8qDBfl0yLAuTZoGVuUrHtPWY2L5Ry+375an0weucDBPzeuPXT8d2rVW4emX3hHA/vsvlo/UjKahn75BFyRJuiEguXH0P5iz6twq59O1rOJ19qA0pKY3DawqqwVzlsVcmXfr1D8vWNl3+KS0zOZqDZmSltWlz7DpsxfOmruU9WPvXVWTwKp8DVWhkkTYekxUl19Z+/WChuY6bLXLP7p2Zqzk9EtPgKvFZ5hv23Xpy/oOskwkSwCdJvA36rVBf2+dhwhNgNMRuCTiq4j7X7MapwwpaZP++JpaHeYo2rrjDaEO6A1BV9+dDltowQhbj5Xd674uOrE/7Kz8L96uqSyF9EtPgNOHdzHf9r/1Lt9lDb8Dt/ZgN6DqyMChn1QH/b3+C0hMBzzBI/KSukCdR6cPuqKq1pARdjU9q+X02YuYFQ9SG2ij8G7IHWbo3whbjxWapr//4EXmVSYfZ4/9+stP3nogpezffkkKcHz/1qqyS/63ySlpj736VYfuAzSkNnvXI1MHZPdrn8IqolEHIqgK/nMZV1ADafB4gk4hmD/wzAugfqpKL3365iMv3tV97oyhO1YHNUK179qvW/9bGcU1EbLe6NYx0OkNBOtvrj9wqdSaONMvGyQmgMftXvPlfOaU7JwOM179cu53R19YvHXgdabQInVUIObB6UKqmiLmW18mVMGJYfaQcTnZV12dDtuHL99zfP82F1VXXX5l1Wdv7lr7JXOBQaPvYex80OWp0GhG3nqsqDXklJnzQlsSmra6bvg7gQ6bSMHpl54ACKGDBfmsH1oWzKax+gujgdS7gmepDM1Cx6Fh/U5TdY4ItfZ921awut9s+t9img5ssW3nPhryWs3HRQX5E7aRK8LWY2XE5JnNWncMP6ulpXnyNbWUnH5JCuBr7Nzw3aKwv45FJ/ZvW76EOcVBBeJodwbXsDVE6FhMZO8HmW/t1hr/6zqHlbW588fZQ2HXVpeVXQ5cy9eQ2oym17rN2a1BV5y0On3o/uuSkhvaekw0a9Np+KTHGpqrJtC0DtUqQunpl6oACKGfvn9/4exxu9Z+VVFSRDkddmvNud/2/m/xXz/46zRN8LlmWU3gLLDGHiRAEun981kOJKmDjhI1lVf9r6srSli7Ya2pCt03ZpH6E5V03wtWF39dcpjbdFgTWauKEpVKPXXWPHXEU45WRurmk08pPP3SawhjUnrp7IqPXw2dnt2yA/Pt5epAxaPSEnRJRK0iknVqW53b54DvHIDVVFxeEjhPKCs+43a7mMFitos1VNd3u651vqi8GlRZUqs1ycZUf1usj9SMpg1tPXqGjn8op0NQi3XZ5XP5lt4PdAzSdeTdzxauusDsPhgBzd6/oyHsNkcZINUjQEMQBJHTPqi/0KXKgABVVpfdGXQinJVy7VKmzwECocykoPheZnTFcbtdZcENEVkt2obuQ3JKWtijRHX5ZVaVJrNFO9bOs5p+mVuPkszmbUfe9WfmFJqm/1vV92BF0v7yoEoXqSb+MDC7sRsr5HPFUw4CpGe1HHffc9NnL5z5xrcvLNn6wPNLQlugmB0eK0qKLlcF9X47XxZ0WpnbNJAJasLa1j/0Y1aBbC5VSdFJ5vK/7d/KfNstL3CV04eG1DXNyfW/tVvMVaWB67aslqn23YL6xjVv2zkpOXAZ12Yxs7beKARBTJ4513/a7WN3qeFMjbc/yPLzJqsr6BvPbaof2DFVsemXngAUVXfTHY/ccONtbbv0Tc9qmXv9oJS0LP9clUo9atps5vL7t//I+v6OFAedyPbPNakYbVX9/hh0EfNola7uL0FVlMIdq5lv23Tq1WvoeOaUfiMmk4yz21OHdjEvCh3buzlo4ZsnM9sW+t96V5BsezeFbSuIwIBR09t37cecYnaqVxVduzpsoVSrPniaVeT23k1SkzXKTL/0BLBUlzNvktLq9Pc/v7hV7vUaUtesdcf7n1uc22Ogf661prJgzResb/HA+VrmdaEsE3n34Ox0g0avVQ3rmjYo+OewoMTbmYzZZlTf0X8bc5mps9666Y5Hko2peoNp0Jh7xwffbrtj9WfMtwd35jsYvX2yWrT7wxPz07Na6g2mobc/NGDkNObCu9d9E9OHk5bZYuw9z7Am/u+syeG+Zji5wPhz+ozjl4Mu5iaRqin9Az8iikq/JG+J7DFw9L1z/hXNkt8snF24M/CD7b/iMbxr2vg+QfeFhOVgRdLnJ9NDnyuRkZ3z9KI1zJ/5hti/feV3/5jDmnjTHY+Mu++5Rsse3rP+y/mPo1gIfdLJgQr9FyevnZD4r3imGzTPj2+tZXSRQgh9ufPq/nO1EdJ/w423se4xePbO65D0kdgRoP4mrHWH96xvdLHVn89jpp/5jW79rfrXM+xOoCxKzc4Vc3oyp/iPA5WlxZ/Ne4xyNtJEdeFk4bIl/xc6ffuPn+7b2shzR0ovnV324UsoFvoMm8RKv82lWnbuWuWHeb2/yupaU1jJKj6pXyazE6ESfvulKgBC6NtFf9m/bUVDc82VV7+YP2v7qk9DZ/m+V5pG3+6++tORKk9Ib2QfZ67a39t4qfrmr0PbiX0vTh/e9eFL91y9eCpscZqm925Z9uHL9zLvtWXM9Sx974Uty5aE7Qzn66z24Uv3WGvYGY1A/ZNOXmRNXHHeZKG8329oa9f249VF5UECG3TqSXmZSku/JKtAftp27pM3YkrbLn1SM5oSKlVtVXnJxVNHf95QWJAftqexH38amqZqB+SaOrVITjdoNCqixu66UFF34Lzl0IVANZ1cMSa035jvhVqtuX7w2J6DxjZv2zklLcvXHej04T37tvwQzX2M2Tkd8kZM6XjDkLTM5hpSW1tVfvH0ocKC1Uf2bIj1o7jvmfe7Dwi62/iEWbfkmLdjbENtvc3TtE+Pa6X23zxaz8dbrpx8L+gwIvsqkIQFiIdY+/025IDYgB7OiqgCxU9MR/nQ/kKsnIkESD8GChVAfg5A+vFQrgBycgDSj42iBZCHA5D+eFC6AFJ3ANIfJyCAhB2A9McPCCBVByD9CQEEkKQDkP5EAQJIzwFIfwIBASTmAKQ/sYAAUnIA0p9wQADJOADp5wIQQBoOQPo5AgSQgAOQfu4AAcTuAKSfU0AAUTsA6ecaEEC8DkD6eQAEEKkDkH5+AAHE6ACknzdAANE5AOnnExBAXA5A+nkGBBCRA5B+/gEBxOIApF8QQABROADpFwoQQHgHIP0CotAnw4nqOXNBcxU5WrWAwBFA+ONAYD2Qft4BAcTiAKRfEEAAUTgA6RcKOAdIMHg1eKj3CwUcAQQ+DkD6hQWOAJzA0QjscM0n4cARAEklqZB+LgABuCKxeYX0cwQIwCGJSi2knztAAG6JP7uQfk4BATgnngRD+rkGBOADvBxD+nkABOCJWNMM6ecHEIA/os80pJ83QABeiSbZkH4+AQH4JnK+If08A10hRNFjAnIvFCAAoGigCgQoGhAAUDQgAKBoQABA0YAAgKIBAQBFAwIAigYEABQNCAAoGhAAQErm/wE3wTOJyHeYngAAAABJRU5ErkJggg==" alt="" width="96" height="96">
           <div class="hero-copy">
-            <p class="tag">BY WILES · <span data-i18n="hero.sub">Experimental AMD port</span></p>
-            <h1>VIctory 9060 XT</h1>
+            <p class="tag">BY WILES · <span data-i18n="hero.sub">Fitted for RX 9060 XT 16 GB · Ryzen 5 7600X</span></p>
+            <h1 data-i18n="deck.title">Launch Deck</h1>
+            <p class="hero-note" data-i18n="deck.ready">Your 9060 XT preset is locked in. Pick a build and go.</p>
+          </div>
+          <div class="deck-status" aria-label="Active 9060 XT preset">
+            <div class="readout"><span>Frame generation</span><b>OFF</b></div>
+            <div class="readout"><span>Frame cap</span><b>240 FPS</b></div>
+            <div class="readout"><span>VRAM target</span><b>88%</b></div>
+            <div class="readout"><span>DirectStorage</span><b>12 · 6144</b></div>
           </div>
         </div>
 
         <div class="update" id="launcher-update" role="status" hidden></div>
         <div class="update" id="new-version" role="status" hidden></div>
 
-        <div class="panel console">
-          <div class="play-panel">
-            <div class="field">
-              <label for="play-version" data-i18n="play.version">Version</label>
-              <select id="play-version"></select>
+        <div class="panel console launch-deck">
+          <div class="launch-grid">
+            <div class="launch-controls">
+              <div class="field">
+                <label for="play-version" data-i18n="play.version">Build</label>
+                <select id="play-version"></select>
+              </div>
+              <div class="field">
+                <label for="play-picture" data-i18n="play.picture">Render preset</label>
+                <select id="play-picture">
+                  <option value="" data-i18n="pic.game" hidden>As the in-game menu says (F10)</option>
+                  <option value="series-s-fsr" data-i18n="pic.fsr">Series S + AMD FSR · recommended</option>
+                  <option value="1080p-to-1440p" data-i18n="pic.1440">1440p (1080p scene)</option>
+                  <option value="native-1440p" data-i18n="pic.native">Native 1440p</option>
+                  <option value="1080p-fsr" data-i18n="pic.1080fsr">1440p (1080p scene) + AMD FSR (+FG)</option>
+                  <option value="series-s" data-i18n="pic.s">Series S without FSR</option>
+                  <option value="series-x" data-i18n="pic.x">Series X (game default)</option>
+                </select>
+              </div>
+              <div class="field" id="play-quality-field">
+                <label for="play-quality" data-i18n="play.quality">Upscale quality</label>
+                <select id="play-quality">
+                  <option value="" data-i18n="pic.game" hidden>As the in-game menu says (F10)</option>
+                  <option value="performance" data-i18n="q.perf">Performance (AMD FSR)</option>
+                  <option value="quality" data-i18n="q.native">Quality (native, fewer FPS)</option>
+                </select>
+              </div>
+              <div class="field" id="play-amd-profile-field" hidden>
+                <label for="play-amd-profile" data-i18n="play.amdProfile">AMD profile</label>
+                <select id="play-amd-profile" aria-describedby="play-amd-profile-note">
+                  <option value="" data-i18n="play.amdDefault">Standard</option>
+                  <option value="nitidez" data-i18n="play.amdNitidez">Nitidez</option>
+                </select>
+                <small id="play-amd-profile-note" data-i18n="play.amdProfileNote">Sharper textures with convolution reverb disabled.</small>
+              </div>
+              <div class="field" id="play-vehicle-camera-field" hidden>
+                <label for="play-vehicle-camera" data-i18n="play.vehicleCamera">Vehicle camera auto-center</label>
+                <select id="play-vehicle-camera">
+                  <option value="" data-i18n="play.cameraGame">Use the F1 setting</option>
+                  <option value="auto" data-i18n="play.cameraAuto">Automatic</option>
+                  <option value="on" data-i18n="play.cameraOn">On</option>
+                  <option value="off" data-i18n="play.cameraOff">Off</option>
+                </select>
+              </div>
             </div>
-            <div class="field">
-              <label for="play-picture" data-i18n="play.picture">Picture</label>
-              <select id="play-picture">
-                <option value="" data-i18n="pic.game" hidden>As the in-game menu says (F10)</option>
-                <option value="series-s-fsr" data-i18n="pic.fsr">Series S + AMD FSR · recommended</option>
-                <option value="1080p-to-1440p" data-i18n="pic.1440">1440p (1080p scene)</option>
-                <option value="native-1440p" data-i18n="pic.native">Native 1440p</option>
-                <option value="1080p-fsr" data-i18n="pic.1080fsr">1440p (1080p scene) + AMD FSR (+FG)</option>
-                <option value="series-s" data-i18n="pic.s">Series S without FSR</option>
-                <option value="series-x" data-i18n="pic.x">Series X (game default)</option>
-              </select>
+            <div class="launch-action">
+              <button id="btn-play" class="play" data-i18n="play.button">LAUNCH</button>
+              <label class="switch" id="play-hdr-switch"><input type="checkbox" id="play-hdr"><span></span><b data-i18n="s.hdr">HDR (automatic when Windows is in HDR)</b></label>
+              <label class="switch" id="play-rt-switch"><input type="checkbox" id="play-rt"><span></span><b data-i18n="s.rt">Ray tracing</b></label>
+              <p class="launch-hint">Preset locked · FG off · 240 cap · VRAM 88%</p>
             </div>
-            <div class="field" id="play-quality-field">
-              <label for="play-quality" data-i18n="play.quality">Image quality</label>
-              <select id="play-quality">
-                <option value="" data-i18n="pic.game" hidden>As the in-game menu says (F10)</option>
-                <option value="performance" data-i18n="q.perf">Performance (AMD FSR)</option>
-                <option value="quality" data-i18n="q.native">Quality (native, fewer FPS)</option>
-              </select>
-            </div>
-            <label class="switch" id="play-hdr-switch"><input type="checkbox" id="play-hdr"><span></span><b data-i18n="s.hdr">HDR (automatic when Windows is in HDR)</b></label>
-            <div class="field" id="play-amd-profile-field" hidden>
-              <label for="play-amd-profile" data-i18n="play.amdProfile">AMD profile</label>
-              <select id="play-amd-profile" aria-describedby="play-amd-profile-note">
-                <option value="" data-i18n="play.amdDefault">Standard</option>
-                <option value="nitidez" data-i18n="play.amdNitidez">Nitidez</option>
-              </select>
-              <small id="play-amd-profile-note" data-i18n="play.amdProfileNote">Sharper textures with convolution reverb disabled.</small>
-            </div>
-            <div class="field" id="play-vehicle-camera-field" hidden>
-              <label for="play-vehicle-camera" data-i18n="play.vehicleCamera">Vehicle camera auto-center</label>
-              <select id="play-vehicle-camera">
-                <option value="" data-i18n="play.cameraGame">Use the F1 setting</option>
-                <option value="auto" data-i18n="play.cameraAuto">Automatic</option>
-                <option value="on" data-i18n="play.cameraOn">On</option>
-                <option value="off" data-i18n="play.cameraOff">Off</option>
-              </select>
-            </div>
-            <label class="switch" id="play-rt-switch"><input type="checkbox" id="play-rt"><span></span><b data-i18n="s.rt">Ray tracing</b></label>
-            <button id="btn-play" class="play" data-i18n="play.button">PLAY</button>
           </div>
           <p class="gpu-warn" id="gpu-warn" role="status" hidden></p>
           <div class="checks" id="checks"></div>
         </div>
-        <p class="muted small own-note">9060 XT profile — applied at every start (PLAY and PREPARE alike, hardcoded in the launcher): frame generation off · 240 fps cap · Anti-Lag 2 cap off · VSync off · DirectStorage 12 workers / 6144 MB prefetch · kept mips 2048 MB · VRAM target 88%.</p>
+        <div class="preset-strip" aria-label="9060 XT factory preset">
+          <div class="preset-tile"><span>Frame generation</span><b>Off</b></div>
+          <div class="preset-tile"><span>Cap · VSync · Anti-Lag cap</span><b>240 · off · off</b></div>
+          <div class="preset-tile"><span>DirectStorage workers · prefetch</span><b>12 · 6144 MB</b></div>
+          <div class="preset-tile"><span>Kept mips · VRAM target</span><b>2048 MB · 88%</b></div>
+        </div>
         <p class="muted small own-note" id="own-note" hidden></p>
 
         <div class="profile-panel">
           <p class="muted small" id="profile-own" data-i18n="profile.own" hidden>In this version profiles change nothing: everything is chosen in the game's own menu (F1).</p>
           <div class="field" id="profile-field">
-            <label for="profile" data-i18n="profile.label">Profile</label>
+            <label for="profile" data-i18n="profile.label">Preset</label>
             <select id="profile"></select>
           </div>
           <button class="ghost" id="profile-apply" data-i18n="profile.apply">Apply</button>
@@ -134,7 +149,7 @@
       <!-- SAVES -->
       <section class="view" id="view-saves">
         <div class="view-head">
-          <h2 data-i18n="saves.title">Saved games</h2>
+          <h2 data-i18n="saves.title">Save Vault</h2>
           <button class="ghost" id="saves-over" data-i18n="saves.over">Start from zero</button>
         </div>
         <p class="muted small" data-i18n="saves.note">Close the game before changing anything. Every change first keeps an automatic copy of everything (the last 10 stay); your own named copies are never removed on their own.</p>
@@ -154,7 +169,7 @@
       <!-- STORAGE -->
       <section class="view" id="view-storage">
         <div class="view-head">
-          <h2 data-i18n="st.title">Storage</h2>
+          <h2 data-i18n="st.title">Cache &amp; Data</h2>
           <button class="ghost" id="st-measure" data-i18n="st.measure">Measure again</button>
         </div>
         <p class="muted small" data-i18n="st.note">Everything is on your PC, in %LOCALAPPDATA%\VIctoryBogdy. Sizes are measured in the background.</p>
@@ -180,7 +195,7 @@
       <!-- VERSIONS -->
       <section class="view" id="view-versions">
         <div class="view-head">
-          <h2 data-i18n="versions.title">Versions</h2>
+          <h2 data-i18n="versions.title">Build Library</h2>
           <div class="tabs">
             <button class="tab active" data-filter="all" data-i18n="versions.all">All</button>
             <button class="tab" data-filter="release" data-i18n="versions.releases">Releases</button>
@@ -195,7 +210,7 @@
       <!-- MY PC -->
       <section class="view" id="view-pc">
         <div class="view-head">
-          <h2 data-i18n="pc.title">Analyse my PC</h2>
+          <h2 data-i18n="pc.title">Rig check</h2>
           <button class="ghost" id="btn-analyse" data-i18n="pc.analyse">Analyse</button>
         </div>
         <p class="muted small" data-i18n="pc.note">Read with Windows' own tools (DXGI, D3D12, registry). Nothing leaves your PC.</p>
@@ -221,7 +236,7 @@
       <!-- PERFORMANCE -->
       <section class="view" id="view-perf">
         <div class="view-head">
-          <h2 data-i18n="perf.title">Performance</h2>
+          <h2 data-i18n="perf.title">Frame Lab</h2>
           <button class="ghost" id="btn-last-run2" data-i18n="last.button">Last session: FPS</button>
           <button class="ghost" id="btn-report-view" data-i18n="perf.view">View report</button>
           <button class="ghost" id="btn-report-copy" data-i18n="perf.copy">Copy</button>
@@ -238,7 +253,7 @@
 
       <!-- SETTINGS -->
       <section class="view" id="view-settings">
-        <div class="view-head"><h2 data-i18n="settings.title">Settings</h2></div>
+        <div class="view-head"><h2 data-i18n="settings.title">Tuning</h2></div>
         <div class="settings-grid columns">
           <div class="panel">
             <h3 data-i18n="settings.folders">Folders</h3>
@@ -288,7 +303,7 @@
                 <input type="number" id="mem-stream" min="0" max="16000" step="250" inputmode="numeric"></div>
               <div class="field"><label data-i18n="mem.inflate">RAM for decompressed streaming data (MB; 0 = automatic by your RAM)</label>
                 <input type="number" id="mem-inflate" min="0" max="2048" step="128" inputmode="numeric"></div>
-              <p class="muted small" data-i18n="mem.note">Applied when you press PLAY on V2.2 and later. Out-of-range values are not saved.</p>
+              <p class="muted small" data-i18n="mem.note">Locked by the 9060 XT preset on V2.2 and later; these boxes are kept for older builds. Out-of-range values are not saved.</p>
               <button class="ghost" id="mem-reset" data-i18n="mem.reset">Reset memory</button>
             </div>
             <label class="switch" id="rt-switch" style="margin-top:14px"><input type="checkbox" id="ray-tracing"><span></span><b data-i18n="s.rt">Ray tracing</b></label>

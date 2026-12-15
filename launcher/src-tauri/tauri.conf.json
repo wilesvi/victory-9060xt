@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "VIctory 9060 XT Launcher",
-  "version": "1.6.0",
-  "identifier": "com.bybogdy.victory.launcher",
+  "productName": "VIctory 9060 XT Control Deck",
+  "version": "2.0.0",
+  "identifier": "com.wiles.victory9060xt.deck",
   "build": {
     "frontendDist": "../ui"
   },
@@ -10,9 +10,9 @@
     "withGlobalTauri": true,
     "windows": [
       {
-        "title": "VIctory 9060 XT — by wiles",
-        "width": 1280,
-        "height": 760,
+        "title": "VIctory 9060 XT Control Deck — by wiles",
+        "width": 1320,
+        "height": 780,
         "minWidth": 1040,
         "minHeight": 640,
         "decorations": false,

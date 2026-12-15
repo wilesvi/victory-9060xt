@@ -7,20 +7,20 @@ const $$ = (s) => [...document.querySelectorAll(s)];
 
 const STRINGS = {
   en: {
-    'nav.play': 'Play', 'nav.versions': 'Versions', 'nav.settings': 'Settings', 'nav.news': 'News',
-    'hero.sub': 'Experimental AMD port', 'play.version': 'Version', 'play.picture': 'Picture', 'play.button': 'PLAY',
+    'nav.play': 'Launch Deck', 'nav.versions': 'Build Library', 'nav.settings': 'Tuning', 'nav.news': 'News',
+    'hero.sub': 'Fitted for RX 9060 XT 16 GB · Ryzen 5 7600X', 'deck.title': 'Launch Deck', 'deck.ready': 'Your 9060 XT preset is locked in. Pick a build and go.', 'play.version': 'Build', 'play.picture': 'Render preset', 'play.button': 'LAUNCH',
     'pic.game': 'As the in-game menu says (F10)', 'pic.1440': '1440p (1080p scene)', 'pic.native': 'Native 1440p', 'pic.fsr': 'Series S + AMD FSR · recommended',
     'pic.s': 'Series S without FSR', 'pic.x': 'Series X (game default)', 'pic.1080fsr': '1440p (1080p scene) + AMD FSR (+FG)',
-    's.hdr': 'HDR (automatic when Windows is in HDR)', 'play.quality': 'Image quality', 'q.perf': 'Performance (AMD FSR)', 'q.native': 'Quality (native, fewer FPS)', 'q.native22': 'Quality (FSR Quality, 1/1.5)',
+    's.hdr': 'HDR (automatic when Windows is in HDR)', 'play.quality': 'Upscale quality', 'q.perf': 'Performance (AMD FSR)', 'q.native': 'Quality (native, fewer FPS)', 'q.native22': 'Quality (FSR Quality, 1/1.5)',
     'play.amdProfile': 'AMD profile', 'play.amdDefault': 'Standard', 'play.amdNitidez': 'Nitidez',
     'play.amdProfileNote': 'Sharper textures with convolution reverb disabled.',
     'play.vehicleCamera': 'Vehicle camera auto-center', 'play.cameraGame': 'Use the F1 setting', 'play.cameraAuto': 'Automatic', 'play.cameraOn': 'On', 'play.cameraOff': 'Off',
     's.rt': 'Ray tracing', 'play.fg': 'Frame generation', 'fg.fsr': 'AMD FSR 2X', 'fg.xess': 'XeSS', 'fg.off': 'Off', 'settings.rtnote': 'Better light, shadows and reflections; costs about 5 FPS. The first time it prepares its shaders.',
     'settings.rtwins': 'Ray tracing is on: the test mode is not used.', 'settings.rtmissing': 'The chosen version has no ray tracing switch the launcher could turn on.',
     rtPreparing: 'Ray tracing: its shaders are prepared first (this can take a few minutes), then the game starts.',
-    'versions.title': 'Versions', 'versions.all': 'All', 'versions.releases': 'Releases', 'versions.betas': 'Betas',
+    'versions.title': 'Build Library', 'versions.all': 'All', 'versions.releases': 'Releases', 'versions.betas': 'Betas',
     'versions.installed': 'Installed', 'versions.refresh': 'Refresh', loading: 'Loading…',
-    'settings.title': 'Settings', 'settings.folders': 'Folders', 'settings.game': 'Game folder (holding game_scarlett_master.exe)',
+    'settings.title': 'Tuning', 'settings.folders': 'Folders', 'settings.game': 'Game folder (holding game_scarlett_master.exe)',
     'settings.tables': 'BCPack texture tables (yours, not included)', pick: 'Choose…', findTables: 'Find',
     'tables.copied': 'BCPack tables found and put in place: ', 'tables.ok': 'BCPack tables are fine.', 'tables.invalid': 'That file is not a valid BCPack table file (size or content). Choose your bcpack-tables.bin.', 'tables.missing': 'Your BCPack tables were not found. They do not come with the project (they cannot be redistributed): you need your own bcpack-tables.bin. Leave it in Downloads, Desktop, Documents or the game folder and press Find, or pick it with Choose….',
     'open.game': 'Open game', 'open.versions': 'Open versions', 'open.logs': 'Open logs',
@@ -28,7 +28,7 @@ const STRINGS = {
     'q.performance': 'Performance', 'settings.fg': 'Frame generation (FSR picture). Below 30 real FPS fast things can look double: set it to Off', off: 'Off',
     'settings.aniso': 'Texture filtering', 'aniso.game': "The game's own", 'aniso.16': '16x anisotropic',
     'settings.room': 'Room for textures (% of VRAM)', 'settings.reserve': 'VRAM reserve (MiB)',
-    'mem.title': 'Memory (VRAM and RAM)', 'mem.auto': 'Automatic VRAM (the game decides; recommended)', 'mem.vram': 'VRAM target (% of the card memory the game may use)', 'mem.risk': 'Above 88 % the card can run out of memory: risk of a game or graphics hang (black screen, driver reset). Use at your own risk.', 'mem.kept': 'Kept fine textures (MB; 0 = automatic, 1024)', 'mem.stream': 'Streaming budget (MB; 0 = the game’s own, can only lower it)', 'mem.inflate': 'RAM for decompressed streaming data (MB; 0 = automatic by your RAM)', 'mem.note': 'Applied when you press PLAY on V2.2 and later. Out-of-range values are not saved.', 'mem.reset': 'Reset memory', 'mem.card': 'Card: {mb} MB of VRAM. If you set it by hand, recommended: {pct} %.', 'mem.cardunknown': 'The card’s VRAM could not be read. Recommended: {pct} %.', 'mem.range': 'Out of range: {min}-{max} MB, or 0 for automatic.',
+    'mem.title': 'Memory (VRAM and RAM)', 'mem.auto': 'Automatic VRAM (the game decides; recommended)', 'mem.vram': 'VRAM target (% of the card memory the game may use)', 'mem.risk': 'Above 88 % the card can run out of memory: risk of a game or graphics hang (black screen, driver reset). Use at your own risk.', 'mem.kept': 'Kept fine textures (MB; 0 = automatic, 1024)', 'mem.stream': 'Streaming budget (MB; 0 = the game’s own, can only lower it)', 'mem.inflate': 'RAM for decompressed streaming data (MB; 0 = automatic by your RAM)', 'mem.note': 'Locked by the 9060 XT preset on V2.2 and later; these boxes are kept for older builds. Out-of-range values are not saved.', 'mem.reset': 'Reset memory', 'mem.card': 'Card: {mb} MB of VRAM. If you set it by hand, recommended: {pct} %.', 'mem.cardunknown': 'The card’s VRAM could not be read. Recommended: {pct} %.', 'mem.range': 'Out of range: {min}-{max} MB, or 0 for automatic.',
     'settings.game.h': 'Game', 's.fps': 'FPS at the top', 's.panel': 'Stats panel', 's.full': 'Fullscreen',
     's.mouse': 'Capture the mouse', 's.ime': 'English keyboard', 's.discord': 'Discord Rich Presence',
     's.build': 'Build for your processor', 'build.auto': 'Automatic (recommended)', 'build.zen2': 'AMD Zen 2 or newer', 'build.generic': 'Generic (Intel and older AMD)',
@@ -46,11 +46,11 @@ const STRINGS = {
 };
 // Launcher 0.1.5: profiles, auto-preparation, PC analysis, FPS summary and comparison, report, free space.
 Object.assign(STRINGS.en, {
-  'nav.pc': 'My PC', 'nav.perf': 'Performance', close: 'Close', yes: 'Yes', no: 'No', unknown: 'Unknown',
-  'profile.label': 'Profile', 'profile.apply': 'Apply', 'profile.save': 'Save current…', 'profile.ok': 'Save', 'profile.delete': 'Delete',
+  'nav.pc': 'Rig Check', 'nav.perf': 'Frame Lab', close: 'Close', yes: 'Yes', no: 'No', unknown: 'Unknown',
+  'profile.label': 'Preset', 'profile.apply': 'Apply', 'profile.save': 'Save current…', 'profile.ok': 'Save', 'profile.delete': 'Delete',
   'prof.quality': 'Quality', 'prof.performance': 'Performance', 'prof.rt-pretty': 'Pretty RT', 'profile.ask': 'Profile name (keeps picture, FSR, frame generation, filtering, textures, ray tracing, image quality and HDR):',
   'profile.applied': 'Profile applied', 'profile.builtin': "The launcher's own profiles cannot be deleted.", rollback: '↩ Play the previous one: ',
-  'nav.saves': 'Saved games', 'prep.compiling': 'Compiling pipelines (the long part): ', 'prep.cancel': 'Cancel', 'prep.skip': 'Play without waiting',
+  'nav.saves': 'Save Vault', 'prep.compiling': 'Compiling pipelines (the long part): ', 'prep.cancel': 'Cancel', 'prep.skip': 'Play without waiting',
   'prep.cancelled': 'Preparation stopped. What was done is kept and the next time goes on from there.', 'prep.anyway': 'You can play without preparing: expect more stutters while it compiles.',
   'defaults.given': 'New default: Series S + FSR picture (or your own FSR picture) and 2X frame generation. You can change it whenever you like.',
   'pre.fsr': "AMD's FSR files are missing: without them there is no FSR and no frame generation. Download them now from AMD's official repository (signature and SHA-256 checked)? Cancel starts the game without FSR.",
@@ -61,7 +61,7 @@ Object.assign(STRINGS.en, {
   'pre.fetching': 'Downloading and checking...', 'pre.fetched': 'Installed and checked', 'pre.fetchfail': 'It could not be installed. Start without it? ', 'pre.rtfail': 'The AMD/Microsoft DLLs could not be downloaded (check the connection): ',
   'pre.vcruntime': 'Microsoft Visual C++ 2015-2022 x64 is missing: install it from Microsoft and try again. Continue anyway?',
   'pre.cpu': 'This version is built for AMD Zen 2 or newer and your processor lacks some of its instructions: it may crash. If the version offers a generic ZIP, remove it and install it again. Continue anyway?',
-  'saves.title': 'Saved games', 'saves.over': 'Start from zero', 'saves.now': 'In the game now', 'saves.copies': 'Kept copies', 'saves.keep': 'Keep a copy',
+  'saves.title': 'Save Vault', 'saves.over': 'Start from zero', 'saves.now': 'In the game now', 'saves.copies': 'Kept copies', 'saves.keep': 'Keep a copy',
   'saves.note': 'Close the game before changing anything. Every change first keeps an automatic copy of everything (the last 10 stay); your own named copies are never removed on their own.',
   'saves.slot': 'Saved game ', 'saves.none': 'There are no saved games.', 'saves.nocopies': 'No copies yet.', 'saves.use': 'Use this one', 'saves.delete': 'Delete', 'saves.name': 'My game', 'saves.slots': ' saved game(s)', 'saves.auto': 'Automatic', 'saves.done': 'Done',
   'saves.askOver': "Start the story from zero? The saved games and the player profile are taken away (the game's settings stay). A copy is kept first.",
@@ -72,7 +72,7 @@ Object.assign(STRINGS.en, {
   'saves.askSlot': 'Delete this saved game? An automatic copy is kept first.', 'saves.askUse': 'Play with this copy? It replaces the current saved games, which are kept first.', 'saves.askCopy': 'Delete this copy for good? This cannot be undone.',
   'prep.start': "Preparing this mode's shaders and pipelines (first time only)…", 'prep.shaders': 'Preparing shaders: ', 'prep.pipelines': 'Preparing pipelines: ',
   'prep.translating': 'Translating shaders · ', 'prep.making': "Preparing this version's pipelines (the ones the game made before): ", 'prep.of': ' of ', 'prep.eta': ' · about ', 'prep.done': 'Prepared. Starting…', 'prep.fail': 'The preparation failed: ',
-  'pc.title': 'Analyse my PC', 'pc.analyse': 'Analyse', 'pc.note': "Read with Windows' own tools (DXGI, D3D12, registry). Nothing leaves your PC.",
+  'pc.title': 'Rig check', 'pc.analyse': 'Analyse', 'pc.note': "Read with Windows' own tools (DXGI, D3D12, registry). Nothing leaves your PC.",
   'pc.hw': 'Your PC', 'pc.rec': 'Recommended for your PC', 'pc.check': 'System check', 'pc.none': 'Press Analyse.', 'pc.apply': 'Apply',
   'pc.analysing': 'Analysing…', 'pc.applied': 'Recommendation applied (ray tracing stays as you had it).',
   'f.cpu': 'Processor', 'f.gpu': 'Graphics card', 'f.driver': 'Driver', 'f.ram': 'RAM', 'f.screen': 'Display', 'f.rebar': 'Resizable BAR / SAM',
@@ -96,7 +96,7 @@ Object.assign(STRINGS.en, {
   'fix.hags': 'Turn it on in Settings → System → Display → Graphics → Change default graphics settings, then restart.',
   'fix.gamemode': 'Turn it on in Settings → Gaming → Game Mode.', 'fix.disk': 'Free some space (Settings → Free space below, or in Windows): versions and the shader cache need room.',
   'fix.tables': 'Your bcpack-tables.bin is missing: in Settings press Find or Choose…. It does not come with the project.',
-  'perf.title': 'Performance', 'perf.view': 'View report', 'perf.copy': 'Copy', 'perf.issue': 'Open GitHub issue', 'perf.compare': 'Compare installed betas',
+  'perf.title': 'Frame Lab', 'perf.view': 'View report', 'perf.copy': 'Copy', 'perf.issue': 'Open GitHub issue', 'perf.compare': 'Compare installed betas',
   'perf.note': "Measured from the game's own log when it closes: real FPS (median of 5-second windows). Light scenes = few draws per frame (cutscenes and close shots). The report has no name, paths or identifiers, and nothing is sent by itself.",
   'perf.none': 'No measured sessions yet: play from the launcher and, when the game closes, it shows here.', 'perf.last': 'Last session', copied: 'Copied',
   'perf.noSession': 'Nothing played yet: play a few minutes with this version and the report will carry the numbers.',
@@ -263,7 +263,7 @@ function renderSettings() {
   $('#texture-room').value = state.config.texture_room; $('#texture-room-v').textContent = `${state.config.texture_room} %`;
   $('#texture-reserve').value = state.config.texture_reserve_mb; $('#texture-reserve-v').textContent = `${state.config.texture_reserve_mb} MiB`;
   renderMemory();
-  $('#launcher-version').textContent = `Launcher v${state.launcher_version}`;
+  $('#launcher-version').textContent = `Control Deck v${state.launcher_version}`;
 }
 
 // The chosen version's comparison sets (its PLAY_AMD.ps1); ray tracing needs its 'rt-lite'.
@@ -1128,7 +1128,7 @@ Object.assign(STRINGS.en, {
   'pp.prepared': 'Version prepared', 'pp.prepared.info': 'This version is not prepared in this mode yet: the start prepares the shaders first and takes a few minutes (done once and kept).',
   'pp.driver': 'Graphics driver', 'pp.driver.warn': "Windows finds no graphics card with a driver of its own (only the basic adapter): install your card's driver (AMD Software: Adrenalin Edition, or NVIDIA's or Intel's).",
   'pp.unknown': 'could not be checked',
-  'last.button': 'Last session: FPS', 'last.title': 'Last session', 'last.loading': "Reading the session's log…",
+  'last.button': 'Last run: FPS', 'last.title': 'Last session', 'last.loading': "Reading the session's log…",
   'last.none': 'There is no session log yet: play and, when the game closes, it shows here.',
   'last.when': 'Ended', 'last.length': 'Length', 'last.min': ' min', 'last.setup': 'Picture and mode',
   'last.all': 'Real FPS (median of all that was played)', 'last.world': 'In the open world', 'last.light': 'In light scenes (cutscenes, interiors)',
@@ -1412,7 +1412,7 @@ T.event.listen('bg-prepare-end', ({ payload: why }) => {
 // Launcher 1.1.0: Storage. Where the game keeps its caches, saved games and F1 settings, how much
 // each takes (measured in the background) and the safe things to do with them.
 Object.assign(STRINGS.en, {
-  'nav.storage': 'Storage', 'st.title': 'Storage', 'st.measure': 'Measure again',
+  'nav.storage': 'Cache & Data', 'st.title': 'Cache & Data', 'st.measure': 'Measure again',
   'st.note': 'Everything is on your PC, in %LOCALAPPDATA%\\VIctoryBogdy. Sizes are measured in the background.',
   'st.move': 'Change cache folder…',
   'st.usual': 'Use the usual folder',

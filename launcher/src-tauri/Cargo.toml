@@ -1,9 +1,9 @@
 [package]
 name = "victory-9060xt-launcher"
-version = "1.6.0"
+version = "2.0.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "VIctory 9060 XT launcher (by wiles)"
+description = "VIctory 9060 XT Control Deck (by wiles): launch, builds, saves and tuning for the RX 9060 XT profile"
 
 # Its own workspace: not part of the runtime's.
 [workspace]

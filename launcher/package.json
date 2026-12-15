@@ -1,8 +1,8 @@
 {
   "name": "victory-9060xt-launcher",
   "private": true,
-  "version": "1.6.0",
-  "description": "VIctory 9060 XT launcher (by wiles): install, configure and start the AMD port on the RX 9060 XT profile.",
+  "version": "2.0.0",
+  "description": "VIctory 9060 XT Control Deck (by wiles): launch, builds, saves and tuning for the RX 9060 XT profile.",
   "license": "GPL-3.0-or-later",
   "scripts": {
     "tauri": "tauri",
