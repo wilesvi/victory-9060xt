@@ -15,8 +15,9 @@
 #                                    cost 626 ms of dlssfg time in the 2026-12-15 log. The env var
 #                                    wins over settings.ini from the first frame (the F10 row only
 #                                    fixes it after the fact).
-#   BOGDY_FRAME_RATE=unlimited       lifts the title's 60 FPS cap (settings.ini frame_rate=60 asks
-#                                    for a 16.667 ms interval; unlimited asks for 240). Env wins.
+#   BOGDY_FRAME_RATE=240             lifts the title's 60 FPS cap (settings.ini frame_rate=60 asks
+#                                    for a 16.667 ms interval; 240 is what 'unlimited' asks for).
+#                                    The env parser takes a number, not the text 'unlimited'.
 #   VICTORY_ANTILAG2_MAX_FPS=off     lifts the Anti-Lag 2 driver cap (settings.ini had
 #                                    antilag2_max_fps=60: "max_fps=60" in the log). With frame
 #                                    generation off, Anti-Lag 2 is no longer paused, so its cap bites.
@@ -65,7 +66,7 @@ $pins = [ordered]@{
     BOGDY_KEPT_MIPS_MB           = '2048'
     BOGDY_VRAM_TARGET_PCT        = '88'
     BOGDY_FRAME_GENERATION       = 'off'
-    BOGDY_FRAME_RATE             = 'unlimited'
+    BOGDY_FRAME_RATE             = '240'
     VICTORY_ANTILAG2_MAX_FPS     = 'off'
     BOGDY_VSYNC                  = '0'
 }
@@ -74,7 +75,7 @@ foreach ($name in $pins.Keys) {
     Set-Item "env:$name" $pins[$name]
     if ($before -and $before -ne $pins[$name]) { Write-Host "9060XT: $name pinned to $($pins[$name]) (was $before)" }
 }
-Write-Host "9060XT profile: RX 9060 XT / 7600X / 32 GB - workers=12 prefetch=6144MB kept-mips=2048MB vram-target=88% frame-generation=off frame-rate=unlimited antilag2-max-fps=off vsync=0"
+Write-Host "9060XT profile: RX 9060 XT / 7600X / 32 GB - workers=12 prefetch=6144MB kept-mips=2048MB vram-target=88% frame-generation=off frame-rate=240 antilag2-max-fps=off vsync=0"
 
 # --- Find the release folder (victory-amd.exe + scripts\PLAY_AMD.ps1 beside it) ----------------
 function Test-ReleaseFolder([string]$Folder) {
@@ -134,4 +135,6 @@ $process = Start-Process -FilePath $pwsh -ArgumentList $childArgs -WorkingDirect
 $null = $process.Handle
 $process.WaitForExit()
 exit $process.ExitCode
+
+
 
