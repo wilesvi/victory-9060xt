@@ -1,0 +1,135 @@
+[CmdletBinding()]
+# VIctory Bogdy on this machine: AMD RX 9060 XT 16 GB, Ryzen 5 7600X (6c/12t), 32 GB RAM.
+# Thin wrapper over PLAY_AMD.ps1 (or PREPARE_AMD.ps1 with -PrepareOnly): it pins the engine
+# environment for this rig, then starts the release folder's scripts\PLAY_AMD.ps1 in a child
+# pwsh and forwards its exit code. The release folder is this script's parent folder when it
+# holds victory-amd.exe (the copy in the release's scripts\), else the newest
+# Downloads\victory-bogdy-* folder that does. Pass -Executable to point at another build.
+#
+# Pinned switches, and why:
+#   BOGDY_DSTORAGE_WORKERS=12        one decompress worker per logical processor (7600X: 12T)
+#   BOGDY_DSTORAGE_PREFETCH_MB=6144  read-ahead of game files into the file cache (32 GB RAM)
+#   BOGDY_KEPT_MIPS_MB=2048          kept mip levels (16 GB card: 1024 dropped thousands, #168)
+#   BOGDY_VRAM_TARGET_PCT=88         card-memory target of the VRAM saving (ENV_AMD's AMD default)
+#   BOGDY_FRAME_GENERATION=off       no FSR frame generation: its first heavy frame (15,990 draws)
+#                                    cost 626 ms of dlssfg time in the 2026-12-15 log. The env var
+#                                    wins over settings.ini from the first frame (the F10 row only
+#                                    fixes it after the fact).
+#   BOGDY_FRAME_RATE=unlimited       lifts the title's 60 FPS cap (settings.ini frame_rate=60 asks
+#                                    for a 16.667 ms interval; unlimited asks for 240). Env wins.
+#   VICTORY_ANTILAG2_MAX_FPS=off     lifts the Anti-Lag 2 driver cap (settings.ini had
+#                                    antilag2_max_fps=60: "max_fps=60" in the log). With frame
+#                                    generation off, Anti-Lag 2 is no longer paused, so its cap bites.
+#   BOGDY_VSYNC=0                    present at once (tearing allowed); =1 would cap at the display
+#                                    refresh and hide the real uncapped frame rate.
+# All BOGDY_* pins are switches the engine reads, so ENV_AMD.ps1 keeps them (issue #170).
+#
+# Pipeline cache: FRAME_GENERATION, FRAME_RATE, DSTORAGE_WORKERS and VRAM_TARGET_PCT are part of
+# the warm manifest's identity, so prepare under this same wrapper (-PrepareOnly) or the first
+# start throws away what PREPARE made. KEPT_MIPS_MB, DSTORAGE_PREFETCH_MB and VSYNC are
+# runtime-only and never change the identity.
+#
+# Note: PLAY.cmd/JUGAR.cmd and PREPARAR.cmd call PLAY_AMD.ps1/PREPARE_AMD.ps1 directly and so do
+# not get these pins; start through this script (copy kept in the release's scripts\ folder).
+param([string]$GameDirectory, [string]$Executable, [string]$LogDirectory,
+    [string]$DataDirectory, [string]$CacheDirectory,
+    [ValidateSet('series-x','series-s')][string]$Console,
+    [switch]$SkipPreparation,
+    [ValidateSet('baseline','portable')][string]$PerformanceProfile,
+    [switch]$FsrUpscale, [switch]$FsrFrameGeneration, [switch]$FrameGenerationStartOff, [switch]$FsrFallback,
+    [ValidateRange(50,97)][Nullable[int]]$TextureRoomPercent,
+    [ValidateRange(0,8192)][Nullable[int]]$TextureTargetReserveMB,
+    [ValidateSet('default','1080p-to-1440p','native-1440p','1080p-fsr')][string]$Picture,
+    [switch]$NoConsole, [switch]$Intro,
+    [switch]$KeepUploadArenas,
+    [switch]$PrecreateMipTextures,
+    [switch]$DeduplicateMipUploads,
+    [switch]$BatchMipBarriers,
+    [switch]$IndexMipUploads,
+    [switch]$YieldReadyThreads,
+    [switch]$FlushDenormals,
+    [switch]$TextureLevelsLog,
+    [switch]$MemoryLog,
+    [ValidateSet('default','detail','detail-and-streaming','max-distance','model-distance','model-distance-max','far-levels','far-levels-max','far-textures-only','model-distance-only')][string]$TextureProfile,
+    [ValidateSet('none','wave64','threads-default','feed-unlocked','pager-backoff','detile-bands','arena-keep','cpu-pack','reverb-bypass','mip-bias-auto','tree-lod','skyline-lod','no-speed-drop')][string]$Experiment,
+    # Prepare the pipelines under this wrapper's switches instead of playing.
+    [switch]$PrepareOnly
+)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+# --- This rig's pinned engine environment (see the header) -----------------------------------
+$pins = [ordered]@{
+    BOGDY_DSTORAGE_WORKERS       = '12'
+    BOGDY_DSTORAGE_PREFETCH_MB   = '6144'
+    BOGDY_KEPT_MIPS_MB           = '2048'
+    BOGDY_VRAM_TARGET_PCT        = '88'
+    BOGDY_FRAME_GENERATION       = 'off'
+    BOGDY_FRAME_RATE             = 'unlimited'
+    VICTORY_ANTILAG2_MAX_FPS     = 'off'
+    BOGDY_VSYNC                  = '0'
+}
+foreach ($name in $pins.Keys) {
+    $before = [Environment]::GetEnvironmentVariable($name)
+    Set-Item "env:$name" $pins[$name]
+    if ($before -and $before -ne $pins[$name]) { Write-Host "9060XT: $name pinned to $($pins[$name]) (was $before)" }
+}
+Write-Host "9060XT profile: RX 9060 XT / 7600X / 32 GB - workers=12 prefetch=6144MB kept-mips=2048MB vram-target=88% frame-generation=off frame-rate=unlimited antilag2-max-fps=off vsync=0"
+
+# --- Find the release folder (victory-amd.exe + scripts\PLAY_AMD.ps1 beside it) ----------------
+function Test-ReleaseFolder([string]$Folder) {
+    $Folder -and (Test-Path -LiteralPath (Join-Path $Folder 'victory-amd.exe') -PathType Leaf) -and
+        (Test-Path -LiteralPath (Join-Path $Folder 'scripts\PLAY_AMD.ps1') -PathType Leaf)
+}
+$release = $null
+$candidates = @()
+if ($Executable) { $candidates += (Split-Path -Parent (Get-Item -LiteralPath $Executable -ErrorAction Stop).FullName) }
+$candidates += (Split-Path -Parent $PSScriptRoot)
+$downloads = Join-Path ([Environment]::GetFolderPath('UserProfile')) 'Downloads'
+if (Test-Path -LiteralPath $downloads) {
+    $candidates += Get-ChildItem -LiteralPath $downloads -Directory -Filter 'victory-bogdy-*' -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending | ForEach-Object FullName
+}
+foreach ($candidate in $candidates) { if (Test-ReleaseFolder $candidate) { $release = $candidate; break } }
+if (-not $release) {
+    throw 'No release folder found (victory-amd.exe with scripts\PLAY_AMD.ps1). Build/package one first, or pass -Executable <path>\victory-amd.exe.'
+}
+
+# --- Forward the bound parameters to PLAY_AMD.ps1 / PREPARE_AMD.ps1 -----------------------------
+$targetName = if ($PrepareOnly) { 'PREPARE_AMD.ps1' } else { 'PLAY_AMD.ps1' }
+$targetScript = Join-Path $release "scripts\$targetName"
+if (!(Test-Path -LiteralPath $targetScript -PathType Leaf)) { throw "$targetName not found in $release\scripts" }
+$forward = @{}
+foreach ($key in $PSBoundParameters.Keys) {
+    if ($key -eq 'PrepareOnly') { continue }
+    $forward[$key] = $PSBoundParameters[$key]
+}
+if ($PrepareOnly) {
+    $prepareParams = @('Executable', 'GameDirectory', 'CacheDirectory', 'LogDirectory', 'DataDirectory', 'Experiment', 'TextureRoomPercent', 'TextureProfile')
+    $unsupported = @($forward.Keys | Where-Object { $_ -notin $prepareParams })
+    if ($unsupported.Count) { throw "-PrepareOnly does not take: $($unsupported -join ', ') (PREPARE_AMD.ps1 has no such parameter)" }
+    if ($forward.ContainsKey('TextureRoomPercent') -or $forward.ContainsKey('TextureProfile')) {
+        Write-Host 'PrepareOnly: texture choices forwarded; they shape the manifest identity, so PLAY must use the same.'
+    }
+}
+if (-not $forward.ContainsKey('Executable')) { $forward['Executable'] = Join-Path $release 'victory-amd.exe' }
+if ($forward.ContainsKey('TextureRoomPercent') -and $forward['TextureRoomPercent'] -ne 80) {
+    Write-Host 'Note: -TextureRoomPercent overrides BOGDY_VRAM_TARGET_PCT=88 inside ENV_AMD.ps1 (PLAY only).'
+}
+
+function ConvertTo-ArgumentToken($Value) {
+    $text = "$Value"
+    if ($text -match '^[\w\.\-]+$') { $text } else { "'" + ($text -replace "'", "''") + "'" }
+}
+$childArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (ConvertTo-ArgumentToken $targetScript))
+foreach ($key in $forward.Keys) {
+    $value = $forward[$key]
+    if ($value -is [switch]) { if ($value.IsPresent) { $childArgs += "-$key" } }
+    elseif ($null -ne $value) { $childArgs += @("-$key", (ConvertTo-ArgumentToken $value)) }
+}
+Write-Host "9060XT: starting $targetName from $release"
+$pwsh = (Get-Command pwsh.exe -ErrorAction Stop).Source
+$process = Start-Process -FilePath $pwsh -ArgumentList $childArgs -WorkingDirectory $release -NoNewWindow -PassThru
+$null = $process.Handle
+$process.WaitForExit()
+exit $process.ExitCode
