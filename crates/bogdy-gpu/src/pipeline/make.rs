@@ -2404,7 +2404,7 @@ fn grouped(n: u64) -> String {
 }
 
 /// The progress panel: while the start holds the player, the centred
-/// loading card (brand, what is prepared, the count, a gold bar and why it
+/// loading card (brand, what is prepared, the count, a blue bar and why it
 /// waits); later, a compact line across the top with its bar.
 fn progress_panel(made: u64, of: u64, hold: bool, pressure: Option<Pressure>) -> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};

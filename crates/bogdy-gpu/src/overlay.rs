@@ -44,9 +44,9 @@ pub enum Tone {
     Later,
     /// A colour of its own (the performance panel's memory pools).
     Rgb([u8; 3]),
-    /// The brand's gold (`VIctory Bogdy`).
+    /// The brand's electric blue (`VIctory 9060 XT`).
     Brand,
-    /// The second accent, sunset pink (`BY BOGDY`).
+    /// The second accent, sky blue (`BY WILES`).
     Sunset,
 }
 
@@ -339,22 +339,24 @@ fn parse_hex_rgb(value: &str) -> Option<[u8; 3]> {
 }
 
 impl OverlayPalette {
-    /// VIctory Bogdy's own (the default): the launcher's dark luxury ground
-    /// (#0A0A0C to #141317), ivory text, gold accent ([`theme`]).
+    /// VIctory Bogdy's own (the default): the deep-black/electric-blue
+    /// ground (#05070B to #0B0F17), cool ivory text, electric-blue accent
+    /// ([`theme::neon`]). This preset paints the grid panels (the pipeline
+    /// progress card); the scene panels use the neon tokens directly.
     const BOGDY: Self = Self {
-        bg: theme::GROUND_BOTTOM,
-        bg_elevated: theme::GROUND_TOP,
-        surface: [0x13, 0x12, 0x16],
-        surface_hover: theme::LIFT,
-        border: theme::RULE,
-        border_strong: theme::HAIRLINE,
-        fg: theme::IVORY,
-        fg_muted: theme::DIM,
-        fg_subtle: [0x6E, 0x6A, 0x63],
-        accent: theme::GOLD,
-        ok: theme::SAGE,
-        warn: theme::AMBER,
-        danger: theme::ROSE,
+        bg: theme::neon::GROUND,
+        bg_elevated: theme::neon::GROUND_TOP,
+        surface: theme::neon::CARD,
+        surface_hover: theme::neon::CARD_LIFT,
+        border: theme::neon::LINE,
+        border_strong: [0x34, 0x4E, 0x73],
+        fg: theme::neon::IVORY,
+        fg_muted: theme::neon::DIM,
+        fg_subtle: [0x5A, 0x6E, 0x8C],
+        accent: theme::neon::GOLD,
+        ok: theme::neon::MINT,
+        warn: theme::neon::AMBER,
+        danger: theme::neon::RED,
     };
 
     const EMBER: Self = Self {
@@ -539,7 +541,7 @@ fn tone(t: Tone) -> [u8; 3] {
         Tone::Later => p.warn,
         Tone::Rgb(colour) => colour,
         Tone::Brand => p.accent,
-        Tone::Sunset => theme::SUNSET,
+        Tone::Sunset => theme::neon::PINK,
     }
 }
 
