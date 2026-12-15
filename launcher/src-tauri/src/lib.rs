@@ -3441,6 +3441,34 @@ struct OwnUpdate {
     launcher: bool,
 }
 
+/// The hashes in a release's SHA256SUMS.txt, by file name. Newer releases
+/// ship the game exe only inside the zip (no loose asset to compare), but
+/// always list its hash here. Best effort: any failure reads as no sums.
+async fn own_release_sums(release: &GhRelease) -> BTreeMap<String, String> {
+    let mut sums = BTreeMap::new();
+    let prefix = format!("{OWN_GITHUB}/releases/download/");
+    let Some(asset) = release.assets.iter().find(|a| a.name == "SHA256SUMS.txt") else { return sums };
+    if asset.size > 1_000_000 || !asset.browser_download_url.starts_with(&prefix) || asset.browser_download_url.contains("..") {
+        return sums;
+    }
+    let text = async {
+        let resp = client()?.get(&asset.browser_download_url).send().await.map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("SHA256SUMS.txt answered {}", resp.status()));
+        }
+        resp.text().await.map_err(|e| e.to_string())
+    }
+    .await;
+    let Ok(text) = text else { return sums };
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        if let (Some(hash), Some(name)) = (fields.next(), fields.next()) {
+            sums.insert(name.trim_start_matches('*').to_string(), hash.to_lowercase());
+        }
+    }
+    sums
+}
+
 /// A newer (or refreshed) own release to offer: the newest release whose game exe or
 /// launcher exe does not match what is on disk here.
 #[tauri::command]
@@ -3448,10 +3476,20 @@ async fn own_update() -> Result<Option<OwnUpdate>, String> {
     let releases = fetch_releases_repo(OWN_REPO).await?;
     let Some((release, _)) = newest_own_release(&releases) else { return Ok(None) };
     let want = |a: &GhAsset| a.digest.as_deref().and_then(selfupdate::sha_of);
-    let game = match (release.assets.iter().find(|a| a.name == "victory-amd.exe").and_then(want), versions_dir()) {
+    let loose = release.assets.iter().find(|a| a.name == "victory-amd.exe").and_then(&want);
+    let want_game = match loose {
+        Some(w) => Some(w),
+        None => own_release_sums(release).await.get("victory-amd.exe").cloned(),
+    };
+    let game = match (want_game, versions_dir()) {
         (Some(want), Ok(root)) if valid_tag(&release.tag_name) => {
             let exe = root.join(&release.tag_name).join("victory-amd.exe");
             !exe.is_file() || sha256_file(&exe).map_or(true, |have| have != want)
+        }
+        (None, Ok(root)) if valid_tag(&release.tag_name) => {
+            // No hash anywhere to compare against: offer the build when it is
+            // not installed at all, rather than never offering it.
+            !root.join(&release.tag_name).join("victory-amd.exe").is_file()
         }
         _ => false,
     };
@@ -3523,6 +3561,8 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
 /// exe, launch script and build info, verified against GitHub's SHA-256. A tag not
 /// installed yet starts from the newest installed version's folder (scripts,
 /// shaders, runtimes), so the loose release assets land in a runnable tree.
+/// A release that ships the three files only inside its zip (v1.4.0 on) is
+/// unpacked the same way, with the zip's own digest checked first.
 #[tauri::command]
 async fn install_own_update(app: AppHandle, tag: String) -> Result<State, String> {
     refuse_while_game_runs().await?;
@@ -3532,16 +3572,44 @@ async fn install_own_update(app: AppHandle, tag: String) -> Result<State, String
     let releases = fetch_releases_repo(OWN_REPO).await?;
     let release = releases.iter().find(|r| r.tag_name == tag && !r.draft).ok_or("release not found")?;
     let names = ["victory-amd.exe", "PLAY_9060XT.ps1", "build-info.json"];
-    let mut wanted: Vec<&GhAsset> = Vec::new();
-    for name in names {
-        wanted.push(release.assets.iter().find(|a| a.name == name).ok_or_else(|| format!("the release has no {name}"))?);
-    }
+    let loose: Option<Vec<&GhAsset>> = names
+        .iter()
+        .map(|name| release.assets.iter().find(|a| a.name == *name))
+        .collect();
     let root = versions_dir()?;
     tokio::fs::create_dir_all(&root).await.map_err(|e| e.to_string())?;
     let part = root.join(format!("{tag}.own-part"));
     let _ = tokio::fs::remove_dir_all(&part).await;
     tokio::fs::create_dir_all(&part).await.map_err(|e| e.to_string())?;
     let part_files = part.clone();
+    if loose.is_none() {
+        // No loose assets: take the three files out of the release zip,
+        // staged under the names the loose path (and `place`) expects.
+        let zip_asset = release
+            .assets
+            .iter()
+            .find(|a| a.name.starts_with("victory-9060xt-") && a.name.ends_with(".zip"))
+            .ok_or("the release has no game package")?;
+        let zip_path = part_files.join(&zip_asset.name);
+        download_own_asset(&app, zip_asset, &zip_path, &tag).await?;
+        let tree = part_files.join("ziptree");
+        let (zip_path, tree) = (zip_path.clone(), tree.clone());
+        tauri::async_runtime::spawn_blocking(move || extract(&zip_path, &tree)).await.map_err(|e| e.to_string())??;
+        for (from, to) in [
+            ("victory-amd.exe", "victory-amd.exe"),
+            ("build-info.json", "build-info.json"),
+            ("scripts/PLAY_9060XT.ps1", "PLAY_9060XT.ps1"),
+        ] {
+            std::fs::copy(part_files.join(from), part_files.join(to)).map_err(|e| format!("the package has no {from}: {e}"))?;
+        }
+        if let Some(want) = own_release_sums(release).await.get("victory-amd.exe") {
+            let have = sha256_file(&part_files.join("victory-amd.exe")).unwrap_or_default();
+            if have != *want {
+                return Err("the package's game exe does not match SHA256SUMS.txt: nothing was installed".into());
+            }
+        }
+    }
+    let wanted: Vec<&GhAsset> = loose.unwrap_or_default();
     let installed: Result<(), String> = async move {
         for asset in &wanted {
             download_own_asset(&app, asset, &part_files.join(&asset.name), &tag).await?;
