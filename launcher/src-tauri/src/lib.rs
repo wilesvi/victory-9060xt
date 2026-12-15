@@ -36,6 +36,10 @@ mod uiacl;
 const REPO: &str = "ByBogdy/victory-bogdy";
 const DISCORD: &str = "https://discord.gg/Q2qbVBvW9c";
 const GITHUB: &str = "https://github.com/ByBogdy/victory-bogdy";
+/// Our own releases: the update check and installer read only this repository
+/// (the Bogdy `REPO` above remains for the Build Library's Bogdy card).
+const OWN_REPO: &str = "wilesvi/victory-9060xt";
+const OWN_GITHUB: &str = "https://github.com/wilesvi/victory-9060xt";
 const USER_AGENT: &str = "VIctoryBogdyLauncher/0.1";
 const LAUNCHER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -1298,10 +1302,14 @@ fn client() -> Result<reqwest::Client, String> {
 const RELEASE_PAGES: u32 = 5;
 
 async fn fetch_releases() -> Result<Vec<GhRelease>, String> {
+    fetch_releases_repo(REPO).await
+}
+
+async fn fetch_releases_repo(repo: &str) -> Result<Vec<GhRelease>, String> {
     let client = client()?;
     let mut all = Vec::new();
     for page in 1..=RELEASE_PAGES {
-        let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=100&page={page}");
+        let url = format!("https://api.github.com/repos/{repo}/releases?per_page=100&page={page}");
         let r = client.get(url).header("Accept", "application/vnd.github+json").send().await.map_err(|e| e.to_string())?;
         if !r.status().is_success() {
             // A later page that fails keeps what the earlier ones gave.
@@ -3344,10 +3352,236 @@ async fn latest_news(lang: String) -> Result<String, String> {
     }
 }
 
-// VIctory 9060 XT: unlinked from the upstream Bogdy releases for updates. There is
-// no launcher_update/update_launcher any more: nothing here fetches a Bogdy game or
-// launcher release to offer as an update over the installed V1 build. (The Bogdy
-// build's own card in the Build Library still installs through list_releases.)
+// VIctory 9060 XT: updates come from our own releases only (wilesvi/victory-9060xt):
+// at startup the launcher checks for a newer release - or the same release with
+// replaced assets, which the exe hashes tell apart - and pops the same kind of
+// banner Bogdy's launcher used to, now offering our build. Installing a release
+// puts it in Versions as its own folder; a same-tag asset refresh replaces the
+// files in place. Nothing here ever offers an upstream Bogdy release as an update
+// (the Bogdy build's own card in the Build Library still installs via list_releases).
+
+/// `1`, `1.1.0` of our release tags (`v1`, `v1.1.0`, `v1.2.0`): missing parts are 0.
+fn own_version(tag: &str) -> Option<(u32, u32, u32)> {
+    let rest = tag.strip_prefix('v')?;
+    let mut parts = rest.split('.');
+    let num = |p: Option<&str>| p.map_or(Some(0), |p| p.parse::<u32>().ok());
+    let version = (num(parts.next())?, num(parts.next())?, num(parts.next())?);
+    (parts.next().is_none() && !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit() || b == b'.')).then_some(version)
+}
+
+/// The newest of our published releases: the release and its version.
+fn newest_own_release(list: &[GhRelease]) -> Option<(&GhRelease, (u32, u32, u32))> {
+    list.iter()
+        .filter(|r| !r.draft && !r.prerelease)
+        .filter_map(|r| own_version(&r.tag_name).map(|v| (r, v)))
+        .max_by_key(|(_, v)| *v)
+}
+
+/// What the startup check found worth offering, if anything.
+#[derive(Serialize)]
+struct OwnUpdate {
+    tag: String,
+    name: String,
+    /// The game build for this tag is not installed yet, or its exe differs from the release asset.
+    game: bool,
+    /// This launcher's own file differs from the release asset.
+    launcher: bool,
+}
+
+/// A newer (or refreshed) own release to offer: the newest release whose game exe or
+/// launcher exe does not match what is on disk here.
+#[tauri::command]
+async fn own_update() -> Result<Option<OwnUpdate>, String> {
+    let releases = fetch_releases_repo(OWN_REPO).await?;
+    let Some((release, _)) = newest_own_release(&releases) else { return Ok(None) };
+    let want = |a: &GhAsset| a.digest.as_deref().and_then(selfupdate::sha_of);
+    let game = match (release.assets.iter().find(|a| a.name == "victory-amd.exe").and_then(want), versions_dir()) {
+        (Some(want), Ok(root)) if valid_tag(&release.tag_name) => {
+            let exe = root.join(&release.tag_name).join("victory-amd.exe");
+            !exe.is_file() || sha256_file(&exe).map_or(true, |have| have != want)
+        }
+        _ => false,
+    };
+    let launcher = match release.assets.iter().find(|a| a.name == selfupdate::ASSET).and_then(want) {
+        Some(want) => std::env::current_exe().ok().and_then(|p| sha256_file(&p).ok()).map_or(false, |have| have != want),
+        None => false,
+    };
+    if !game && !launcher {
+        return Ok(None);
+    }
+    Ok(Some(OwnUpdate {
+        tag: release.tag_name.clone(),
+        name: release.name.clone().unwrap_or_else(|| release.tag_name.clone()),
+        game,
+        launcher,
+    }))
+}
+
+/// Downloads one own-release asset to `dest`, checking GitHub's SHA-256 as it goes.
+async fn download_own_asset(app: &AppHandle, asset: &GhAsset, dest: &Path, tag: &str) -> Result<(), String> {
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    let prefix = format!("{OWN_GITHUB}/releases/download/");
+    if !asset.browser_download_url.starts_with(&prefix) || asset.browser_download_url.contains("..") {
+        return Err("unexpected download address".into());
+    }
+    let want = asset.digest.as_deref().and_then(selfupdate::sha_of).ok_or("the release asset has no SHA-256")?;
+    let resp = client()?.get(&asset.browser_download_url).send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("download answered {}", resp.status()));
+    }
+    let total = resp.content_length().unwrap_or(asset.size);
+    let mut file = tokio::fs::File::create(dest).await.map_err(|e| e.to_string())?;
+    let (mut hasher, mut done) = (Sha256::new(), 0u64);
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| e.to_string())?;
+        hasher.update(&chunk);
+        file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+        done += chunk.len() as u64;
+        let _ = app.emit("own-progress", Progress { tag: tag.to_string(), stage: "download".into(), done, total });
+    }
+    file.flush().await.map_err(|e| e.to_string())?;
+    drop(file);
+    if hex::encode(hasher.finalize()) != want {
+        let _ = std::fs::remove_file(dest);
+        return Err("the download does not match GitHub's SHA-256: nothing was installed".into());
+    }
+    Ok(())
+}
+
+/// Copies a whole version folder (the base an own release's exe and script land in).
+fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+    for entry in std::fs::read_dir(src).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let to = dst.join(entry.file_name());
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        if kind.is_dir() {
+            copy_tree(&entry.path(), &to)?;
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), &to).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// Installs (or refreshes) one of our releases as `versions\<tag>`: the release's
+/// exe, launch script and build info, verified against GitHub's SHA-256. A tag not
+/// installed yet starts from the newest installed version's folder (scripts,
+/// shaders, runtimes), so the loose release assets land in a runnable tree.
+#[tauri::command]
+async fn install_own_update(app: AppHandle, tag: String) -> Result<State, String> {
+    refuse_while_game_runs().await?;
+    if !valid_tag(&tag) {
+        return Err("unexpected release tag".into());
+    }
+    let releases = fetch_releases_repo(OWN_REPO).await?;
+    let release = releases.iter().find(|r| r.tag_name == tag && !r.draft).ok_or("release not found")?;
+    let names = ["victory-amd.exe", "PLAY_9060XT.ps1", "build-info.json"];
+    let mut wanted: Vec<&GhAsset> = Vec::new();
+    for name in names {
+        wanted.push(release.assets.iter().find(|a| a.name == name).ok_or_else(|| format!("the release has no {name}"))?);
+    }
+    let root = versions_dir()?;
+    tokio::fs::create_dir_all(&root).await.map_err(|e| e.to_string())?;
+    let part = root.join(format!("{tag}.own-part"));
+    let _ = tokio::fs::remove_dir_all(&part).await;
+    tokio::fs::create_dir_all(&part).await.map_err(|e| e.to_string())?;
+    let part_files = part.clone();
+    let installed: Result<(), String> = async move {
+        for asset in &wanted {
+            download_own_asset(&app, asset, &part_files.join(&asset.name), &tag).await?;
+        }
+        let target = root.join(&tag);
+        let place = |dir: &Path| -> Result<(), String> {
+            std::fs::copy(part_files.join("victory-amd.exe"), dir.join("victory-amd.exe")).map_err(|e| e.to_string())?;
+            std::fs::copy(part_files.join("build-info.json"), dir.join("build-info.json")).map_err(|e| e.to_string())?;
+            let scripts = dir.join("scripts");
+            std::fs::create_dir_all(&scripts).map_err(|e| e.to_string())?;
+            std::fs::copy(part_files.join("PLAY_9060XT.ps1"), scripts.join("PLAY_9060XT.ps1")).map_err(|e| e.to_string())?;
+            Ok(())
+        };
+        if target.is_dir() {
+            place(&target)
+        } else {
+            let base = if root.join("v2.3.0").is_dir() {
+                Some("v2.3.0".to_string())
+            } else {
+                installed_tags().into_iter().next_back()
+            }
+            .ok_or("no installed version to build on: install the V1 package first")?;
+            let tree = part_files.join("tree");
+            let from = root.join(&base);
+            tauri::async_runtime::spawn_blocking(move || copy_tree(&from, &tree)).await.map_err(|e| e.to_string())??;
+            let staged = part_files.join("tree");
+            place(&staged)?;
+            std::fs::rename(&staged, &target).map_err(|e| e.to_string())?;
+            Ok(())
+        }
+    }
+    .await;
+    let _ = tokio::fs::remove_dir_all(&part).await;
+    installed?;
+    Ok(get_state())
+}
+
+/// Replaces this launcher with the newest one on our releases and starts it: see
+/// [`selfupdate`]. Never while the game runs (its summary would be lost) or prepares.
+#[tauri::command]
+async fn update_launcher(app: AppHandle) -> Result<(), String> {
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    if tauri::async_runtime::spawn_blocking(prepare::game_running).await.map_err(|e| e.to_string())? {
+        return Err("close the game first".into());
+    }
+    let releases = fetch_releases_repo(OWN_REPO).await?;
+    let (release, _) = newest_own_release(&releases).ok_or("no own release found")?;
+    let asset = release.assets.iter().find(|a| a.name == selfupdate::ASSET).ok_or("the release has no launcher")?;
+    if !selfupdate::from_our_releases(&asset.browser_download_url, OWN_GITHUB) || asset.size > selfupdate::MOST {
+        return Err("unexpected download".into());
+    }
+    let want = asset.digest.as_deref().and_then(selfupdate::sha_of).ok_or("no SHA-256")?;
+    let program = std::env::current_exe().map_err(|e| e.to_string())?;
+    let new = selfupdate::new_of(&program);
+    let resp = client()?.get(&asset.browser_download_url).send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("download answered {}", resp.status()));
+    }
+    let mut file = tokio::fs::File::create(&new).await.map_err(|e| e.to_string())?;
+    let (mut hasher, mut done) = (Sha256::new(), 0u64);
+    let mut stream = resp.bytes_stream();
+    let total = asset.size;
+    let got: Result<(), String> = async {
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| e.to_string())?;
+            done += chunk.len() as u64;
+            if done > selfupdate::MOST {
+                return Err("unexpected download".into());
+            }
+            hasher.update(&chunk);
+            file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+            let _ = app.emit("launcher-progress", Progress { tag: release.tag_name.clone(), stage: "download".into(), done, total });
+        }
+        file.sync_all().await.map_err(|e| e.to_string())
+    }
+    .await;
+    drop(file);
+    let checked = got.and_then(|()| {
+        if hex::encode(hasher.finalize()) == want {
+            Ok(())
+        } else {
+            Err("the download does not match GitHub's SHA-256: nothing was changed".to_string())
+        }
+    });
+    if let Err(e) = checked.and_then(|()| selfupdate::swap(&program, &new)) {
+        let _ = std::fs::remove_file(&new);
+        return Err(e);
+    }
+    std::process::Command::new(&program).spawn().map_err(|e| e.to_string())?;
+    app.exit(0);
+    Ok(())
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -3385,6 +3619,9 @@ pub fn run() {
             open_folder,
             experiments,
             latest_news,
+            own_update,
+            install_own_update,
+            update_launcher,
             detect_tables,
             apply_profile,
             save_profile,
@@ -4213,6 +4450,17 @@ mod tests {
         assert!(switches(&Config { rt_chosen: true, ..Default::default() }).contains("RT=off"));
         for (id, profile) in builtin_profiles() {
             assert_eq!(profile.rt_chosen, profile.ray_tracing, "{id}");
+        }
+    }
+
+    #[test]
+    fn should_read_own_release_versions() {
+        assert_eq!(own_version("v1"), Some((1, 0, 0)));
+        assert_eq!(own_version("v1.1.0"), Some((1, 1, 0)));
+        assert_eq!(own_version("v1.2.3"), Some((1, 2, 3)));
+        assert!(own_version("v1.10.0") > own_version("v1.9.9"));
+        for bad in ["v1.2.3.4", "v1.x", "launcher-v1.2.3", "v1.2.0-beta.1", "1.2.3", "v"] {
+            assert_eq!(own_version(bad), None, "{bad}");
         }
     }
 

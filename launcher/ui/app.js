@@ -309,11 +309,14 @@ function renderRtNotes() {
 function versionLabel(tag) {
   // VIctory 9060 XT: our first release is the v2.3.0 package underneath, shown as V1.
   if (tag === 'v2.3.0') return 'V1';
+  // Our own releases by tag: v1 -> V1, v1.1.0 -> V1.1, v1.2.0 -> V1.2.
+  const own = /^v1(?:\.(\d+))?(?:\.\d+)?$/.exec(tag || '');
+  if (own) return own[1] ? `V1.${own[1]}` : 'V1';
   return tag === 'v2.2.0' || tag === 'v2.2.0-carreteras' ? 'v2.20' : tag;
 }
 
-// VIctory 9060 XT: unlinked from the upstream Bogdy releases - no banner ever
-// offers another player's build as an "update" over the installed V1.
+// VIctory 9060 XT: updates are offered from our own releases only (checkOwnUpdate
+// below) - never an upstream Bogdy build over the installed V1.
 // The values the chosen version takes for a key (its PLAY_AMD.ps1 table; the launcher's own without one).
 const allowedOf = (key) => (state && state.allowed && state.allowed[key]) || [];
 // A switch's "off": the first of its values (`0|`: "0", else unset) the version takes.
@@ -461,6 +464,16 @@ async function install(tag) {
   finally { busy.delete(tag); renderReleases(); renderChecks(); loadExperiments(); }
 }
 
+T.event.listen('own-progress', ({ payload }) => {
+  const b = $('#own-game-btn'); if (!b || !payload.total) return;
+  b.textContent = `${t('updating')} ${Math.min(100, (payload.done / payload.total) * 100).toFixed(0)} %`;
+});
+
+T.event.listen('launcher-progress', ({ payload }) => {
+  const b = $('#own-launcher-btn'); if (!b || !payload.total) return;
+  b.textContent = `${t('updating')} ${Math.min(100, (payload.done / payload.total) * 100).toFixed(0)} %`;
+});
+
 T.event.listen('install-progress', ({ payload }) => {
   const bar = document.getElementById(`bar-${payload.tag.replaceAll('.', '_')}`); if (!bar) return;
   bar.hidden = false;
@@ -480,8 +493,44 @@ async function loadNews() {
   } catch (e) { box.textContent = t('netErr') + e; }
 }
 
-// VIctory 9060 XT: the launcher never self-updates from the upstream Bogdy
-// releases; a new Control Deck ships only with this package's own release.
+// VIctory 9060 XT: at startup, offer our newest release (or the same release with
+// refreshed assets - the backend compares exe hashes) the way Bogdy's banner used
+// to, but from wilesvi/victory-9060xt. Installing shows it in Versions.
+async function checkOwnUpdate() {
+  try {
+    const u = await invoke('own_update');
+    if (!u) return;
+    const el = $('#own-update'); if (!el) return;
+    el.hidden = false; el.replaceChildren();
+    if (u.game) {
+      el.append(document.createTextNode(`${t('newVersion')}${u.name} `));
+      const b = document.createElement('button'); b.className = 'ghost'; b.id = 'own-game-btn'; b.textContent = t('installNew');
+      b.onclick = async () => {
+        if (preparing) { toast(t('prep.start'), 'err'); return; }
+        b.disabled = true; b.textContent = t('updating');
+        try {
+          state = await invoke('install_own_update', { tag: u.tag });
+          await saveConfig({ selected: u.tag });
+          renderSettings(); renderChecks(); loadExperiments(); loadCache(); loadPreplay();
+          el.hidden = true;
+          toast(`${versionLabel(u.tag)} ✓`, 'ok');
+        } catch (e) { toast(errText(e), 'err'); b.disabled = false; b.textContent = t('installNew'); }
+      };
+      el.append(b, document.createTextNode(' '));
+    }
+    if (u.launcher) {
+      el.append(document.createTextNode(`${t('updateAvail')}${u.tag} `));
+      const now = document.createElement('button'); now.className = 'ghost'; now.id = 'own-launcher-btn'; now.textContent = t('updateNow');
+      now.onclick = async () => {
+        if (preparing) { toast(t('prep.start'), 'err'); return; }
+        now.disabled = true; now.textContent = t('updating');
+        try { await invoke('update_launcher'); }
+        catch (e) { toast(errText(e), 'err'); now.disabled = false; now.textContent = t('updateNow'); }
+      };
+      el.append(now);
+    }
+  } catch { /* offline: nothing to say */ }
+}
 function wire() {
   const win = T.window.getCurrentWindow();
   $('#btn-min').onclick = () => win.minimize();
@@ -997,6 +1046,7 @@ async function findTables(loud) {
   if (state.tables_needed && !state.tables_ok) await findTables(false);
   applyLang(); renderSettings();
   if (gave) toast(t('defaults.given'), 'ok');
+  checkOwnUpdate();
   loadExperiments();
   loadReleases();
   loadCache();
