@@ -202,7 +202,7 @@ if ($streamBudget) { $arguments += @('--stream-budget', "$streamBudget") }
 if ($cardBudget) { $arguments += @('--card-budget', "$cardBudget") }
 $arguments += '--'
 if (!$Intro) { $arguments += '-skipToIIS' }
-Write-Host "BY BOGDY 6 PC EDITION (V2.3): Xbox Series $(if ($Console -eq 'series-x') { 'X' } else { 'S' })"
+Write-Host "VIctory 9060 XT — by wiles (V2.3): Xbox Series $(if ($Console -eq 'series-x') { 'X' } else { 'S' })"
 Write-Host 'The first start makes every pipeline before the game takes input: wait for the count at the top to finish.'
 Write-Host "Log: $log"
 $process = Start-Process -FilePath $Executable -ArgumentList $arguments -WorkingDirectory $root -NoNewWindow -PassThru `

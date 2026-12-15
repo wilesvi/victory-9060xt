@@ -130,9 +130,9 @@ pub(super) fn hit(point: [f32; 2], categories: usize, rows: usize) -> Option<Hit
 fn wordmark(s: &mut Scene, subtitle: &str) {
     s.flow(24.0, 34.0, Align::Left, 10.0, vec![
         Part::Text { text: "VICTORY".into(), size: 30.0, weight: Weight::Display, colour: neon::IVORY, spacing: 3.0 },
-        Part::Text { text: "AMD".into(), size: 30.0, weight: Weight::Display, colour: neon::GOLD, spacing: 3.0 },
+        Part::Text { text: "9060 XT".into(), size: 30.0, weight: Weight::Display, colour: neon::GOLD, spacing: 3.0 },
         Part::Gap(4.0),
-        Part::Chip { text: "BY BOGDY".into(), size: 14.0, colour: neon::PINK },
+        Part::Chip { text: "BY WILES".into(), size: 14.0, colour: neon::PINK },
     ]);
     s.text(26.0, 64.0, subtitle, 14.0, Weight::Semibold, neon::DIM, Align::Left);
 }

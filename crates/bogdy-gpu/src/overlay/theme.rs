@@ -155,24 +155,27 @@ mod tests {
     }
 }
 
-/// V2.3 "dark luxury neon": the F10 menu's and the F9 panel's own tokens
-/// (the grid panels keep the colours above).
+/// V2.3 "dark luxury neon", reskinned deep-black/electric-blue: the F10
+/// menu's and the F9 panel's own tokens (the grid panels keep the colours
+/// above). Token names are kept; GOLD/PINK/VIOLET now hold the blue accents
+/// (#007BFF primary, #38BDF8 secondary). MINT/AMBER/RED stay as the status
+/// colours (frame generation, warnings, over-budget/hot).
 pub mod neon {
     use super::Rgb;
 
-    pub const GROUND: Rgb = [9, 8, 13];
-    pub const GROUND_TOP: Rgb = [19, 16, 27];
-    pub const SIDE: Rgb = [12, 10, 18];
-    pub const CARD: Rgb = [20, 18, 29];
-    pub const CARD_LIFT: Rgb = [33, 26, 44];
-    pub const LINE: Rgb = [46, 40, 62];
-    pub const IVORY: Rgb = [243, 238, 228];
-    pub const TEXT: Rgb = [204, 199, 210];
-    pub const DIM: Rgb = [146, 140, 160];
-    pub const GOLD: Rgb = [242, 196, 98];
-    pub const PINK: Rgb = [255, 72, 158];
-    pub const CYAN: Rgb = [74, 222, 255];
-    pub const VIOLET: Rgb = [154, 112, 255];
+    pub const GROUND: Rgb = [5, 7, 11]; // #05070B
+    pub const GROUND_TOP: Rgb = [11, 15, 23]; // #0B0F17
+    pub const SIDE: Rgb = [5, 7, 11]; // #05070B
+    pub const CARD: Rgb = [11, 15, 23]; // #0B0F17
+    pub const CARD_LIFT: Rgb = [13, 19, 31];
+    pub const LINE: Rgb = [35, 52, 80];
+    pub const IVORY: Rgb = [236, 244, 255];
+    pub const TEXT: Rgb = [186, 205, 226];
+    pub const DIM: Rgb = [125, 145, 170];
+    pub const GOLD: Rgb = [0, 123, 255]; // #007BFF
+    pub const PINK: Rgb = [56, 189, 248]; // #38BDF8
+    pub const CYAN: Rgb = [125, 211, 252];
+    pub const VIOLET: Rgb = [0, 123, 255]; // #007BFF
     pub const MINT: Rgb = [110, 231, 168];
     pub const AMBER: Rgb = [255, 179, 71];
     pub const RED: Rgb = [255, 108, 108];

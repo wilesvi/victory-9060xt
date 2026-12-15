@@ -94,13 +94,13 @@ function Read-PresenceJson($Frame) {
 function New-PresenceActivity([bool]$Artwork, [bool]$Button = $true) {
     $activity = [ordered]@{
         type=0
-        details='JUGANDO EN PC - BY BOGDY 6 PC EDITION'
-        state='VIctory Bogdy V2.2'
+        details='JUGANDO EN PC - VIctory 9060 XT — by wiles'
+        state='VIctory 9060 XT — by wiles'
         timestamps=@{start=$script:started}
         instance=$false
     }
     if ($Artwork -and $script:ImageKey) {
-        $activity.assets=@{large_image=$script:ImageKey;large_text='BY BOGDY 6 PC EDITION'}
+        $activity.assets=@{large_image=$script:ImageKey;large_text='VIctory 9060 XT — by wiles'}
     }
     # Shown to others who look at the profile, not to the player.
     if ($Button) {

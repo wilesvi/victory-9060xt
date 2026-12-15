@@ -1,9 +1,9 @@
 //! Maintainer-requested visible identity. Upstream notices stay unchanged.
 
-pub const WINDOW_TITLE: &str = "GRAND THEFT AUTO 6 - BY BOGDY";
+pub const WINDOW_TITLE: &str = "VIctory 9060 XT — by wiles";
 
 /// The product name shown to the player (overlay headers, message boxes).
-pub const PRODUCT_NAME: &str = "BY BOGDY 6 PC EDITION";
+pub const PRODUCT_NAME: &str = "VIctory 9060 XT — by wiles";
 
 pub fn window_title_wide() -> &'static [u16] {
     static WORDS: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
@@ -12,8 +12,8 @@ pub fn window_title_wide() -> &'static [u16] {
 
 pub const ICON_SIZE: usize = 32;
 
-/// Original VI monogram, drawn from geometric pixel strokes and a sunset
-/// gradient. No title/company artwork or external bitmap is embedded.
+/// Original VI monogram, drawn from geometric pixel strokes and an
+/// electric-blue gradient. No title/company artwork or external bitmap is embedded.
 pub const fn icon_bgra() -> [u8; ICON_SIZE * ICON_SIZE * 4] {
     let mut pixels = [0; ICON_SIZE * ICON_SIZE * 4];
     let v = [
@@ -25,9 +25,10 @@ pub const fn icon_bgra() -> [u8; ICON_SIZE * ICON_SIZE * 4] {
         let mut x = 0;
         while x < ICON_SIZE {
             let at = (y * ICON_SIZE + x) * 4;
-            pixels[at] = (110 - y * 2) as u8;
-            pixels[at + 1] = (40 + y * 2) as u8;
-            pixels[at + 2] = (83 + y * 4) as u8;
+            // Electric blue (BGRA): #007BFF at the top to #38BDF8 at the bottom.
+            pixels[at] = (255 - y * 4 / 32) as u8;
+            pixels[at + 1] = (123 + y * 2) as u8;
+            pixels[at + 2] = (y * 2) as u8;
             pixels[at + 3] = 255;
             let row = y.saturating_sub(7) / 2;
             let in_v =
@@ -40,9 +41,9 @@ pub const fn icon_bgra() -> [u8; ICON_SIZE * ICON_SIZE * 4] {
                 pixels[at + 2] = 255;
             }
             if y == 25 && x >= 5 && x < 27 {
-                pixels[at] = 230;
-                pixels[at + 1] = 220;
-                pixels[at + 2] = 70;
+                pixels[at] = 248;
+                pixels[at + 1] = 189;
+                pixels[at + 2] = 56;
             }
             x += 1;
         }

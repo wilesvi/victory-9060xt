@@ -617,14 +617,14 @@ mod sampler {
             Pool::FedHeap => neon::CYAN,
             Pool::Geometry => neon::VIOLET,
             Pool::RayTracing => neon::RED,
-            Pool::Bind => [45, 212, 191],
-            Pool::FrameGen => [244, 114, 182],
-            Pool::Sharpen => [134, 239, 172],
-            Pool::RayReconstruction => [129, 140, 248],
-            Pool::Upload => [163, 230, 53],
-            Pool::ReadBack => [214, 178, 138],
-            Pool::Diagnostics => [168, 159, 150],
-            Pool::AliasPool => [253, 224, 71],
+            Pool::Bind => [45, 150, 255],
+            Pool::FrameGen => [0, 170, 255],
+            Pool::Sharpen => [110, 200, 255],
+            Pool::RayReconstruction => [80, 120, 255],
+            Pool::Upload => [100, 170, 220],
+            Pool::ReadBack => [90, 110, 140],
+            Pool::Diagnostics => [120, 135, 160],
+            Pool::AliasPool => [170, 200, 230],
         }
     }
 
@@ -668,7 +668,7 @@ mod sampler {
         let mut parts: Vec<(&'static str, u64, Rgb)> =
             a.largest(Place::Card).into_iter().map(|(p, bytes)| (p.name(), bytes, colour(p))).collect();
         if a.free[Place::Card as usize] > 0 {
-            parts.push((tr("perf.free", "heaps' free space"), a.free[Place::Card as usize], [74, 68, 92]));
+            parts.push((tr("perf.free", "heaps' free space"), a.free[Place::Card as usize], [45, 60, 85]));
         }
         pool_parts(parts, used)
     }
@@ -727,9 +727,9 @@ mod sampler {
         // The wordmark.
         s.flow(PAD, 24.0, Align::Left, 8.0, vec![
             Part::Text { text: "VICTORY".into(), size: 19.0, weight: Weight::Display, colour: neon::IVORY, spacing: 2.0 },
-            Part::Text { text: "AMD".into(), size: 19.0, weight: Weight::Display, colour: neon::GOLD, spacing: 2.0 },
+            Part::Text { text: "9060 XT".into(), size: 19.0, weight: Weight::Display, colour: neon::GOLD, spacing: 2.0 },
         ]);
-        s.flow(WIDTH - PAD, 24.0, Align::Right, 0.0, vec![Part::Chip { text: "BY BOGDY".into(), size: 13.0, colour: neon::PINK }]);
+        s.flow(WIDTH - PAD, 24.0, Align::Right, 0.0, vec![Part::Chip { text: "BY WILES".into(), size: 13.0, colour: neon::PINK }]);
         let mut y = 44.0;
         // The frame rate, large.
         card(&mut s, y, 92.0);
@@ -1020,7 +1020,7 @@ mod sampler {
             s.minute = VecDeque::from([20.0, 30.0]);
             s.times.clone_from(&s.minute);
             assert_eq!(s.readout().rate.unwrap().0.round(), 40.0);
-            assert!(s.panel().texts().contains("BY BOGDY"));
+            assert!(s.panel().texts().contains("BY WILES"));
         }
 
         /// The panel with made-up figures, written to `BOGDY_UI_SNAPSHOT`.
