@@ -1729,6 +1729,9 @@ async function loadMemoryAdvice() {
   if (memAdvice) renderMemory();
 }
 function isV22(tag) {
+  // Our own v1.x releases are the v2.2+ engine under our tags (as the backend's
+  // self-contained check already treats them).
+  if (/^v1(?:\.\d+)?(?:\.\d+)?$/.test(tag || '')) return true;
   const m = /^v?(\d+)\.(\d+)\.(\d+)/.exec(tag || '');
   if (!m) return false;
   const [maj, min] = [Number(m[1]), Number(m[2])];
