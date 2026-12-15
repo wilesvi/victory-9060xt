@@ -885,6 +885,7 @@ pub fn prepare() -> Result<String, String> {
     if !succeeded(result) {
         return Err(format!("NGX init refused ({result:#x}; core {core})"));
     }
+    let held = lock();
     let layout = probe(allocate, destroy).ok_or("NGX's parameter maps have neither known layout")?;
     let mut caps = std::ptr::null_mut();
     // SAFETY: the export; it writes the map's pointer.
@@ -900,6 +901,7 @@ pub fn prepare() -> Result<String, String> {
     let rr_available = rr_capable && rr_runtime_present(model.as_deref());
     // SAFETY: a map from `get_capability`, which the caller destroys.
     unsafe { destroy(caps) };
+    drop(held);
     if old_driver.is_some_and(|v| v != 0) {
         return Err("DLSS needs a newer driver".to_owned());
     }
@@ -1814,11 +1816,25 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let mut ran = false;
         crate::list::with_state(title_list, |list, state| {
             ran = true;
+            // The title's reactive mask (`BOGDY_XESS_REACTIVE`), moved for the
+            // read where its state asks and moved back when this ends.
+            let mask_state = (crate::xess::reactive_wanted()
+                && !title_mask.is_null()
+                && crate::resource::host_side(title_mask).is_some())
+                .then(|| read::<u32>(desc, MASK_STATE));
+            let mask_alias = mask_state.and_then(|_| crate::resource::alias_of(title_mask));
+            let (reactive, _restore) = reactive_input(
+                mask_state,
+                mask_alias.is_some(),
+                |from, to| crate::barriers::title_transition(list, title_mask as usize, u32::MAX, from, to),
+                || resolved_input(list, title_mask, mask_alias).map(ID3D12Resource::as_raw),
+            );
             let asked = crate::xess::Dispatch {
                 color,
                 depth,
                 vectors,
                 exposure,
+                reactive: reactive.unwrap_or(std::ptr::null_mut()),
                 output: out,
                 jitter,
                 vectors_scale: scale,

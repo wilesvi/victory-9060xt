@@ -1784,6 +1784,14 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             removed = true;
             text.push_str(&format!("; device removed: {e}"));
+            // What a player's report needs: the reason by name, the card and
+            // driver, its memory and the settings (V2.1's summary, lost in V2.2).
+            text.push_str(&format!("\n  removal summary: {}", host.removal_summary(&e)));
+            // A copy, upload or view thread can see the removal before a
+            // submitting thread does: DRED is read here too.
+            if dred_on() && !has_dred_report(&text) {
+                text.push_str(&host.removal_data(&[]));
+            }
             log_removal_context();
         }
         match host.log_messages() {
@@ -1827,6 +1835,100 @@ fn vkd3d_reports_faults() -> Option<String> {
         .split([',', ';'])
         .any(|o| o == "fault" || o == "breadcrumbs" || o == "breadcrumbs_sync" || o == "breadcrumbs_trace")
         .then_some(config)
+}
+
+/// Whether a failure's text already holds a DRED report from a submission
+/// path (`removal_data`).
+fn has_dred_report(text: &str) -> bool {
+    ["; page fault", "; breadcrumbs", "; no device-removed data", "; no breadcrumbs"]
+        .iter()
+        .any(|marker| text.contains(marker))
+}
+
+/// The name of a device removal reason (`GetDeviceRemovedReason`).
+fn removal_reason_name(code: i32) -> &'static str {
+    match code as u32 {
+        0x887A_0006 => "DXGI_ERROR_DEVICE_HUNG (GPU timeout / TDR: a command ran too long or never ended)",
+        0x887A_0007 => "DXGI_ERROR_DEVICE_RESET (bad command or the GPU was reset)",
+        0x887A_0005 => "DXGI_ERROR_DEVICE_REMOVED (driver update, GPU removed or reset)",
+        0x887A_0020 => "DXGI_ERROR_DRIVER_INTERNAL_ERROR (driver internal error)",
+        0x887A_0001 => "DXGI_ERROR_INVALID_CALL",
+        0x8007_000E => "E_OUTOFMEMORY (out of memory)",
+        _ => "unknown removal reason",
+    }
+}
+
+/// Settings that change what the card runs: the `BOGDY_`/`VICTORY_`/`FFX_`
+/// variables set, for the removal summary. Paths are cut to their last part.
+fn mode_settings() -> String {
+    let mut set: Vec<String> = std::env::vars()
+        .filter(|(k, _)| k.starts_with("BOGDY_") || k.starts_with("VICTORY_") || k.starts_with("FFX_"))
+        .map(|(k, v)| {
+            let v = v.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or_default();
+            let v: String = v.chars().take(40).collect();
+            format!("{k}={v}")
+        })
+        .collect();
+    set.sort();
+    if set.is_empty() { "defaults".to_owned() } else { set.join(" ") }
+}
+
+impl Host {
+    /// One line on a device removal for crashes.log: the reason by name,
+    /// the card and its driver, the card's memory as the system accounts
+    /// it, the settings, and whether device-removed data (DRED) was on.
+    fn removal_summary(&self, reason: &windows::core::Error) -> String {
+        let code = reason.code().0;
+        let mut text = format!("reason {:#010X} {}", code as u32, removal_reason_name(code));
+        if let Some(adapter) = &self.adapter {
+            // SAFETY: plain queries that fill our structures.
+            unsafe {
+                if let Ok(d) = adapter.GetDesc1() {
+                    let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+                    let name = String::from_utf16_lossy(&d.Description[..end]);
+                    text.push_str(&format!(
+                        "; card {name} (vendor {:#06x} device {:#06x}), {} MB own memory",
+                        d.VendorId,
+                        d.DeviceId,
+                        d.DedicatedVideoMemory >> 20
+                    ));
+                }
+                if let Ok(v) = adapter.CheckInterfaceSupport(&IDXGIDevice::IID) {
+                    let v = v as u64;
+                    text.push_str(&format!(
+                        "; driver {}.{}.{}.{}",
+                        v >> 48,
+                        (v >> 32) & 0xFFFF,
+                        (v >> 16) & 0xFFFF,
+                        v & 0xFFFF
+                    ));
+                }
+            }
+        }
+        match self.video_memory() {
+            Some([budget, used, _shared_budget, shared]) => text.push_str(&format!(
+                "; card memory {} of {} MB budget ({}%), {} MB in shared memory",
+                used >> 20,
+                budget >> 20,
+                if budget > 0 { used * 100 / budget } else { 0 },
+                shared >> 20
+            )),
+            None => text.push_str("; card memory unknown"),
+        }
+        text.push_str(&format!("; settings: {}", mode_settings()));
+        if !dred_hw_on() {
+            text.push_str("; DRED off (run with BOGDY_D3D12_DRED=1 to name the command that failed)");
+        }
+        text
+    }
+}
+
+#[test]
+fn a_removal_is_named_and_a_dred_report_is_not_repeated() {
+    assert!(removal_reason_name(0x887A_0005u32 as i32).starts_with("DXGI_ERROR_DEVICE_REMOVED"));
+    assert!(removal_reason_name(0x887A_0006u32 as i32).starts_with("DXGI_ERROR_DEVICE_HUNG"));
+    assert!(has_dred_report("removed; page fault at GPU address 0x1"));
+    assert!(!has_dred_report("host GPU device removed after a submission"));
 }
 
 // Retain the first initialization failure. Optional consumers may decline
@@ -3217,8 +3319,8 @@ fn record_twin_copy(
             } else if sub[1] == 0 {
                 list.CopyTextureRegion(&subresource(to, sub[0]), 0, 0, 0, &subresource(from, sub[0]), None);
             } else {
-                for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
-                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
+                for slice in sub[2]..sub[2].saturating_add(sub[3]).min(slices) {
+                    for mip in sub[0]..sub[0].saturating_add(sub[1]).min(mips) {
                         let index = mip + slice * mips;
                         list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &subresource(from, index), None);
                     }
@@ -8850,25 +8952,22 @@ impl Host {
                                 if let Op::GpuUpload { prepared, subresource, .. } = &ops[op_idx] {
                                     // SAFETY: the list is open and buffers/gpu_holds retain
                                     // prepared resources through submission.
-                                    crate::detile_gpu::record(&list, prepared);
-                                    let to = D3D12_TEXTURE_COPY_LOCATION {
-                                        pResource: std::mem::transmute_copy(&seen[into].texture),
-                                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *subresource },
-                                    };
-                                    let from = D3D12_TEXTURE_COPY_LOCATION {
-                                        pResource: std::mem::transmute_copy(&prepared.output),
-                                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: prepared.footprint },
-                                    };
-                                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-                                    // The arena can hold another mip in this list or a
-                                    // later submission; each segment starts in common.
-                                    list.ResourceBarrier(&[transition(
-                                        &prepared.output,
-                                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                        D3D12_RESOURCE_STATE_COMMON,
-                                    )]);
+                                    let one: [&crate::detile_gpu::Prepared; 1] = [prepared];
+                                    // Each arena segment starts and ends in common: it can hold
+                                    // another mip in this list or a later submission.
+                                    crate::detile_gpu::record_wave(&list, &one, |p| Some(*p), |prepared| {
+                                        let to = D3D12_TEXTURE_COPY_LOCATION {
+                                            pResource: std::mem::transmute_copy(&seen[into].texture),
+                                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *subresource },
+                                        };
+                                        let from = D3D12_TEXTURE_COPY_LOCATION {
+                                            pResource: std::mem::transmute_copy(&prepared.output),
+                                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: prepared.footprint },
+                                        };
+                                        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                    });
                                 }
                             }
                             ResolvedOp::Copy { op_idx, from: f, into: i } => {
@@ -15710,10 +15809,12 @@ impl Meter {
                 du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
                 du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
             );
+            // What the list-work cuts saved this interval (empty when nothing was cut or seen).
+            let cuts = crate::emptywork::report(frames);
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
-                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
+                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions{cuts}",
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();

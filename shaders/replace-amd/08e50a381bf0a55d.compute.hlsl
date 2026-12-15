@@ -786,12 +786,14 @@ void comp_main()
                                             {
                                                 // The title's stop (console 0x1E4C, v_cmp_le_u32 s67, v21; s67 = cb +0x1AC, _1005): a lane whose count has
                                                 // reached the cap leaves the walk with its committed state.
+#ifndef AMD_VARIANT_NO_CAND_CAP
                                                 // Host candidate stop (header): ends the query as a finished one, no cap flag.
                                                 if (rq1_n >= 4095u)
                                                 {
                                                     rq.Abort();
                                                     break;
                                                 }
+#endif
                                                 if (_1005 <= rq1_n)
                                                 {
                                                     rq.Abort();
@@ -2498,12 +2500,14 @@ void comp_main()
                                             {
                                                 // The title's stop (console 0x35B4, v_cmp_le_u32 s67, v21; s67 = cb +0x1AC, _1005): a lane whose count has
                                                 // reached the cap leaves the walk with its committed state.
+#ifndef AMD_VARIANT_NO_CAND_CAP
                                                 // Host candidate stop (header): ends the query as a finished one, no cap flag.
                                                 if (rq2_n >= 4095u)
                                                 {
                                                     rq.Abort();
                                                     break;
                                                 }
+#endif
                                                 if (_1005 <= rq2_n)
                                                 {
                                                     rq.Abort();
@@ -5284,12 +5288,14 @@ void comp_main()
                                                 {
                                                     // The title's stop (console 0x61B4, v_cmp_le_u32 s67, v31; s67 = cb +0x1AC, _1005): a lane whose count has
                                                     // reached the cap leaves the walk with its committed state.
+#ifndef AMD_VARIANT_NO_CAND_CAP
                                                     // Host candidate stop (header): ends the query as a finished one, no cap flag.
                                                     if (rq3_n >= 4095u)
                                                     {
                                                         rq.Abort();
                                                         break;
                                                     }
+#endif
                                                     if (_1005 <= rq3_n)
                                                     {
                                                         rq.Abort();

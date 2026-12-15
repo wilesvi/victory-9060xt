@@ -63,7 +63,7 @@ const RECORD_HEAD: usize = 4 + 4 + KEY;
 const QUEUE_BYTES: u64 = 256 << 20;
 const DEFAULT_CAP_GB: u64 = 256;
 /// Payloads up to this size are merged with their record header into one write.
-const WRITE_MERGE_MAX: usize = 16 << 10;
+const WRITE_MERGE_MAX: usize = 64 << 10;
 /// Maximum entries and payload bytes coalesced into one index write (the
 /// batched writer): the writer drains a FIFO prefix under both caps, writes
 /// the data records, then flushes every index record in one write.
@@ -603,7 +603,7 @@ fn append_batch(
 fn take_batch(queue: &mut VecDeque<Entry>, batch: &mut Vec<Entry>) {
     let mut bytes = 0;
     let mut count = 0;
-    for entry in queue.iter().take(WRITE_BATCH_MAX) {
+    for entry in queue.iter().take(batch_max()) {
         let next = bytes + entry.bytes.data.len();
         if count != 0 && next > WRITE_BATCH_BYTES {
             break;
@@ -612,6 +612,19 @@ fn take_batch(queue: &mut VecDeque<Entry>, batch: &mut Vec<Entry>) {
         count += 1;
     }
     batch.extend(queue.drain(..count));
+}
+
+/// Entries per batch; `BOGDY_DSTORAGE_STORE_BATCH=0` writes them one by
+/// one, as before.
+fn batch_max() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        if std::env::var("BOGDY_DSTORAGE_STORE_BATCH").is_ok_and(|v| v.trim() == "0") {
+            1
+        } else {
+            WRITE_BATCH_MAX
+        }
+    })
 }
 
 /// The writer: drains queued entries in batches, writes `data.bin` records

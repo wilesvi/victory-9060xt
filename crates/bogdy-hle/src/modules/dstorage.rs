@@ -538,6 +538,8 @@ struct Lanes {
     clock: [u64; 4],
     now: u64,
     lane_now: [u64; 4],
+    /// Threads currently waiting on `Scheduler::finished` (`queue` full / `close_lane`).
+    finished_waiters: usize,
 }
 
 /// A queue's requests in the scheduler.
@@ -650,6 +652,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     clock: [0; 4],
                     now: 0,
                     lane_now: [0; 4],
+                    finished_waiters: 0,
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -816,7 +819,47 @@ fn work(scheduler: &'static Scheduler) {
         lanes = scheduler.lock();
         lanes.finish(&job, result.map(drop));
         scheduler.wake_staging(&mut lanes);
-        scheduler.finished.notify_all();
+        if lanes.finished_waiters > 0 {
+            scheduler.finished.notify_all();
+        }
+        // The read is finished and published; before the next one a worker
+        // leaves the processors to the translators a submission waits
+        // for (`BOGDY_DSTORAGE_YIELD_MS`, off by default).
+        if yield_cap_ms() != 0 && bogdy_gpu::thin_submitting() {
+            drop(lanes);
+            yield_to_translators();
+            lanes = scheduler.lock();
+        }
+    }
+}
+
+/// `BOGDY_DSTORAGE_YIELD_MS=N` (AMD card only; unset or 0: off): after each
+/// read, a decompression worker waits (in 0.25 ms steps, at most N ms, 20 at
+/// most) while a submission of the title is waiting for the translators of its
+/// lists, so the twelve workers do not share the processors with the six threads
+/// the frame is waiting for. Reads are only delayed, never dropped or reordered.
+fn yield_cap_ms() -> u64 {
+    static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        if bogdy_gpu::vendor::card_vendor() != Some(bogdy_gpu::vendor::AMD) {
+            return 0;
+        }
+        let ms = yield_ms_for(std::env::var("BOGDY_DSTORAGE_YIELD_MS").ok().as_deref());
+        if ms != 0 {
+            tracing::info!(ms, "dstorage: workers yield to the list translators while a submission waits (BOGDY_DSTORAGE_YIELD_MS)");
+        }
+        ms
+    })
+}
+
+fn yield_ms_for(asked: Option<&str>) -> u64 {
+    asked.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(20)
+}
+
+fn yield_to_translators() {
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(yield_cap_ms());
+    while bogdy_gpu::thin_submitting() && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_micros(250));
     }
 }
 
@@ -1067,13 +1110,17 @@ impl Scheduler {
             self.wake_staging(&mut lanes);
         }
         while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
+            lanes.finished_waiters += 1;
             lanes = self
                 .finished
                 .wait(lanes)
                 .unwrap_or_else(|e| e.into_inner());
+            lanes.finished_waiters -= 1;
         }
         lanes.lanes.remove(&id);
-        self.finished.notify_all();
+        if lanes.finished_waiters > 0 {
+            self.finished.notify_all();
+        }
         drop(lanes);
         drop(dropped_requests);
         for into in dropped {
@@ -1305,10 +1352,12 @@ fn queue(this: QueueRef, command: Command) {
             scheduler.work.notify_all();
             continue;
         }
+        lanes.finished_waiters += 1;
         lanes = scheduler
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
+        lanes.finished_waiters -= 1;
     }
     let Some(lane) = lanes.lanes.get_mut(&id) else {
         drop(lanes);
@@ -1915,6 +1964,7 @@ mod queue_tests {
             clock: [0; 4],
             now: 0,
             lane_now: [0; 4],
+            finished_waiters: 0,
         }
     }
 

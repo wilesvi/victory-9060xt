@@ -838,6 +838,256 @@ impl UniformJoins {
     }
 }
 
+/// Whether an instruction writes a UAV that needs fencing at `s_barrier`.
+///
+/// FLAT/GLOBAL/SCRATCH share `Fields::Flat`; only GLOBAL accesses here target
+/// title memory. LDS-backed flat operations are not UAV writes.
+fn writes_uav(fields: &Fields, name: &str) -> bool {
+    let uav = matches!(fields, Fields::Image { .. } | Fields::Buffer { .. })
+        || (matches!(fields, Fields::Flat { lds: false, .. }) && name.starts_with("global_"));
+    uav && (name.contains("store") || name.contains("atomic"))
+}
+
+/// Abstract identity of a memory view for per-barrier UAV fence reachability analysis
+/// (upstream #5513; taken from MrEikka/jaxe).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ViewId {
+    TableSlot(usize, u32),
+    DynamicTable(usize),
+    Root(usize),
+    Any,
+}
+
+fn views_may_alias(a: ViewId, b: ViewId) -> bool {
+    match (a, b) {
+        (ViewId::Any, _) | (_, ViewId::Any) => true,
+        (ViewId::TableSlot(p1, o1), ViewId::TableSlot(p2, o2)) => p1 == p2 && o1 == o2,
+        (ViewId::DynamicTable(p1), ViewId::TableSlot(p2, _))
+        | (ViewId::TableSlot(p1, _), ViewId::DynamicTable(p2))
+        | (ViewId::DynamicTable(p1), ViewId::DynamicTable(p2)) => p1 == p2,
+        (ViewId::Root(p1), ViewId::Root(p2)) => p1 == p2,
+        _ => false,
+    }
+}
+
+fn collect_view_ids(src: &Source, scalar: &HashMap<Site, Address>, out: &mut Vec<ViewId>) {
+    match src {
+        Source::Loaded { load, first } | Source::Fetched { load, first } => {
+            if let Some(addr) = scalar.get(load) {
+                if addr.dynamic.is_none() {
+                    out.push(ViewId::TableSlot(
+                        addr.param,
+                        addr.offset.wrapping_add(4 * u32::from(*first)),
+                    ));
+                } else {
+                    out.push(ViewId::DynamicTable(addr.param));
+                }
+            } else {
+                out.push(ViewId::Any);
+            }
+        }
+        Source::Built { address, .. } => out.push(ViewId::Root(address.param)),
+        Source::Constant(_) => {}
+        Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } => {
+            for a in args {
+                collect_view_ids(a, scalar, out);
+            }
+        }
+        Source::LanePhi { args, .. } => {
+            for a in args.iter().flatten() {
+                collect_view_ids(a, scalar, out);
+            }
+        }
+    }
+}
+
+fn is_static_cbv(src: &Source, scalar: &HashMap<Site, Address>, native: &NativeProgram) -> bool {
+    let (param, dword) = match src {
+        Source::Loaded { load, first } | Source::Fetched { load, first } => {
+            let Some(addr) = scalar.get(load) else { return false };
+            if addr.dynamic.is_some() {
+                return false;
+            }
+            (addr.param, addr.offset.wrapping_add(4 * u32::from(*first)) / 4)
+        }
+        Source::Built { address, .. } => {
+            let Some(rp) = native.layout.get(address.param) else { return false };
+            if rp.root != RootType::Descriptor {
+                return false;
+            }
+            return native
+                .used
+                .iter()
+                .find(|u| u.user_data == rp.user_data)
+                .is_some_and(|u| u.kind == ResourceType::Cbv);
+        }
+        _ => return false,
+    };
+    let Some(rp) = native.layout.get(param) else { return false };
+    if rp.root != RootType::Table {
+        return false;
+    }
+    native.used.iter().any(|u| {
+        u.root == RootType::Table
+            && u.user_data == rp.user_data
+            && dword >= u.table_offset_dwords
+            && dword < u.table_offset_dwords.saturating_add(u32::from(u.dwords))
+            && u.kind == ResourceType::Cbv
+    })
+}
+
+/// Per-barrier CFG reachability analysis for `s_barrier` UAV fences (upstream #5513; taken from MrEikka/jaxe).
+/// Returns only `s_barrier` sites that bridge a prior UAV write to a subsequent aliasing
+/// memory read, any atomic, or another UAV write; LDS-only barriers stay `1 | 8`.
+fn analyze_barrier_uav_fences(
+    p: &Program,
+    descriptors: &HashMap<(Site, bool), &Source>,
+    scalar: &HashMap<Site, Address>,
+    native: &NativeProgram,
+) -> HashSet<Site> {
+    let mut out = HashSet::new();
+    let mut barriers: Vec<Site> = Vec::new();
+    let mut writes: Vec<(Site, Vec<ViewId>)> = Vec::new();
+    let mut after_ops: Vec<(Site, Vec<ViewId>, bool, bool)> = Vec::new();
+
+    for (b, blk) in p.blocks.iter().enumerate() {
+        for (i, inst) in blk.insts.iter().enumerate() {
+            let name = inst.name();
+            if name == "s_barrier" {
+                barriers.push((b, i));
+                continue;
+            }
+            let site = (b, i);
+            let is_write = writes_uav(&inst.fields, name);
+            let is_atomic = name.contains("atomic");
+            let is_flat_global = matches!(inst.fields, Fields::Flat { lds: false, .. })
+                && name.starts_with("global_");
+            let is_smem_memory = matches!(inst.fields, Fields::Smem { .. })
+                && scalar.get(&site).is_some_and(|a| a.param == MEMORY);
+            let is_read = match &inst.fields {
+                Fields::Image { .. } => {
+                    name.contains("load")
+                        || name.contains("sample")
+                        || name.contains("gather")
+                        || name.contains("atomic")
+                        || name.starts_with("image_bvh")
+                }
+                Fields::Buffer { .. } => name.contains("load") || name.contains("atomic"),
+                Fields::Smem { .. } => name.starts_with("s_buffer_load") || is_smem_memory,
+                Fields::Flat { lds: false, .. } if name.starts_with("global_") => {
+                    name.contains("load") || name.contains("atomic")
+                }
+                _ => false,
+            };
+            if !is_write && !is_read {
+                continue;
+            }
+            let mut views = Vec::new();
+            let mut static_cbv = false;
+            if is_flat_global || is_smem_memory {
+                views.push(ViewId::Any);
+            } else if let Some(&src) = descriptors.get(&(site, false)) {
+                if !is_write && is_static_cbv(src, scalar, native) {
+                    static_cbv = true;
+                }
+                collect_view_ids(src, scalar, &mut views);
+                if views.is_empty() {
+                    views.push(ViewId::Any);
+                }
+            } else {
+                views.push(ViewId::Any);
+            }
+            if is_write {
+                writes.push((site, views.clone()));
+            }
+            if !static_cbv {
+                after_ops.push((site, views, is_atomic, is_write));
+            }
+        }
+    }
+
+    if barriers.is_empty() || writes.is_empty() || after_ops.is_empty() {
+        return out;
+    }
+
+    let n = p.blocks.len();
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (v, blk) in p.blocks.iter().enumerate() {
+        for &u in &blk.preds {
+            if u < n {
+                succs[u].push(v);
+            }
+        }
+    }
+    let words = n.div_ceil(64);
+    let mut reach: Vec<Vec<u64>> = vec![vec![0u64; words]; n];
+    let mut stack = Vec::new();
+    for u in 0..n {
+        stack.clear();
+        for &s in &succs[u] {
+            let mask = 1u64 << (s & 63);
+            if reach[u][s >> 6] & mask == 0 {
+                reach[u][s >> 6] |= mask;
+                stack.push(s);
+            }
+        }
+        while let Some(cur) = stack.pop() {
+            for &nxt in &succs[cur] {
+                let mask = 1u64 << (nxt & 63);
+                if reach[u][nxt >> 6] & mask == 0 {
+                    reach[u][nxt >> 6] |= mask;
+                    stack.push(nxt);
+                }
+            }
+        }
+    }
+    let can_reach = |from: usize, to: usize| -> bool {
+        (reach[from][to >> 6] >> (to & 63)) & 1 != 0
+    };
+
+    for &(bb, bi) in &barriers {
+        let mut before_writes: Vec<&[ViewId]> = Vec::new();
+        for ((wb, wi), wv) in &writes {
+            if (*wb == bb && *wi < bi) || can_reach(*wb, bb) {
+                before_writes.push(wv.as_slice());
+            }
+        }
+        if before_writes.is_empty() {
+            continue;
+        }
+        let mut need_fence = false;
+        'ops: for ((rb, ri), rv, is_atomic, is_uav_write) in &after_ops {
+            if !((*rb == bb && *ri > bi) || can_reach(bb, *rb)) {
+                continue;
+            }
+            for wv in &before_writes {
+                let aliases = wv
+                    .iter()
+                    .any(|&w| rv.iter().any(|&r| views_may_alias(w, r)));
+                if aliases || *is_atomic || *is_uav_write {
+                    need_fence = true;
+                    break 'ops;
+                }
+            }
+        }
+        if need_fence {
+            out.insert((bb, bi));
+        }
+    }
+    out
+}
+
+/// `BOGDY_BARRIER_FENCE=precise` (AMD, off): an `s_barrier` fences the UAVs only
+/// where [`analyze_barrier_uav_fences`] finds a UAV write before it that
+/// something after it may see, not in every program that writes UAVs. The test
+/// takes different table slots for different memory, so it stays off until
+/// measured and compared in the title.
+fn precise_barrier_fence() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    super::host_is_amd()
+        && *ON.get_or_init(|| std::env::var("BOGDY_BARRIER_FENCE").is_ok_and(|v| v.trim() == "precise"))
+}
+
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     let _zone = bogdy_tracy::zone!("shader: lower");
     let shared = Shared::of(parts);
@@ -1129,6 +1379,8 @@ struct Lower<'a> {
     tail: Vec<Option<usize>>,
     /// The program writes UAVs: barriers fence them too.
     writes_uavs: bool,
+    /// With [`precise_barrier_fence`], the `s_barrier`s that need that fence.
+    barrier_uav_fence: Option<HashSet<Site>>,
     /// src0 of the current instruction as DPP fetched it.
     src0: Option<V>,
     /// Compute code that reads other lanes: thread ids follow the host
@@ -2920,6 +3172,15 @@ pub fn host_is_rdna2() -> bool {
 }
 
 /// A switch that is on for AMD hosts and off for others unless `name` says `0` or `1`.
+/// `BOGDY_MESH_WAVE32=1` (AMD, off): a mesh program the console ran in waves of
+/// 32 declares `[WaveSize(32)]`. AMD's compiler otherwise builds it for waves of
+/// 64; on RDNA 4 MrEikka/jaxe reports higher occupancy this way (idea and switch
+/// from there; not measured here).
+fn mesh_wave32() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    host_is_amd() && *ON.get_or_init(|| std::env::var("BOGDY_MESH_WAVE32").is_ok_and(|v| v.trim() == "1"))
+}
+
 fn amd_switch(name: &str) -> bool {
     match std::env::var(name).ok().as_deref().map(str::trim) {
         Some("1") => true,
@@ -3721,6 +3982,9 @@ impl<'a> Lower<'a> {
         let mut no_barrier = HashSet::new();
         let (mut mesh_mode, mut mesh_plan, mut mesh_class) = (MeshExact::Off, None, None);
         if let StageIo::Ms(ms) = &x.native.io {
+            if mesh_wave32() && !x.native.wave64 {
+                s.wave_size = Some(32);
+            }
             mesh_mode = super::mesh_exact();
             if mesh_mode != MeshExact::Off {
                 let blocks: HashSet<usize> = x.io.exports.iter().map(|e| e.site.0).collect();
@@ -3873,6 +4137,16 @@ impl<'a> Lower<'a> {
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
             writes_uavs,
+            barrier_uav_fence: precise_barrier_fence().then(|| {
+                let descriptors: HashMap<(Site, bool), &Source> = x
+                    .res
+                    .descriptors
+                    .iter()
+                    .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
+                    .collect();
+                let scalar: HashMap<Site, Address> = x.res.scalar.iter().copied().collect();
+                analyze_barrier_uav_fences(p, &descriptors, &scalar, x.native)
+            }),
             src0: None,
             console_lanes,
             split_lds,
@@ -8611,7 +8885,9 @@ impl<'a> Lower<'a> {
                 // host, and NVIDIA's waits for every thread; the console's
                 // barrier is the wave's, and a wave that ended is not
                 // waited for.
-                let mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
+                let fence = self.writes_uavs
+                    && self.barrier_uav_fence.as_ref().is_none_or(|sites| sites.contains(&(b, i)));
+                let mode = if fence { 1 | 2 | 8 } else { 1 | 8 };
                 self.meets.push(b);
                 let mode = self.s.m.i32(mode);
                 let void = self.s.t.void;
@@ -17140,6 +17416,31 @@ pub(super) mod int_image_load_tests {
         })
         .expect("lower");
         lowered.dxil
+    }
+
+    /// How many `s_barrier`s of the program get a UAV fence with
+    /// `BOGDY_BARRIER_FENCE=precise`.
+    fn fenced_barriers(body: &[u32]) -> usize {
+        let native = image_program(body);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let descriptors = res
+            .descriptors
+            .iter()
+            .map(|d| ((d.site, d.role == crate::resource::Role::Sampler), &d.source))
+            .collect();
+        let scalar = res.scalar.iter().copied().collect();
+        super::analyze_barrier_uav_fences(&p, &descriptors, &scalar, &native).len()
+    }
+
+    #[test]
+    fn a_barrier_fences_uavs_only_between_a_write_and_its_use() {
+        const S_BARRIER: u32 = 0xBF8A_0000;
+        // `image_program` ends in a buffer store: the write after the barrier.
+        assert_eq!(fenced_barriers(&[S_BARRIER]), 0, "no write before it");
+        let store = buffer_store_dword(0, 8, 0);
+        assert_eq!(fenced_barriers(&[store[0], store[1], S_BARRIER]), 1, "write, barrier, write");
     }
 
     fn emit_image_load_cs_with(load: [u32; 2], body: &[u32]) -> Vec<u8> {

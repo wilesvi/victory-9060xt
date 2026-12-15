@@ -21,6 +21,7 @@ pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
+mod emptywork;
 mod askwhy;
 mod texheap;
 mod barriers;
@@ -39,6 +40,12 @@ mod adapter;
 pub mod vendor;
 mod cores;
 pub use cores::{core_threads_main, core_threads_main_started, core_threads_title};
+
+/// Whether a submission of the title is waiting now for its lists to be
+/// translated by threads of ours (`BOGDY_DSTORAGE_YIELD_MS` reads it).
+pub fn thin_submitting() -> bool {
+    list::thin_submitting()
+}
 mod tdr;
 // VIctory Bogdy V2.0: AMD Radeon Anti-Lag 2 (AMD path only).
 pub mod antilag;

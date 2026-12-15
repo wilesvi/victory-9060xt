@@ -1264,12 +1264,14 @@ void comp_main()
                                                 // The title's stop (console 0xCEC-0xD14): a pass a candidate; at the cap (cb +0x1AC, _1008 <= the
                                                 // count) the cap flag is all ones and the query ends.
                                                 _5685 += 1u;
+#ifndef AMD_VARIANT_NO_CAND_CAP
                                                 // Host candidate stop (header): ends the query as a finished one, no cap flag.
                                                 if (_5685 >= 4095u)
                                                 {
                                                     rq.Abort();
                                                     break;
                                                 }
+#endif
                                                 if (_1008 <= _5685)
                                                 {
                                                     _6063 = 4294967295u;
@@ -4080,12 +4082,14 @@ void comp_main()
                                                 // The title's stop (console 0x24AC-0x24D4): a pass a candidate; at the cap (cb +0x1AC, _1008 <= the
                                                 // count) the cap flag is all ones and the query ends.
                                                 _1259 += 1u;
+#ifndef AMD_VARIANT_NO_CAND_CAP
                                                 // Host candidate stop (header): ends the query as a finished one, no cap flag.
                                                 if (_1259 >= 4095u)
                                                 {
                                                     rq.Abort();
                                                     break;
                                                 }
+#endif
                                                 if (_1008 <= _1259)
                                                 {
                                                     _1644 = 4294967295u;
@@ -7803,12 +7807,14 @@ void comp_main()
                                                     // The title's stop (console 0x4EDC-0x4F04): a pass a candidate; at the cap (cb +0x1AC, _1008 <= the
                                                     // count) the cap flag is all ones and the query ends.
                                                     _12462 += 1u;
+#ifndef AMD_VARIANT_NO_CAND_CAP
                                                     // Host candidate stop (header): ends the query as a finished one, no cap flag.
                                                     if (_12462 >= 4095u)
                                                     {
                                                         rq.Abort();
                                                         break;
                                                     }
+#endif
                                                     if (_1008 <= _12462)
                                                     {
                                                         _12815 = 4294967295u;

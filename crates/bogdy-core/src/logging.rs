@@ -72,6 +72,9 @@ pub fn init() {
         .with(
             tracing_subscriber::fmt::layer()
                 .with_target(true)
+                // A full disk makes writes to the log fail; the library would then report that
+                // with eprintln!, which panics when stderr fails too and ends the game (#199).
+                .log_internal_errors(false)
                 .with_writer(std::io::stderr),
         )
         .try_init();

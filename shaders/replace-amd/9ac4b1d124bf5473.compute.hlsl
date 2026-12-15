@@ -864,6 +864,7 @@ void comp_main()
                                     // The title's stop: a pass counted (0xa9c), the walk left where the count has reached the cap
                                     // (`s_cmp_le_u32 s32, s39` at 0xaa4) with its flag set (0xab0-0xac8).
                                     _1151 += 1u;
+#ifndef AMD_VARIANT_NO_CAND_CAP
                                     // Host candidate stop (header): ends the query as a finished one, no cap flag.
                                     if (_1151 >= 4095u)
                                     {
@@ -872,6 +873,7 @@ void comp_main()
                                         _3319 = true;
                                         break;
                                     }
+#endif
                                     if (_cap <= _1151)
                                     {
                                         _1116.Abort();
@@ -1426,6 +1428,7 @@ void comp_main()
                                 // The title's stop: a pass counted (0x19e4), the walk left where the count has reached the cap
                                 // (`s_cmp_le_u32 s32, s38` at 0x19ec) with its flag set (0x19f8-0x1a10).
                                 _1449 += 1u;
+#ifndef AMD_VARIANT_NO_CAND_CAP
                                 // Host candidate stop (header): ends the query as a finished one, no cap flag.
                                 if (_1449 >= 4095u)
                                 {
@@ -1434,6 +1437,7 @@ void comp_main()
                                     _3323 = true;
                                     break;
                                 }
+#endif
                                 if (_cap <= _1449)
                                 {
                                     _1416.Abort();
@@ -1610,6 +1614,7 @@ void comp_main()
                                     // The title's stop: a pass counted (0x23bc), the walk left where the count has reached the cap
                                     // (`s_cmp_le_u32 s32, s24` at 0x23c4) with its flag set (0x23d0-0x23e4).
                                     _1638 += 1u;
+#ifndef AMD_VARIANT_NO_CAND_CAP
                                     // Host candidate stop (header): ends the query as a finished one, no cap flag.
                                     if (_1638 >= 4095u)
                                     {
@@ -1618,6 +1623,7 @@ void comp_main()
                                         _3327 = true;
                                         break;
                                     }
+#endif
                                     if (_cap <= _1638)
                                     {
                                         _1606.Abort();

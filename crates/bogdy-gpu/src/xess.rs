@@ -110,6 +110,7 @@ const SUCCESS: i32 = 0;
 const HIGH_RES_MV: u32 = 1 << 0;
 const INVERTED_DEPTH: u32 = 1 << 1;
 const EXPOSURE_SCALE_TEXTURE: u32 = 1 << 2;
+const RESPONSIVE_PIXEL_MASK: u32 = 1 << 3;
 const LDR_INPUT_COLOR: u32 = 1 << 6;
 const JITTERED_MV: u32 = 1 << 7;
 const ENABLE_AUTOEXPOSURE: u32 = 1 << 8;
@@ -429,7 +430,10 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     // The pipelines for the flags the first dispatch most likely asks (no
     // exposure texture where the title asks for auto exposure), built
     // before the title's first frame needs them.
-    let predicted = init_flags(flags, flags & FFX_AUTO_EXPOSURE == 0);
+    let mut predicted = init_flags(flags, flags & FFX_AUTO_EXPOSURE == 0);
+    if reactive_wanted() {
+        predicted |= RESPONSIVE_PIXEL_MASK;
+    }
     let started = std::time::Instant::now();
     // SAFETY: a context the runtime made, no pipeline library.
     let built = unsafe { (api.build)(handle, std::ptr::null_mut(), true, predicted) };
@@ -465,6 +469,9 @@ pub(crate) struct Dispatch {
     pub depth: This,
     pub vectors: This,
     pub exposure: This,
+    /// The host copy of the title's reactive mask, in its read layout, or
+    /// null ([`reactive_wanted`]).
+    pub reactive: *mut c_void,
     pub output: This,
     pub jitter: [f32; 2],
     pub vectors_scale: [f32; 2],
@@ -472,6 +479,24 @@ pub(crate) struct Dispatch {
     pub upscale: [u32; 2],
     pub pre_exposure: f32,
     pub reset: bool,
+}
+
+/// `BOGDY_XESS_REACTIVE`: XeSS is given the title's reactive mask as its
+/// responsive pixel mask, as FSR and DLSS are (idea: vodka-rdna
+/// 1.4.1-pre.2). Off unless `1` or `on`: it changes the picture and has not
+/// been compared in the title.
+pub(crate) fn reactive_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = reactive_asked(std::env::var("BOGDY_XESS_REACTIVE").ok().as_deref());
+        tracing::info!(on, "XeSS responsive pixel mask (BOGDY_XESS_REACTIVE)");
+        on
+    })
+}
+
+/// Whether a value of `BOGDY_XESS_REACTIVE` turns the mask on.
+fn reactive_asked(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on"))
 }
 
 /// The jitter as passed: the title's, or flipped (`BOGDY_XESS_JITTER=negate`).
@@ -536,7 +561,8 @@ pub(crate) fn dispatch(
     let flags = match s.initialised {
         Some(flags) => flags,
         None => {
-            let flags = init_flags(ctx.flags, exposure.is_some());
+            let flags = init_flags(ctx.flags, exposure.is_some())
+                | if d.reactive.is_null() { 0 } else { RESPONSIVE_PIXEL_MASK };
             let params = InitParams {
                 output: ctx.output,
                 quality: ctx.quality,
@@ -609,12 +635,25 @@ pub(crate) fn dispatch(
     } else {
         std::ptr::null_mut()
     };
+    let responsive_mask = if flags & RESPONSIVE_PIXEL_MASK == 0 {
+        std::ptr::null_mut()
+    } else if d.reactive.is_null() {
+        // As for the exposure texture: the context asks it of every dispatch.
+        SKIPPED.fetch_add(1, Relaxed);
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!("XeSS: a dispatch without the reactive mask the context was initialised for recorded nothing (said once; counted)");
+        }
+        return Err(());
+    } else {
+        d.reactive
+    };
     let params = ExecuteParams {
         color: color.as_raw(),
         velocity: vectors.as_raw(),
         depth: depth.as_raw(),
         exposure_scale: exposure_texture,
-        responsive_mask: std::ptr::null_mut(),
+        responsive_mask,
         output: output.as_raw(),
         jitter,
         exposure: 1.0,
@@ -682,5 +721,16 @@ mod tests {
         assert_eq!(init_flags(0x29, false), INVERTED_DEPTH | ENABLE_AUTOEXPOSURE);
         assert_eq!(init_flags(0x29, true), INVERTED_DEPTH | ENABLE_AUTOEXPOSURE);
         assert_eq!(init_flags(FFX_DEPTH_INVERTED, true), LDR_INPUT_COLOR | INVERTED_DEPTH | EXPOSURE_SCALE_TEXTURE);
+    }
+}
+
+#[cfg(test)]
+mod reactive_switch_tests {
+    #[test]
+    fn the_reactive_mask_is_off_unless_asked() {
+        for off in [None, Some(""), Some("0"), Some("off")] {
+            assert!(!super::reactive_asked(off), "{off:?}");
+        }
+        assert!(super::reactive_asked(Some("1 ")) && super::reactive_asked(Some("ON")));
     }
 }

@@ -185,10 +185,14 @@ fn dxc() -> PathBuf {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str) -> Result<(), String> {
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str, define: Option<&str>) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
-    let run = Command::new(dxc)
-        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt, "-Qstrip_reflect"])
+    let mut command = Command::new(dxc);
+    command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt, "-Qstrip_reflect"]);
+    if let Some(define) = define {
+        command.args(["-D", &format!("{define}=1")]);
+    }
+    let run = command
         .arg(from)
         .arg("-Fo")
         .arg(&part)
@@ -203,7 +207,7 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str) -> Resu
 /// The loader checks beside the executable and two directories above it.
 /// Only the usual `target/<triple>/<profile>` layout reaches the packager's
 /// shader folder that way. Stage the same files beside other Cargo builds.
-fn stage_replacements(out: &Path, built: &[PathBuf]) {
+fn stage_replacements(out: &Path, built: &[PathBuf], variants: &[(&str, Vec<PathBuf>)]) {
     let cargo_out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
     // <profile>/build/bogdy-<hash>/out
     let Some(bin) = cargo_out.ancestors().nth(2)
@@ -228,13 +232,16 @@ fn stage_replacements(out: &Path, built: &[PathBuf]) {
         if sidecar.is_file() {
             stage(&dir.join("nvidia-od"), &[sidecar]);
         }
+        for (folder, files) in variants {
+            stage(&dir.join(folder), files);
+        }
     }
 }
 
 // The output directory is locked across builds. Within a build every job
 // owns a distinct destination (and staging file). Limit parallel DXC memory
 // use even on large machines, and keep cargo -j1 serial.
-fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, &str)>, failed: &mut Vec<String>) {
+fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, &str, Option<&str>)>, failed: &mut Vec<String>) {
     if jobs.is_empty() {
         return;
     }
@@ -248,7 +255,7 @@ fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, &str)>, failed: &mut Vec<Str
     let queue = std::sync::Mutex::new(jobs.into_iter());
     let worker = || {
         std::iter::from_fn(|| queue.lock().unwrap().next())
-            .filter_map(|(from, to, profile, opt)| compile(&compiler, from, &to, profile, opt).err())
+            .filter_map(|(from, to, profile, opt, define)| compile(&compiler, from, &to, profile, opt, define).err())
             .collect::<Vec<_>>()
     };
     std::thread::scope(|scope| {
@@ -260,6 +267,13 @@ fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, &str)>, failed: &mut Vec<Str
     });
     failed.sort_unstable();
 }
+
+/// The switchable forms of the AMD replacements: the folder each is compiled into (inside the set's folder) and
+/// the define that selects the form in the HLSL. `BOGDY_RT_CAND_CAP=0` reads `rt-uncapped` (no 4095-candidate
+/// stop in the ray query loops); `BOGDY_SHADOW_TILE_MERGE=1` reads `shadow-merge` (both Wave32 halves of a
+/// local shadow tile decide together). The layer's `shader_replace.rs` names the same folders.
+const AMD_VARIANTS: [(&str, &str); 2] =
+    [("rt-uncapped", "AMD_VARIANT_NO_CAND_CAP"), ("shadow-merge", "AMD_VARIANT_SHADOW_TILE_MERGE")];
 
 fn replacements() {
     // upstream's set (NVIDIA and other cards) and, VIctory Bogdy, the AMD set
@@ -294,6 +308,7 @@ fn replacements_in(set: &str, out_name: &str) {
     let mut jobs = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     let mut built = Vec::new();
+    let mut variant_built: Vec<(&str, Vec<PathBuf>)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -321,7 +336,7 @@ fn replacements_in(set: &str, out_name: &str) {
         }
         let fresh = |to: &Path| modified(to).is_some_and(|made| Some(made) >= from && Some(made) >= include);
         if !fresh(&to) {
-            jobs.push((path.as_path(), to, profile, "-O3"));
+            jobs.push((path.as_path(), to, profile, "-O3", None));
         }
         if name == "191ecaed66eea3b1.compute" {
             let dir = out.join("nvidia-od");
@@ -329,11 +344,33 @@ fn replacements_in(set: &str, out_name: &str) {
             println!("cargo:rerun-if-changed={}", dir.display());
             let od = dir.join(format!("{name}.dxil"));
             if !fresh(&od) {
-                jobs.push((path.as_path(), od, profile, "-Od"));
+                jobs.push((path.as_path(), od, profile, "-Od", None));
+            }
+        }
+        // VIctory Bogdy, AMD set only: a program with a switchable form is compiled once more with its
+        // define, into a folder of its own that the layer reads when the switch asks (shader_replace.rs).
+        if set == "replace-amd"
+            && let Ok(text) = std::fs::read_to_string(path)
+        {
+            for (folder, define) in AMD_VARIANTS {
+                if !text.contains(define) {
+                    continue;
+                }
+                let dir = out.join(folder);
+                std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+                println!("cargo:rerun-if-changed={}", dir.display());
+                let variant = dir.join(format!("{name}.dxil"));
+                match variant_built.iter_mut().find(|(f, _)| *f == folder) {
+                    Some((_, files)) => files.push(variant.clone()),
+                    None => variant_built.push((folder, vec![variant.clone()])),
+                }
+                if !fresh(&variant) {
+                    jobs.push((path.as_path(), variant, profile, "-O3", Some(define)));
+                }
             }
         }
     }
     compile_pending(jobs, &mut failed);
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
-    stage_replacements(&out, &built);
+    stage_replacements(&out, &built, &variant_built);
 }

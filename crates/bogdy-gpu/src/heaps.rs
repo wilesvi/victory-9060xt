@@ -301,6 +301,7 @@ fn trim_upload(empty: usize, since: Option<u64>, now: u64, pressure: bool) -> bo
 /// Trim one cold spare per tick, or all empty uploads under memory pressure.
 /// Freeing a heap can enter the driver, so release after unlocking the table.
 pub(crate) fn second() {
+    crate::detile_gpu::trim_idle();
     let ram = ram_pressure(low_ram(), crate::pipeline::avail_memory_headroom());
     LOW_RAM.store(ram, Ordering::Relaxed);
     if !crate::perf_flags::upload_heap_retain() && !crate::perf_flags::heap_grow_one() {
@@ -335,24 +336,92 @@ pub(crate) fn second() {
 /// Releasing a 128 MiB heap may block in the driver. Keep the sweep off the
 /// presentation thread, with a bounded backlog and a synchronous fallback.
 fn retire_uploads(heaps: Vec<Heap>) {
-    use std::sync::{OnceLock, mpsc};
-    static REAPER: OnceLock<Option<mpsc::SyncSender<Vec<Heap>>>> = OnceLock::new();
-    let release_all = |batch: Vec<Heap>| {
-        for heap in batch {
-            release(Kind::Upload, Some(heap));
+    reap(ReleaseBatch { heaps: heaps.into_iter().map(|h| (Kind::Upload, h)).collect(), charged: 0 });
+}
+
+/// The most bytes of card heaps that may wait for the release thread.
+const MAX_DEFERRED_BYTES: u64 = 256 << 20;
+/// Card bytes waiting for the release thread or inside its driver call.
+static DEFERRED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether an emptied card heap is released on the release thread
+/// (upstream vodka 0.7.3); `BOGDY_HEAP_RELEASE_THREAD=0`: at once, as before.
+fn release_thread() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("BOGDY_HEAP_RELEASE_THREAD").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Charges `bytes` to `pending` if a release may wait: not at or past the
+/// card's target, and not beyond [`MAX_DEFERRED_BYTES`] in all.
+fn defer_card(bytes: u64, pending: &AtomicU64, card: Option<crate::cardmem::Figures>) -> bool {
+    if card.is_some_and(|f| f.budget != 0 && f.used >= f.target()) {
+        return false;
+    }
+    pending
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            used.checked_add(bytes).filter(|&total| total <= MAX_DEFERRED_BYTES)
+        })
+        .is_ok()
+}
+
+struct ReleaseBatch {
+    heaps: Vec<(Kind, Heap)>,
+    /// Bytes to take off [`DEFERRED`] once they are gone.
+    charged: u64,
+}
+
+impl Drop for ReleaseBatch {
+    fn drop(&mut self) {
+        for (kind, heap) in self.heaps.drain(..) {
+            release(kind, Some(heap));
         }
-    };
+        DEFERRED.fetch_sub(self.charged, Ordering::Relaxed);
+    }
+}
+
+/// Hands `batch` to the release thread; released here if there is no thread
+/// or its queue is full.
+fn reap(batch: ReleaseBatch) {
+    use std::sync::{OnceLock, mpsc};
+    static REAPER: OnceLock<Option<mpsc::SyncSender<ReleaseBatch>>> = OnceLock::new();
     let worker = REAPER.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel(1);
-        std::thread::Builder::new().name("bogdy-upload-release".into())
-            .spawn(move || rx.into_iter().for_each(release_all)).ok().map(|_| tx)
+        let (tx, rx) = mpsc::sync_channel::<ReleaseBatch>(8);
+        std::thread::Builder::new()
+            .name("bogdy-heap-release".into())
+            .spawn(move || {
+                // SAFETY: lowers only this thread's priority, so that driver
+                // teardown never preempts the title's or the translators'.
+                // With the switch off the thread only takes uploads, at the
+                // priority it had before.
+                if release_thread() {
+                    unsafe {
+                    use windows::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                    }
+                }
+                rx.into_iter().for_each(drop);
+            })
+            .ok()
+            .map(|_| tx)
     });
     match worker {
-        Some(tx) => match tx.try_send(heaps) {
-            Ok(()) => {}
-            Err(mpsc::TrySendError::Full(batch) | mpsc::TrySendError::Disconnected(batch)) => release_all(batch),
-        },
-        None => release_all(heaps),
+        // A batch that is not taken is dropped, which releases it.
+        Some(tx) => drop(tx.try_send(batch)),
+        None => drop(batch),
+    }
+}
+
+/// An emptied heap, released without holding the pools' lock: a card heap on
+/// the release thread while there is headroom.
+fn retire_returned(kind: Kind, released: Option<Heap>) {
+    let Some(heap) = released else { return };
+    let size = heap.size;
+    if kind.on_card() && release_thread() && defer_card(size, &DEFERRED, crate::cardmem::figures()) {
+        reap(ReleaseBatch { heaps: vec![(kind, heap)], charged: size });
+    } else {
+        release(kind, Some(heap));
     }
 }
 
@@ -550,7 +619,7 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
         }
     };
     // Dropped outside the lock: the host's release of the heap.
-    release(kind, released);
+    retire_returned(kind, released);
 }
 
 fn release(kind: Kind, released: Option<Heap>) {
@@ -609,6 +678,20 @@ pub(crate) fn trim_idle_card_spare() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deferred_card_releases_stop_at_256_mib_and_under_pressure() {
+        use crate::cardmem::Figures;
+        let pending = AtomicU64::new(0);
+        let f = Figures { budget: 8 << 30, system: 12 << 30, used: 0 };
+        assert!(defer_card(128 << 20, &pending, Some(f)));
+        assert!(defer_card(128 << 20, &pending, None));
+        assert!(!defer_card(1, &pending, Some(f)));
+        assert!(!defer_card(u64::MAX, &pending, None));
+        pending.store(0, Ordering::Relaxed);
+        assert!(!defer_card(1, &pending, Some(Figures { used: f.target(), ..f })));
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+    }
 
     #[test]
     fn heap_names_distinguish_kinds_and_reused_slots() {

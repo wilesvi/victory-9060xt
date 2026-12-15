@@ -490,6 +490,18 @@ fn read(dir: &Path) -> Result<Replacements, String> {
             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
         }
     }
+    for folder in wanted_variants(
+        std::env::var("BOGDY_RT_CAND_CAP").ok().as_deref(),
+        std::env::var("BOGDY_SHADOW_TILE_MERGE").ok().as_deref(),
+    ) {
+        let (swapped, refused_here) = swap_in_variant(dir, folder, &mut files);
+        refused += refused_here;
+        tracing::info!(
+            folder = %dir.join(folder).display(),
+            swapped,
+            "shader replacements: the switched form of some programs is used instead of the usual one ({folder})"
+        );
+    }
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
@@ -500,6 +512,54 @@ fn read(dir: &Path) -> Result<Replacements, String> {
         "shader replacements: folder read"
     );
     Ok(Replacements { files, shadow_od: OnceLock::new() })
+}
+
+/// VIctory Bogdy, AMD set only (`apps/bogdy/build.rs` `AMD_VARIANTS` compiles the folders): the folders of
+/// switched forms to read, in order, for the values of `BOGDY_RT_CAND_CAP` and `BOGDY_SHADOW_TILE_MERGE`.
+///
+/// - `BOGDY_RT_CAND_CAP=0` (`off`): `rt-uncapped`, the ray query loops of the RT replacements without V2.3's
+///   stop after 4095 candidates (as in V2.2, where only the console's own 65534 ended a walk). On by default.
+/// - `BOGDY_SHADOW_TILE_MERGE=1`: `shadow-merge`, the local shadow tile pass (CS_TraceShadowRays_Full) deciding
+///   from both Wave32 halves of its 8x8 tile. Off by default.
+///
+/// A folder the set does not have (another card's set, an older package) changes nothing.
+fn wanted_variants(cap: Option<&str>, merge: Option<&str>) -> Vec<&'static str> {
+    let mut folders = Vec::new();
+    if cap.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off")) {
+        folders.push("rt-uncapped");
+    }
+    if merge.is_some_and(|v| v.trim() == "1") {
+        folders.push("shadow-merge");
+    }
+    folders
+}
+
+/// The programs of `dir\<folder>` take the place of the same programs read from `dir`, with the structure
+/// views, heap line and interface of the usual ones. (How many, and how many were refused.)
+fn swap_in_variant(dir: &Path, folder: &str, files: &mut HashMap<ReplacementKey, File>) -> (usize, u64) {
+    let Ok(entries) = std::fs::read_dir(dir.join(folder)) else {
+        return (0, 0);
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+    paths.sort();
+    let (mut swapped, mut refused) = (0, 0);
+    for path in paths {
+        match load(&path) {
+            Ok((key, mut form)) => {
+                let Some(usual) = files.get_mut(&key) else { continue };
+                form.views.clone_from(&usual.views);
+                form.interface.clone_from(&usual.interface);
+                form.heap = usual.heap;
+                *usual = form;
+                swapped += 1;
+            }
+            Err(why) => {
+                refused += 1;
+                tracing::warn!(file = %path.display(), "shader replacement refused: {why}; the usual form is used");
+            }
+        }
+    }
+    (swapped, refused)
 }
 
 /// The (hash, stage name, stage) a file of the folder is for, by its name:
@@ -1105,6 +1165,27 @@ mod tests {
         assert!(file.views.is_empty() && !file.heap && file.interface.is_none());
     }
 
+    // The AMD set's switched forms (apps/bogdy/build.rs AMD_VARIANTS): each folder's programs parse, take the
+    // place of the usual ones, and change the digest of the pipeline warm manifest.
+    #[test]
+    #[ignore = "requires the unpacked AMD set (BOGDY_SHADER_REPLACE=...\\shader-replace-amd)"]
+    fn packaged_amd_switched_forms_replace_the_usual_ones() {
+        let dir = packaged_dir();
+        let mut usual = super::read(&dir).expect("read packaged shader replacements");
+        let before = usual.identity(false);
+        for (folder, count) in [("rt-uncapped", 20), ("shadow-merge", 1)] {
+            let mut files = super::read(&dir).expect("read packaged shader replacements").files;
+            let kept: Vec<_> = files.iter().map(|(k, f)| (*k, f.bytes.clone())).collect();
+            let (swapped, refused) = super::swap_in_variant(&dir, folder, &mut files);
+            assert_eq!((swapped, refused), (count, 0), "{folder}");
+            let differ = kept.iter().filter(|(k, b)| files[k].bytes != *b).count();
+            assert_eq!(differ, count, "{folder}: every swapped program differs from the usual form");
+            usual.files = files;
+            assert_ne!(usual.identity(false), before, "{folder}: the warm manifest sees the switch");
+            usual = super::read(&dir).expect("read packaged shader replacements");
+        }
+    }
+
     // Packaging checks file names and digests. Also run both actual files
     // through the runtime parser and selector for the system in #894.
     #[test]
@@ -1226,6 +1307,23 @@ mod tests {
         assert_ne!(missing.identity(true), missing.identity(false));
         assert_eq!(ready.identity(true), folder(5, Some(2)).identity(true));
         assert_ne!(ready.identity(true), folder(1, Some(5)).identity(true));
+    }
+
+    #[test]
+    fn switched_forms_are_read_only_when_asked_for() {
+        assert!(super::wanted_variants(None, None).is_empty());
+        assert!(super::wanted_variants(Some("1"), Some("0")).is_empty());
+        assert!(super::wanted_variants(Some("on"), Some("")).is_empty());
+        assert_eq!(super::wanted_variants(Some("0"), None), ["rt-uncapped"]);
+        assert_eq!(super::wanted_variants(Some(" OFF "), None), ["rt-uncapped"]);
+        assert_eq!(super::wanted_variants(None, Some("1")), ["shadow-merge"]);
+        assert_eq!(super::wanted_variants(Some("0"), Some("1")), ["rt-uncapped", "shadow-merge"]);
+    }
+
+    #[test]
+    fn a_missing_variant_folder_swaps_nothing() {
+        let mut files = std::collections::HashMap::new();
+        assert_eq!(super::swap_in_variant(std::path::Path::new("Z:\\no\\such\\folder"), "rt-uncapped", &mut files), (0, 0));
     }
 
     #[test]

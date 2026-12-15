@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 const CAPACITY: usize = 64;
 
 #[cfg(windows)]
-fn thread_cycles() -> Option<u64> {
+pub(super) fn thread_cycles() -> Option<u64> {
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::System::Threading::GetCurrentThread;
 
@@ -27,7 +27,7 @@ fn thread_cycles() -> Option<u64> {
 }
 
 #[cfg(not(windows))]
-fn thread_cycles() -> Option<u64> {
+pub(super) fn thread_cycles() -> Option<u64> {
     None
 }
 

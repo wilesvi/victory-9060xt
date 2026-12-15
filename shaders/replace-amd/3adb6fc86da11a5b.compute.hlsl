@@ -773,12 +773,14 @@ void comp_main()
                                         // The title's stop: a pass counted (0x8c0, 0xfdc), the walk left where the
                                         // count has reached the cap s50 (`v_cmp_le_u32 s50, v17` at 0x16cc).
                                         _q1_count += 1u;
+#ifndef AMD_VARIANT_NO_CAND_CAP
                                         // Host candidate stop (header): ends the query as a finished one, no cap flag.
                                         if (_q1_count >= 4095u)
                                         {
                                             _q1.Abort();
                                             break;
                                         }
+#endif
                                         if (_954 <= _q1_count)
                                         {
                                             _q1.Abort();
@@ -1325,12 +1327,14 @@ void comp_main()
                                     // The title's stop: a pass counted (0x1b60, 0x226c), the walk left where the count has
                                     // reached the cap s50 (`v_cmp_le_u32 s50, v34` at 0x2644).
                                     _q2_count += 1u;
+#ifndef AMD_VARIANT_NO_CAND_CAP
                                     // Host candidate stop (header): ends the query as a finished one, no cap flag.
                                     if (_q2_count >= 4095u)
                                     {
                                         _q2.Abort();
                                         break;
                                     }
+#endif
                                     if (_954 <= _q2_count)
                                     {
                                         _q2.Abort();
@@ -1523,12 +1527,14 @@ void comp_main()
                                         // The title's stop: a pass counted (0x28d0, 0x2fdc), the walk left where the count
                                         // has reached the cap s50 (`v_cmp_le_u32 s50, v35` at 0x33b4).
                                         _q3_count += 1u;
+#ifndef AMD_VARIANT_NO_CAND_CAP
                                         // Host candidate stop (header): ends the query as a finished one, no cap flag.
                                         if (_q3_count >= 4095u)
                                         {
                                             _q3.Abort();
                                             break;
                                         }
+#endif
                                         if (_954 <= _q3_count)
                                         {
                                             _q3.Abort();

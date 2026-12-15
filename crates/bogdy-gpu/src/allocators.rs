@@ -297,6 +297,16 @@ static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// recorded since (a title list submitted again with no reset).
 pub(crate) fn skipped() {
     COUNTS[SKIPPED].fetch_add(1, Relaxed);
+    NOT_SENT.fetch_add(1, Relaxed);
+}
+
+/// As [`skipped`]'s count, taken by the frame line (`crate::emptywork::report`) on its own
+/// clock: the allocator report above is a debug line and empties its own.
+static NOT_SENT: AtomicU64 = AtomicU64::new(0);
+
+/// Host lists not sent since the last call.
+pub(crate) fn take_skipped_lists() -> u64 {
+    NOT_SENT.swap(0, Relaxed)
 }
 
 /// Since the last report (diagnostics): host lists sent that hold no work

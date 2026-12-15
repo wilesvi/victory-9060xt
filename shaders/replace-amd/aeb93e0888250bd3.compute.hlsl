@@ -693,12 +693,14 @@ void comp_main()
                         // The title's stop (console 0xb64-0xb6c): the count past 0xfffe ends the walk with the cap flag
                         // all ones.
                         site1_count = site1_count + 1u;
+#ifndef AMD_VARIANT_NO_CAND_CAP
                         // Host candidate stop (header): ends the query as a finished one, no cap flag.
                         if (site1_count >= 4095u)
                         {
                             _1085.Abort();
                             break;
                         }
+#endif
                         if (site1_count > 65534u)
                         {
                             _1085.Abort();
@@ -1650,12 +1652,14 @@ void comp_main()
                                 // The title's stop (console 0x1bbc-0x1bc4): the count past 0xfffe ends the walk with
                                 // the cap flag all ones.
                                 site2_count = site2_count + 1u;
+#ifndef AMD_VARIANT_NO_CAND_CAP
                                 // Host candidate stop (header): ends the query as a finished one, no cap flag.
                                 if (site2_count >= 4095u)
                                 {
                                     _1696.Abort();
                                     break;
                                 }
+#endif
                                 if (site2_count > 65534u)
                                 {
                                     _1696.Abort();
@@ -3829,12 +3833,14 @@ void comp_main()
                         // The title's stop (console 0x422c-0x4234): the count reaching 0xffffffff ends the walk with
                         // the cap flag all ones.
                         site3_count = site3_count + 1u;
+#ifndef AMD_VARIANT_NO_CAND_CAP
                         // Host candidate stop (header): ends the query as a finished one, no cap flag.
                         if (site3_count >= 4095u)
                         {
                             _4389.Abort();
                             break;
                         }
+#endif
                         if (site3_count == 4294967295u)
                         {
                             _4389.Abort();

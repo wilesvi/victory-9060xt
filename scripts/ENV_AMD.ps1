@@ -270,6 +270,14 @@ function Set-BogdyEngineEnvironment {
         # workers above normal priority.
         'BOGDY_DSTORAGE_STAGING_MB' = '256'
         'BOGDY_DSTORAGE_PRIORITY' = 'above'
+        # V2.4 (user-tested twice on a 6c/12t Ryzen: 0.9 hitches over 100 ms per minute against 2.5; roads and picture unchanged):
+        # the translator a submission waits for, and the thread that rewrites a global table, run one step higher while they
+        # are waited for, and the decode workers let them go first. No change of quality; each is switchable below.
+        'BOGDY_THIN_BOOST' = 'highest'
+        'BOGDY_THIN_REWRITE_BOOST' = '1'
+        'BOGDY_DSTORAGE_YIELD_MS' = '4'
+        # Diagnostic line (who finished last) for any submission that waits 30 ms or more; other cards: off.
+        'BOGDY_THIN_SLOW_MS' = '30'
         # FSR frame generation without AMD's own swap chain: with it, HUD and text showed doubled.
         'BOGDY_FSR_FG_PROXY' = '0'
         # V1.3 CPU savings, off in the engine by default.
