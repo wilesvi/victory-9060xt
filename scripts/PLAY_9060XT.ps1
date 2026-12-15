@@ -119,7 +119,8 @@ if ($forward.ContainsKey('TextureRoomPercent') -and $forward['TextureRoomPercent
 
 function ConvertTo-ArgumentToken($Value) {
     $text = "$Value"
-    if ($text -match '^[\w\.\-]+$') { $text } else { "'" + ($text -replace "'", "''") + "'" }
+    # Start-Process joins -ArgumentList with spaces: quote (double) only what needs it.
+    if ($text -notmatch '[\s"]') { $text } else { '"' + ($text -replace '"', '\"') + '"' }
 }
 $childArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (ConvertTo-ArgumentToken $targetScript))
 foreach ($key in $forward.Keys) {
@@ -133,3 +134,4 @@ $process = Start-Process -FilePath $pwsh -ArgumentList $childArgs -WorkingDirect
 $null = $process.Handle
 $process.WaitForExit()
 exit $process.ExitCode
+
