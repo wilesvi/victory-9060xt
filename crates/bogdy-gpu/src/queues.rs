@@ -88,18 +88,33 @@ pub(crate) const COMPUTE: usize = 1;
 pub(crate) fn async_compute() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        // Default ON on NVIDIA (benchmarked +14.2% city 1% lows, faster load), OFF on AMD;
-        // opt out via `BOGDY_ASYNC_COMPUTE=0`/`off`.
-        let on = !one() && crate::vendor::card_vendor() != Some(crate::vendor::AMD)
-            && match std::env::var("BOGDY_ASYNC_COMPUTE").ok().as_deref().map(str::trim) {
-                Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => false,
-                _ => true,
-            };
+        let on = async_compute_decision(
+            one(),
+            crate::vendor::card_vendor() == Some(crate::vendor::AMD),
+            std::env::var("BOGDY_ASYNC_COMPUTE").ok().as_deref().map(str::trim),
+        );
         if on {
             tracing::info!("host queues: true async compute queue enabled (BOGDY_ASYNC_COMPUTE=1)");
         }
         on
     })
+}
+
+/// The async-compute decision, pure for testing: default ON on NVIDIA
+/// (benchmarked +14.2% city 1% lows, faster load) and OFF on AMD, where it is
+/// an explicit opt-in instead (`BOGDY_ASYNC_COMPUTE=1`/`on`/`true` — the RDNA
+/// builds in the 2026-12 perf harvest, vodka-rdna and Valkyrie, run it on
+/// Radeon). `0`/`off`/`false`/`no` opts out everywhere; one host queue
+/// (`BOGDY_ONE_QUEUE`) always wins.
+fn async_compute_decision(one_queue: bool, is_amd: bool, env: Option<&str>) -> bool {
+    if one_queue {
+        return false;
+    }
+    match env {
+        Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => false,
+        Some("1" | "on" | "true" | "yes" | "ON" | "TRUE" | "YES") => true,
+        _ => !is_amd,
+    }
 }
 
 /// The D3D12 command queue type for host queue [`COMPUTE`].
@@ -488,4 +503,35 @@ pub(crate) fn line(frames: f64) {
         u[GRAPHICS][2],
         u[COMPUTE][2],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::async_compute_decision;
+
+    #[test]
+    fn async_compute_defaults_stay_as_before() {
+        // NVIDIA: on unless opted out. AMD: off unless opted in.
+        assert!(async_compute_decision(false, false, None));
+        assert!(!async_compute_decision(false, true, None));
+        assert!(!async_compute_decision(false, false, Some("0")));
+        assert!(!async_compute_decision(false, false, Some("off")));
+        assert!(async_compute_decision(false, false, Some("1")));
+    }
+
+    #[test]
+    fn async_compute_amd_opt_in_and_one_queue_veto() {
+        // The 2026-12 harvest's RDNA builds run async compute on Radeon:
+        // an explicit `1` now opts AMD in (it was hard-blocked before).
+        assert!(async_compute_decision(false, true, Some("1")));
+        assert!(async_compute_decision(false, true, Some("on")));
+        assert!(async_compute_decision(false, true, Some("true")));
+        assert!(!async_compute_decision(false, true, Some("0")));
+        // One host queue always wins, whatever the switch says.
+        assert!(!async_compute_decision(true, false, Some("1")));
+        assert!(!async_compute_decision(true, true, Some("1")));
+        // Unknown values fall back to the vendor default.
+        assert!(async_compute_decision(false, false, Some("auto")));
+        assert!(!async_compute_decision(false, true, Some("auto")));
+    }
 }

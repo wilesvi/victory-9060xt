@@ -31,6 +31,17 @@
 #                                    8,220 draws, 2026-12-15) and RT work is part of that saturation.
 #                                    'lite' (sun shadows medium, rest low) is the step back up if the
 #                                    lowest looks too flat.
+#   BOGDY_ARENA_KEEP=256             given-back allocation pages stay committed instead of being
+#                                    returned and re-asked for (bandaid ships it on; 32 GB RAM).
+#   BOGDY_RECORD_PRIORITY=1          the title's thread priority is preserved while it records
+#                                    command lists (adapted from clancy-bogdy; funk's RECORD_SIDE
+#                                    measured fewer >50 ms spikes), so a serial phase is not left
+#                                    at a recording thread's low priority.
+#   BOGDY_THIN_LARGEST_FIRST=1       the translator threads take the largest untranslated lists
+#                                    first (SHADDER's longest-first recording; upstream's own
+#                                    COMPARE_FSR_RUNS.ps1 A/B harness covers this switch).
+# The last three are runtime-only (bogdy-gpu's manifest test list): they reuse prepared
+# pipeline entries, so PLAY and PREPARE need not match on them (docs/PERF_HARVEST.md).
 # All BOGDY_* pins are switches the engine reads, so ENV_AMD.ps1 keeps them (issue #170).
 #
 # Pipeline cache: FRAME_GENERATION, FRAME_RATE, DSTORAGE_WORKERS and VRAM_TARGET_PCT are part of
@@ -79,13 +90,16 @@ $pins = [ordered]@{
     BOGDY_VSYNC                  = '0'
     BOGDY_RT                     = 'hardware'
     BOGDY_RT_PRESET              = 'off'
+    BOGDY_ARENA_KEEP             = '256'
+    BOGDY_RECORD_PRIORITY        = '1'
+    BOGDY_THIN_LARGEST_FIRST     = '1'
 }
 foreach ($name in $pins.Keys) {
     $before = [Environment]::GetEnvironmentVariable($name)
     Set-Item "env:$name" $pins[$name]
     if ($before -and $before -ne $pins[$name]) { Write-Host "9060XT: $name pinned to $($pins[$name]) (was $before)" }
 }
-Write-Host "9060XT profile: RX 9060 XT / 7600X / 32 GB - workers=12 prefetch=6144MB kept-mips=2048MB vram-target=88% frame-generation=off frame-rate=240 antilag2-max-fps=off vsync=0 rt=hardware+preset-off(lowest)"
+Write-Host "9060XT profile: RX 9060 XT / 7600X / 32 GB - workers=12 prefetch=6144MB kept-mips=2048MB vram-target=88% frame-generation=off frame-rate=240 antilag2-max-fps=off vsync=0 rt=hardware+preset-off(lowest) arena-keep=256 record-priority=1 thin-largest-first=1"
 
 # --- Find the release folder (victory-amd.exe + scripts\PLAY_AMD.ps1 beside it) ----------------
 function Test-ReleaseFolder([string]$Folder) {

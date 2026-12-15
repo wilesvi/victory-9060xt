@@ -2859,6 +2859,9 @@ fn engine_env(config: &Config, tag: &str, dir: &Path, script_text: &str, own: bo
     // along the same way: hardware host (a full host-off hung an RX 9060 XT, ENV_AMD's
     // V2.3 guard) at the title's lowest preset, instead of the full preset the title
     // defaults to - heavy city scenes are GPU-bound and RT work is part of it.
+    // The harvest pack (docs/PERF_HARVEST.md) rides along too: arena keep, recording
+    // priority and largest-first translation are runtime-only switches, so they never
+    // change the pipeline manifest identity between PREPARE and PLAY.
     for (k, v) in [
         ("BOGDY_FRAME_RATE", "240"),
         ("BOGDY_VSYNC", "0"),
@@ -2869,6 +2872,9 @@ fn engine_env(config: &Config, tag: &str, dir: &Path, script_text: &str, own: bo
         ("VICTORY_ANTILAG2_MAX_FPS", "off"),
         ("BOGDY_RT", "hardware"),
         ("BOGDY_RT_PRESET", "off"),
+        ("BOGDY_ARENA_KEEP", "256"),
+        ("BOGDY_RECORD_PRIORITY", "1"),
+        ("BOGDY_THIN_LARGEST_FIRST", "1"),
     ] {
         fixed.push((k.to_string(), v.to_string()));
     }
@@ -4302,6 +4308,9 @@ mod tests {
             assert!(has(&e, "VICTORY_ANTILAG2_MAX_FPS", "off"), "{e:?}");
             assert!(has(&e, "BOGDY_RT", "hardware"), "{e:?}");
             assert!(has(&e, "BOGDY_RT_PRESET", "off"), "{e:?}");
+            assert!(has(&e, "BOGDY_ARENA_KEEP", "256"), "{e:?}");
+            assert!(has(&e, "BOGDY_RECORD_PRIORITY", "1"), "{e:?}");
+            assert!(has(&e, "BOGDY_THIN_LARGEST_FIRST", "1"), "{e:?}");
             assert!(e[0].1.contains("FRAME_GENERATION=off"), "{}", e[0].1);
             assert!(!e[0].1.contains("FRAME_GENERATOR="), "{}", e[0].1);
             assert!(!e[0].1.contains("=2x") && !e[0].1.contains("=4x"), "{}", e[0].1);
