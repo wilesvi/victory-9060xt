@@ -55,6 +55,7 @@ Fabricante: `GPU_VENDOR` del launcher o `BOGDY_GPU_VENDOR`; si no, AMD si hay un
 | BOGDY_FSR_FG_DEBUG | sin definir | diagnostico: 1/view = vista de depuracion del runtime FSR FG en lugar de la imagen generada; resets = solo marcas de reset |
 | BOGDY_XESS_FG_FORCE | sin definir | prueba: pide a la swap chain de Intel el multiplicador pedido aun pasado el maximo de la libreria (2x fuera de Arc); si Intel lo rechaza se toma su maximo |
 | BOGDY_XMA_SIMD | automatico (AVX2+FMA si la CPU los tiene) | kernels AVX2 bit-exactos del FFT/solape XMA (vodka wave 2); 0 = escalar siempre |
+| BOGDY_EARLY_DEPTH_RECOVER | on | recupera el flag early-depth en pixel shaders limpios tras optimizar (sin discard/UAV/ROV/depth-export/quad-mask) (vodka); 0/off = no recuperar |
 | BOGDY_SCOPED_BARRIERS | sin definir (off) | experimento (Whiskey via vodka): esperas de copia y retornos de bracket solo con el sync/acceso que el layout necesita, y UAV puro de twin en vez de global; 1 = activarlo |
 | BOGDY_TEXEVENT_THREADS | 2 con 12 procesadores logicos (rango 1-8) | lectores de bytes de textura por fragmentacion FIFO direccionada (vodka wave 2); invalido = automatico |
 | BOGDY_CMP_SAMPLER_FIX | 1 por defecto salvo en NVIDIA (como V2.1 en AMD) | traductor: un sampler estatico de comparacion pierde su reduccion (min/max) en vez de volverse "maximum"; 0 = como antes; entra en la clave de shaders |
