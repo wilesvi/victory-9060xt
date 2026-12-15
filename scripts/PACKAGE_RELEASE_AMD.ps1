@@ -22,7 +22,7 @@
 # list already excludes this file).
 #
 # Runtime DLLs: pass -RuntimeDlls/-Sdl3Dll, set VICTORY_RUNTIME_DLLS, or let the
-# auto-detect find the newest Downloads\victory-bogdy-* folder that holds
+# auto-detect find the newest Downloads\victory-9060xt-* folder that holds
 # D3D12\D3D12Core.dll, the fsr\ DLLs, xess\libxess.dll and SDL3.dll (the pinned
 # SHA-256s are still enforced by PACKAGE_AMD.ps1).
 #
@@ -66,7 +66,8 @@ if ($RuntimeDlls -and !(Test-RuntimeFolder $RuntimeDlls)) {
 }
 if (!$RuntimeDlls) {
     $downloads = Join-Path ([Environment]::GetFolderPath('UserProfile')) 'Downloads'
-    $candidate = Get-ChildItem -LiteralPath $downloads -Directory -Filter 'victory-bogdy-*' -ErrorAction SilentlyContinue |
+    $candidate = Get-ChildItem -LiteralPath $downloads -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -like 'victory-9060xt-*' -or $_.Name -like 'victory-bogdy-*' } |
         Sort-Object LastWriteTime -Descending |
         Where-Object { Test-RuntimeFolder $_.FullName -NeedSdl3 } |
         Select-Object -First 1

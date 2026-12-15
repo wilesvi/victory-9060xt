@@ -1403,18 +1403,30 @@ fn should_follow_the_players_build_before_the_processor() {
 }
 
 fn zip_asset_for(r: &GhRelease, znver2: bool) -> Option<&GhAsset> {
-    let head = format!("victory-bogdy-{}-windows-x64-", r.tag_name);
-    let zips = || {
-        r.assets.iter().filter(|a| {
-            a.name.starts_with(&head)
+    // This fork's ZIPs are victory-9060xt-*; victory-bogdy-* is the upstream name and
+    // stays accepted so releases published before the rename remain installable.
+    let heads = [
+        format!("victory-9060xt-{}-windows-x64-", r.tag_name),
+        format!("victory-bogdy-{}-windows-x64-", r.tag_name),
+    ];
+    let zips: Vec<&GhAsset> = r
+        .assets
+        .iter()
+        .filter(|a| {
+            heads.iter().any(|h| a.name.starts_with(h))
                 && a.name.ends_with(".zip")
                 && a.digest.as_deref().is_some_and(|d| d.starts_with("sha256:") && d.len() == 71)
         })
+        .collect();
+    let by_suffix = |suffix: &str| {
+        heads
+            .iter()
+            .find_map(|h| zips.iter().find(|a| a.name == format!("{h}{suffix}.zip")).copied())
     };
-    let wanted = format!("{head}{}.zip", if znver2 { "znver2" } else { "generic" });
     // Since V1.4 there is one build for x86-64-v3 (AVX2, BMI2, FMA, MOVBE): Ryzen and Intel Haswell on.
-    let v3 = format!("{head}x86-64-v3.zip");
-    zips().find(|a| a.name == wanted).or_else(|| zips().find(|a| a.name == v3)).or_else(|| zips().next())
+    by_suffix(if znver2 { "znver2" } else { "generic" })
+        .or_else(|| by_suffix("x86-64-v3"))
+        .or_else(|| zips.into_iter().next())
 }
 
 #[cfg(test)]
@@ -1440,9 +1452,9 @@ fn should_take_the_x86_64_v3_zip_when_the_release_has_only_that_one() {
     assert_eq!(zip_asset_for(&all, false).unwrap().name, "victory-bogdy-v1.5.0-windows-x64-generic.zip");
 }
 
-/// The name PACKAGE_RELEASE_AMD.ps1 gives V2.2's ZIP (`victory-bogdy-v<Version>-windows-x64-<cpuTarget>.zip`,
+/// The name PACKAGE_RELEASE_AMD.ps1 gives upstream V2.2's ZIP (`victory-bogdy-v<Version>-windows-x64-<cpuTarget>.zip`,
 /// cpuTarget from build-info.json) is the one the launcher installs, on any processor; without
-/// GitHub's SHA-256 digest it is not offered.
+/// GitHub's SHA-256 digest it is not offered. This fork's `victory-9060xt-…` name is accepted too.
 #[cfg(test)]
 #[test]
 fn should_install_the_v220_zip_the_packaging_script_names() {
@@ -1466,6 +1478,29 @@ fn should_install_the_v220_zip_the_packaging_script_names() {
     assert_eq!(zip_asset_for(&r, false).unwrap().name, zip);
     assert!(zip_asset_for(&release(None), false).is_none());
     assert!(version_key("v2.2.0") > version_key("v2.2.0-test2") && version_key("v2.2.0") > version_key("v2.1.0"));
+}
+
+/// This fork's releases renamed the ZIP `victory-bogdy-…` → `victory-9060xt-…`
+/// (PACKAGE_AMD.ps1); the picker must take the new name (and still the old one, above).
+#[cfg(test)]
+#[test]
+fn should_take_the_9060xt_named_zip() {
+    let zip = "victory-9060xt-v1.3.0-windows-x64-znver4.zip";
+    let r = GhRelease {
+        tag_name: "v1.3.0".into(),
+        name: None,
+        prerelease: false,
+        draft: false,
+        published_at: None,
+        body: None,
+        html_url: String::new(),
+        assets: vec![
+            GhAsset { name: "victory-amd.exe".into(), size: 1, digest: Some(format!("sha256:{}", "b".repeat(64))), browser_download_url: String::new() },
+            GhAsset { name: zip.into(), size: 1, digest: Some(format!("sha256:{}", "a".repeat(64))), browser_download_url: String::new() },
+        ],
+    };
+    assert_eq!(zip_asset_for(&r, true).unwrap().name, zip);
+    assert_eq!(zip_asset_for(&r, false).unwrap().name, zip);
 }
 
 /// Whether this processor runs x86-64-v3 builds (what Rust's `x86-64-v3` target asks for).

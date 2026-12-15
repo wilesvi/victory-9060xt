@@ -4,7 +4,8 @@
 # environment for this rig, then starts the release folder's scripts\PLAY_AMD.ps1 in a child
 # pwsh and forwards its exit code. The release folder is this script's parent folder when it
 # holds victory-amd.exe (the copy in the release's scripts\), else the newest
-# Downloads\victory-bogdy-* folder that does. Pass -Executable to point at another build.
+# Downloads\victory-9060xt-* folder that does (older victory-bogdy-* folders too).
+# Pass -Executable to point at another build.
 #
 # Pinned switches, and why:
 #   BOGDY_DSTORAGE_WORKERS=12        one decompress worker per logical processor (7600X: 12T)
@@ -154,7 +155,8 @@ if ($Executable) { $candidates += (Split-Path -Parent (Get-Item -LiteralPath $Ex
 $candidates += (Split-Path -Parent $PSScriptRoot)
 $downloads = Join-Path ([Environment]::GetFolderPath('UserProfile')) 'Downloads'
 if (Test-Path -LiteralPath $downloads) {
-    $candidates += Get-ChildItem -LiteralPath $downloads -Directory -Filter 'victory-bogdy-*' -ErrorAction SilentlyContinue |
+    $candidates += Get-ChildItem -LiteralPath $downloads -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -like 'victory-9060xt-*' -or $_.Name -like 'victory-bogdy-*' } |
         Sort-Object LastWriteTime -Descending | ForEach-Object FullName
 }
 foreach ($candidate in $candidates) { if (Test-ReleaseFolder $candidate) { $release = $candidate; break } }

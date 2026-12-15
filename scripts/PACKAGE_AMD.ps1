@@ -121,7 +121,9 @@ foreach ($m in [regex]::Matches($thirdParty, '[A-Za-z0-9.-]+-(?:LICENSE|license|
     if (!(Test-Path -LiteralPath (Join-Path $package "licenses\$($m.Value)"))) { throw "THIRD-PARTY.txt names licenses\$($m.Value), not in the package" }
 }
 Write-Output "FILES=$($files.Count)"
-$zipName = "victory-bogdy-v$Version-windows-x64-$($build.cpuTarget).zip"
+# Named for this fork (victory-9060xt), not upstream victory-bogdy; the launcher's
+# zip_asset_for accepts both prefixes so installed launchers keep seeing updates.
+$zipName = "victory-9060xt-v$Version-windows-x64-$($build.cpuTarget).zip"
 $zip = Join-Path $OutDirectory $zipName
 if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
 Add-Type -AssemblyName System.IO.Compression.FileSystem
