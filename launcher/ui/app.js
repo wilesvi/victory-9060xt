@@ -36,7 +36,7 @@ const STRINGS = {
     'settings.game.h': 'Game', 's.fps': 'FPS at the top', 's.panel': 'Stats panel', 's.full': 'Fullscreen',
     's.mouse': 'Capture the mouse', 's.ime': 'English keyboard', 's.discord': 'Discord Rich Presence',
     's.build': 'Build for your processor', 'build.auto': 'Automatic (recommended)', 'build.zen2': 'AMD Zen 2 or newer', 'build.generic': 'Generic (Intel and older AMD)',
-    'build.again': 'Saved. To apply it, remove the version and install it again.', updateNow: 'Update now', updating: 'Downloading the launcher…',
+    'build.again': 'Saved. To apply it, remove the version and install it again.', updateNow: 'Update now', updating: 'Downloading the launcher…', checkUpdates: 'Check updates', checkingUpdates: 'Checking…', updateCurrent: 'You are up to date.', updateFound: 'Update available: ',
     's.skip': 'Skip shader preparation', reset: 'Recommended', 'settings.note': 'These are the same settings as the in-game F1 menu.',
     'news.title': 'News',
     install: 'Install', installed: 'Installed', remove: 'Remove', notes: 'Release notes', beta: 'BETA', release: 'RELEASE',
@@ -493,13 +493,31 @@ async function loadNews() {
   } catch (e) { box.textContent = t('netErr') + e; }
 }
 
-// VIctory 9060 XT: at startup, offer our newest release (or the same release with
-// refreshed assets - the backend compares exe hashes) the way Bogdy's banner used
-// to, but from wilesvi/victory-9060xt. Installing shows it in Versions.
-async function checkOwnUpdate() {
+// VIctory 9060 XT: at startup and whenever the top-right Check updates button is
+// pressed, offer our newest release (or the same release with refreshed assets -
+// the backend compares exe hashes) the way Bogdy's banner used to, but from
+// wilesvi/victory-9060xt. Installing shows it in Versions.
+let ownUpdateChecking = false;
+async function checkOwnUpdate(manual = false) {
+  if (ownUpdateChecking) {
+    if (manual) toast(t('checkingUpdates'), 'err');
+    return;
+  }
+  ownUpdateChecking = true;
+  const btn = $('#btn-check-updates');
+  const label = btn?.querySelector('[data-check-label]');
+  if (btn) {
+    btn.disabled = true;
+    btn.classList.add('checking');
+    btn.setAttribute('aria-busy', 'true');
+    if (label) label.textContent = t('checkingUpdates');
+  }
   try {
     const u = await invoke('own_update');
-    if (!u) return;
+    if (!u) {
+      if (manual) toast(t('updateCurrent'), 'ok');
+      return;
+    }
     const el = $('#own-update'); if (!el) return;
     el.hidden = false; el.replaceChildren();
     if (u.game) {
@@ -529,13 +547,31 @@ async function checkOwnUpdate() {
       };
       el.append(now);
     }
-  } catch { /* offline: nothing to say */ }
+    if (manual) {
+      show('play');
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      toast(`${t('updateFound')}${u.name}`, 'ok');
+    }
+  } catch (e) {
+    // A failed startup check stays silent; a manual check must say what happened.
+    if (manual) toast(`${t('netErr')}${errText(e)}`, 'err');
+  } finally {
+    ownUpdateChecking = false;
+    if (btn) {
+      btn.disabled = false;
+      btn.classList.remove('checking');
+      btn.removeAttribute('aria-busy');
+      if (label) label.textContent = t('checkUpdates');
+    }
+  }
 }
 function wire() {
   const win = T.window.getCurrentWindow();
   $('#btn-min').onclick = () => win.minimize();
   $('#btn-max').onclick = () => win.toggleMaximize();
   $('#btn-close').onclick = () => win.close();
+  const checkBtn = $('#btn-check-updates');
+  if (checkBtn) checkBtn.onclick = () => checkOwnUpdate(true);
   $$('.nav[data-view]').forEach((b) => { b.onclick = () => show(b.dataset.view); });
   $$('[data-link]').forEach((b) => { b.onclick = () => invoke('open_link', { which: b.dataset.link }); });
   // Fork: no Discord/GitHub buttons, no mobile tab and no language toggle any more.

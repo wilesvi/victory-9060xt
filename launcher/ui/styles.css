@@ -64,6 +64,13 @@ button:disabled { cursor: not-allowed; }
 .win-buttons button:hover { background: rgba(56, 189, 248, .10); color: var(--ivory); }
 .win-buttons button:focus-visible { outline-offset: -3px; }
 .win-buttons .close:hover { background: #a8321f; color: #fff; }
+.win-buttons .check-updates { width: auto; padding: 0 14px; display: inline-flex; align-items: center; gap: 7px;
+  border-left: 1px solid var(--hairline); font-family: var(--sans); font-size: 12px; font-weight: 700;
+  letter-spacing: .02em; white-space: nowrap; cursor: pointer; }
+.win-buttons .check-updates-icon { display: inline-flex; font-size: 16px; line-height: 1; }
+.win-buttons .check-updates.checking .check-updates-icon { animation: check-updates-spin .9s linear infinite; }
+.win-buttons .check-updates.checking { cursor: progress; opacity: .72; }
+@keyframes check-updates-spin { to { transform: rotate(360deg); } }
 
 /* Primary navigation: numbered pills across the top */
 .topnav { flex: none; display: flex; align-items: center; gap: 6px; padding: 9px 16px;
