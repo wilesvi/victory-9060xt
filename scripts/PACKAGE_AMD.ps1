@@ -41,7 +41,10 @@ $pinned = [ordered]@{
 }
 
 function Get-Sha256([string]$Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
-$playerScripts = 'PLAY_AMD.ps1', 'PREPARE_AMD.ps1', 'ENV_AMD.ps1', 'engine-switches.txt', 'CHECK_DEPS_AMD.ps1', 'START_PACKAGE.cmd'
+# PLAY_9060XT.ps1 is this fork's rig-tuned wrapper (it expects its copy in the release's
+# scripts\ and drives the release's PLAY_AMD.ps1); AB_9060XT.ps1 / AB_DETILE_SCRATCH.ps1 are
+# the A/B harnesses the release notes point at, and they wrap that wrapper.
+$playerScripts = 'PLAY_AMD.ps1', 'PREPARE_AMD.ps1', 'ENV_AMD.ps1', 'engine-switches.txt', 'CHECK_DEPS_AMD.ps1', 'START_PACKAGE.cmd', 'PLAY_9060XT.ps1', 'AB_9060XT.ps1', 'AB_DETILE_SCRATCH.ps1'
 $notShipped = 'd3d12SDKLayers.dll', 'd3dconfig.exe', 'publish-mirror.ps1', 'build-release.ps1', 'bogdy-setup.nsi', 'BUILD_AMD.ps1', 'PACKAGE_AMD.ps1', 'PACKAGE_RELEASE_AMD.ps1', 'check.ps1'
 function Assert-File([string]$Path) { if (!(Test-Path -LiteralPath $Path -PathType Leaf)) { throw "Missing: $Path" } }
 
