@@ -5148,7 +5148,9 @@ fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> O
             None,
             s!("main"),
             s!("cs_5_1"),
-            0,
+            // VIctory Bogdy (9060 XT profile): maximum optimization level, stated
+            // (the default with no level is O1).
+            windows::Win32::Graphics::Direct3D::Fxc::D3DCOMPILE_OPTIMIZATION_LEVEL3,
             0,
             &mut code,
             Some(&mut errors),

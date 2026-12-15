@@ -2939,7 +2939,10 @@ pub(crate) fn compile(
             None,
             entry,
             target,
-            0,
+            // VIctory Bogdy (9060 XT profile): maximum optimization level, stated.
+            // The default (no level) is O1; most of the layer's own per-frame
+            // compute passes (detile, sharpen, frame warp) come through here.
+            windows::Win32::Graphics::Direct3D::Fxc::D3DCOMPILE_OPTIMIZATION_LEVEL3,
             0,
             &mut code,
             Some(&mut errors),
@@ -9164,7 +9167,7 @@ impl Host {
                 None,
                 windows::core::s!("main"),
                 windows::core::s!("cs_5_1"),
-                0,
+                windows::Win32::Graphics::Direct3D::Fxc::D3DCOMPILE_OPTIMIZATION_LEVEL3,
                 0,
                 &mut code,
                 Some(&mut errors),
@@ -9234,7 +9237,7 @@ impl Host {
                     None,
                     windows::core::s!("main"),
                     windows::core::s!("cs_5_1"),
-                    0,
+                    windows::Win32::Graphics::Direct3D::Fxc::D3DCOMPILE_OPTIMIZATION_LEVEL3,
                     0,
                     &mut code,
                     None,

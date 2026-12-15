@@ -9,6 +9,9 @@ fn main() {
     let mut build = cc::Build::new();
     build
         .cpp(true)
+        // VIctory Bogdy (9060 XT profile): maximum optimization, stated rather
+        // than whatever the profile happens to pass through OPT_LEVEL.
+        .opt_level(3)
         .std("c++17")
         // Avoid MSVC 17.10+ constexpr std::mutex ABI break (0xc0000005 in MSVCP140.dll!_Mtx_lock
         // on machines with Visual C++ Redistributable < 14.40).

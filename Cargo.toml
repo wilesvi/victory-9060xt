@@ -78,8 +78,12 @@ lto = "fat"
 # feature (`cargo build --profile diag -p bogdy --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
 # VIctory Bogdy AMD: the published build (scripts/BUILD_AMD.ps1).
+# VIctory 9060 XT (by wiles): opt-level stated at the maximum rather than
+# inherited by implication, beside fat LTO and one codegen unit; the CPU
+# target (znver4) comes from BUILD_AMD.ps1's rustflags.
 [profile.amd]
 inherits = "release"
+opt-level = 3
 lto = "fat"
 codegen-units = 1
 
