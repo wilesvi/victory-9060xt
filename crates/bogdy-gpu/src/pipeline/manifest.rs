@@ -189,6 +189,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "BOGDY_COMPACT_TEXTURES",
     "BOGDY_COMPACT_TIMING",
     "BOGDY_GPU_DETILE",
+    "BOGDY_DETILE_SCRATCH_MB",
     "BOGDY_DLSS_KEEP_SR",
     "BOGDY_DLSS_BIAS_MASK",
     "BOGDY_MMCSS_RELAY",
@@ -901,7 +902,7 @@ mod tests {
             "BOGDY_CAPTURE_FRAMES",
             "BOGDY_REPLAY_CAPTURE", "BOGDY_REPLAY_AFTER", "BOGDY_REPLAY_LIVE", "BOGDY_REPLAY_UNPACED",
             "BOGDY_TABLE_REPLAY_CAPTURE", "BOGDY_TABLE_REPLAY_AFTER",
-            "BOGDY_RR_FRESH_FRAMES", "BOGDY_PSO_BIND_TRACE_US", "BOGDY_PSO_PREBIND",
+            "BOGDY_RR_FRESH_FRAMES", "BOGDY_PSO_BIND_TRACE_US", "BOGDY_PSO_PREBIND", "BOGDY_DETILE_SCRATCH_MB",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));

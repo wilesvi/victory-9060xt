@@ -14,6 +14,45 @@ render upscaled** (console is 720p) — that lever is real, labelled, and
 opt-in only in this plan. Dagorhir (75%, 38.1/25.2) is *Estimated*, not
 Verified. Our baseline to beat: Dec 15 heavy-scene median 32.8 ms.
 
+## Status 2026-12-15 — first implementation batch (all default-off)
+
+- **Demand-driven translator priority shipped as an opt-in**:
+  `BOGDY_THIN_PRIORITY=demand` (aliases `inherit`/`dynamic`) in
+  `crates/bogdy-gpu/src/list/thin.rs`. Translators sit at NORMAL and rise to
+  ABOVE_NORMAL only while a recording is required by a submission or a title
+  thread waits on it (re-checked per chunk in `Recording::run`, worker
+  threads only). Default remains the historical always-boost; `0`/`normal`/
+  `off` still mean untouched. Unit-tested parser.
+- **Detile scratch arena size is a switch**: `BOGDY_DETILE_SCRATCH_MB`
+  (default 8 MiB, clamped 1–16) in `detile_gpu.rs`; `=16` admits a full
+  4096×4096 BC7 mip on the GPU path instead of the CPU fallback. Runtime-only
+  (registered in bogdy-gpu's manifest list + `engine-switches.txt`).
+- **Rig Check gains pagefile + HAGS lines** (launcher `preplay.rs` +
+  `pcinfo.rs`): pagefile total (commit limit − RAM) warns under 8 GiB,
+  HAGS off warns; both unknown-safe, never blocking.
+- **A/B harness**: `scripts/AB_9060XT.ps1 -Name <label> -Env @{...}`
+  (`-Prepare` for identity switches such as submit-ahead) wraps
+  `PLAY_9060XT.ps1` and summarises the newest runtime log afterwards.
+
+Phase 0 audit results (2026-12-15):
+
+- Detile pool cap was the 8 MiB above — fixed by the switch. No re-pin
+  livelock shape found: a full/busy pool returns `None` (CPU detile), and
+  the offset-0 reuse only happens when the pool is the arena's sole owner.
+- DStorage store (`bogdy-hle/.../dstorage/store.rs`): the index is a single
+  `RwLock<IndexMap>` (sharding = real port, deferred); writes are per-record
+  (small payloads merged into one data write + one index write), with **no
+  cross-record batching** — porting vodka's 16 MiB batch needs
+  read-your-writes staging, deferred until the batch below measures out.
+  Over-cap entries still pay one CRC32 before the cap check returns
+  `OverCap`; skipping it belongs with the same store port.
+- Submission: one submit path (`queue.rs::submit_cut`) — no duplicate
+  "send" path evident; Phase 3 item 12 stays closed unless profiling says
+  otherwise.
+- `gamingwithhomie/larp` re-fetch: still 404 (redirects to `larpcity/larp`,
+  gone/private). Its toggles remain un-inventoried; vodka's changelog is
+  the only public summary.
+
 ## Already in our tree (audited 2026-12-15 — do not re-port)
 
 - fast-bcpack decoder (`crates/bogdy-formats/src/bcpack.rs`, upstream #470)

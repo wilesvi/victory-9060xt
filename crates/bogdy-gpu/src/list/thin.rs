@@ -732,7 +732,17 @@ impl Recording {
         let mut tracing = false;
         let mut timing = None;
         let mut back: This = std::ptr::null();
+        let mut applied_demand: Option<bool> = None;
         loop {
+            // Demand mode: only a recording somebody is waiting on (a
+            // submission or an external caller) earns above-normal.
+            if worker && thin_priority_mode() == ThinPriority::Demand {
+                let demand = self.required.load(Acquire) || self.waiters.load(Acquire) != 0;
+                if applied_demand != Some(demand) {
+                    set_current_thread_priority(demand);
+                    applied_demand = Some(demand);
+                }
+            }
             let (chunk, wake_done) = {
                 let mut inner = held(&self.inner);
                 if let Some((done_chunk, closed)) = prev.take() {
@@ -888,6 +898,53 @@ thread_local! {
     static TRANSLATOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// How translating threads set their priority (`BOGDY_THIN_PRIORITY`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThinPriority {
+    /// Always `THREAD_PRIORITY_ABOVE_NORMAL` (the historical behaviour).
+    Boost,
+    /// Never touched: the priority the threads were spawned with.
+    Normal,
+    /// Demand-driven (vodka #2091): `ABOVE_NORMAL` only while a recording
+    /// is required by a submission or a title thread is waiting on it,
+    /// `NORMAL` otherwise, so background early translation does not sit
+    /// above the title's own threads on a 6-core part.
+    Demand,
+}
+
+fn thin_priority_from(raw: Option<&str>) -> ThinPriority {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("demand" | "inherit" | "dynamic") => ThinPriority::Demand,
+        Some("0" | "normal" | "off" | "false" | "no") => ThinPriority::Normal,
+        _ => ThinPriority::Boost,
+    }
+}
+
+fn thin_priority_mode() -> ThinPriority {
+    static MODE: OnceLock<ThinPriority> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        thin_priority_from(std::env::var("BOGDY_THIN_PRIORITY").ok().as_deref())
+    })
+}
+
+/// Sets the calling thread's priority; only ever called on our own
+/// translating threads.
+fn set_current_thread_priority(above_normal: bool) {
+    // SAFETY: plain call on our own translator thread.
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+            THREAD_PRIORITY_NORMAL,
+        };
+        let prio = if above_normal {
+            THREAD_PRIORITY_ABOVE_NORMAL
+        } else {
+            THREAD_PRIORITY_NORMAL
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), prio);
+    }
+}
+
 fn threads() -> usize {
     if let Ok(raw) = std::env::var("BOGDY_THIN_THREADS")
         && let Ok(n) = raw.trim().parse::<usize>()
@@ -906,10 +963,9 @@ fn threads() -> usize {
 
 fn start() {
     let n = threads();
-    let boost_prio = !matches!(
-        std::env::var("BOGDY_THIN_PRIORITY").ok().as_deref().map(str::trim),
-        Some("0" | "normal" | "off" | "NORMAL" | "OFF")
-    );
+    let prio_mode = thin_priority_mode();
+    let boost_prio = prio_mode == ThinPriority::Boost;
+    let demand_prio = prio_mode == ThinPriority::Demand;
     let fast_cores = matches!(
         std::env::var("BOGDY_THIN_CORES").ok().as_deref().map(str::trim),
         Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
@@ -921,14 +977,14 @@ fn start() {
             if fast_cores {
                 crate::host::frame_thread();
             }
-            if boost_prio {
+            if boost_prio || demand_prio {
                 crate::host::disable_thread_power_throttling();
-                // SAFETY: plain call on our own translator thread.
-                unsafe {
-                    use windows::Win32::System::Threading::{
-                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
-                    };
-                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                if boost_prio {
+                    set_current_thread_priority(true);
+                } else {
+                    // Demand mode starts unboosted; Recording::run raises
+                    // it only while somebody waits on the recording.
+                    set_current_thread_priority(false);
                 }
             }
             loop {
@@ -937,6 +993,9 @@ fn start() {
                     loop {
                         if let Some(r) = take_ready(&mut ready, SUBMITTING.load(Acquire) != 0) {
                             break r;
+                        }
+                        if demand_prio {
+                            set_current_thread_priority(false);
                         }
                         ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner());
                     }
@@ -955,7 +1014,11 @@ fn start() {
     tracing::info!(
         threads = n,
         largest_first = largest_first(),
-        priority = if boost_prio { "above_normal" } else { "normal" },
+        priority = match prio_mode {
+            ThinPriority::Boost => "above_normal",
+            ThinPriority::Normal => "normal",
+            ThinPriority::Demand => "demand",
+        },
         cores = if fast_cores { "fast" } else { "all" },
         "deferred lists: list calls are written down and translated by threads of ours (BOGDY_DEFER_LISTS=1, or auto: as tried)"
     );
@@ -2123,6 +2186,19 @@ mod scheduler_tests {
         // SAFETY: the scoped workers have joined. Reclaim the test fixture
         // here so the CPU-only list never enters the device recycling pool.
         unsafe { drop(Box::from_raw(back as *mut List)) };
+    }
+
+    #[test]
+    fn thin_priority_words_parse_to_their_modes() {
+        for word in ["demand", "Demand", " DEMAND ", "inherit", "dynamic"] {
+            assert_eq!(thin_priority_from(Some(word)), ThinPriority::Demand, "{word}");
+        }
+        for word in ["0", "normal", "NORMAL", "off", "false", "no"] {
+            assert_eq!(thin_priority_from(Some(word)), ThinPriority::Normal, "{word}");
+        }
+        for word in [None, Some(""), Some("1"), Some("above_normal"), Some("yes")] {
+            assert_eq!(thin_priority_from(word), ThinPriority::Boost, "{word:?}");
+        }
     }
 
     #[test]

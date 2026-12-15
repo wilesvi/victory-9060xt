@@ -46,6 +46,26 @@ static PASS: OnceLock<Option<Pass>> = OnceLock::new();
 
 /// A scratch buffer is reused only after every command holding it finishes.
 const SCRATCH_BYTES: u64 = 8 * 1024 * 1024;
+/// The most an arena may be (`BOGDY_DETILE_SCRATCH_MB`): a 4096x4096 BC7 mip
+/// is exactly 16 MiB of output, which the default 8 MiB arena sends to the
+/// CPU detile path instead (vodka #1310 raised theirs the same way).
+const SCRATCH_BYTES_MAX: u64 = 16 * 1024 * 1024;
+
+fn scratch_bytes_from(raw: Option<&str>) -> u64 {
+    let mb: u64 = raw
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(SCRATCH_BYTES / (1024 * 1024));
+    mb.clamp(1, SCRATCH_BYTES_MAX / (1024 * 1024)) * 1024 * 1024
+}
+
+/// The arena size for this run (`BOGDY_DETILE_SCRATCH_MB`, read once;
+/// runtime-only: the arena never changes a title pipeline).
+fn scratch_bytes() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        scratch_bytes_from(std::env::var("BOGDY_DETILE_SCRATCH_MB").ok().as_deref())
+    })
+}
 struct Scratch<T> {
     buffer: T,
     used: AtomicU64,
@@ -77,16 +97,17 @@ fn output_buffer(
     bytes: u64,
     make: impl FnOnce(u64) -> Option<ID3D12Resource>,
 ) -> Option<(ID3D12Resource, u64, Arc<Scratch<ID3D12Resource>>)> {
-    output_buffer_in(&SCRATCH, bytes, make)
+    output_buffer_in(&SCRATCH, bytes, scratch_bytes(), make)
 }
 
 fn output_buffer_in<T: Clone>(
     scratch: &Mutex<ScratchPool<T>>,
     bytes: u64,
+    limit: u64,
     make: impl FnOnce(u64) -> Option<T>,
 ) -> Option<(T, u64, Arc<Scratch<T>>)> {
     let len = bytes.checked_next_multiple_of(512)?;
-    if len == 0 || len > SCRATCH_BYTES {
+    if len == 0 || len > limit {
         return None;
     }
     let mut pool = scratch.lock().unwrap_or_else(|e| e.into_inner());
@@ -98,7 +119,7 @@ fn output_buffer_in<T: Clone>(
         } else {
             arena.used.load(Ordering::Relaxed)
         };
-        if at + len <= SCRATCH_BYTES {
+        if at + len <= limit {
             arena.used.store(at + len, Ordering::Relaxed);
             return Some((arena.buffer.clone(), at, arena.clone()));
         }
@@ -108,7 +129,7 @@ fn output_buffer_in<T: Clone>(
     }
     pool.creating = true;
     drop(pool);
-    let buffer = make(SCRATCH_BYTES);
+    let buffer = make(limit);
     let mut pool = scratch.lock().unwrap_or_else(|e| e.into_inner());
     pool.creating = false;
     let arena = Arc::new(Scratch {
@@ -319,7 +340,7 @@ mod tests {
     fn scratch_pool_bounds_bursts_and_reuses_only_retired_space() {
         let pool = Mutex::new(ScratchPool::new());
         let make = |size| pool.try_lock().ok().map(|_| size);
-        let reserve = |size| output_buffer_in(&pool, size, make);
+        let reserve = |size| output_buffer_in(&pool, size, SCRATCH_BYTES, make);
         let first = reserve(1).unwrap();
         let rest = reserve(SCRATCH_BYTES - 512).unwrap();
         assert_eq!(rest.1, 512);
@@ -329,7 +350,7 @@ mod tests {
         drop(first);
         assert!(reserve(512).is_none());
         drop(rest);
-        let reused = output_buffer_in(&pool, 512, |_| panic!("should reuse")).unwrap();
+        let reused = output_buffer_in(&pool, 512, SCRATCH_BYTES, |_| panic!("should reuse")).unwrap();
         assert_eq!(reused.1, 0);
         assert!(!Arc::ptr_eq(&second.2, &reused.2));
         assert!(reserve(SCRATCH_BYTES + 1).is_none());
@@ -339,11 +360,26 @@ mod tests {
     #[test]
     fn scratch_allocation_is_unlocked_and_failure_allows_retry() {
         let pool = Mutex::new(ScratchPool::<u64>::new());
-        assert!(output_buffer_in(&pool, 512, |_| {
-            assert!(output_buffer_in(&pool, 512, |_| panic!("concurrent allocation")).is_none());
+        assert!(output_buffer_in(&pool, 512, SCRATCH_BYTES, |_| {
+            assert!(output_buffer_in(&pool, 512, SCRATCH_BYTES, |_| panic!("concurrent allocation")).is_none());
             None
         }).is_none());
-        assert!(output_buffer_in(&pool, 512, Some).is_some());
+        assert!(output_buffer_in(&pool, 512, SCRATCH_BYTES, Some).is_some());
+    }
+
+    #[test]
+    fn scratch_limit_parses_clamps_and_admits_a_4k_bc7_mip_at_16() {
+        assert_eq!(scratch_bytes_from(None), SCRATCH_BYTES);
+        assert_eq!(scratch_bytes_from(Some("garbage")), SCRATCH_BYTES);
+        assert_eq!(scratch_bytes_from(Some("16")), SCRATCH_BYTES_MAX);
+        assert_eq!(scratch_bytes_from(Some("1024")), SCRATCH_BYTES_MAX);
+        assert_eq!(scratch_bytes_from(Some("0")), 1024 * 1024);
+        assert_eq!(scratch_bytes_from(Some("4")), 4 * 1024 * 1024);
+        // A 4096x4096 BC7 mip (16 MiB out) is refused at the default limit
+        // and admitted at 16 MiB.
+        let pool = Mutex::new(ScratchPool::<u64>::new());
+        assert!(output_buffer_in(&pool, SCRATCH_BYTES_MAX, SCRATCH_BYTES, Some).is_none());
+        assert!(output_buffer_in(&pool, SCRATCH_BYTES_MAX, SCRATCH_BYTES_MAX, Some).is_some());
     }
 
     fn layout(
