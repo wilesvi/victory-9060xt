@@ -302,6 +302,8 @@ function renderRtNotes() {
 
 // Keep the three-component install key for paths, version checks and cache identity.
 function versionLabel(tag) {
+  // VIctory 9060 XT: our first release is the v2.3.0 package underneath, shown as V1.
+  if (tag === 'v2.3.0') return 'V1';
   return tag === 'v2.2.0' || tag === 'v2.2.0-carreteras' ? 'v2.20' : tag;
 }
 
