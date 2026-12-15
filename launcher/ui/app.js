@@ -194,8 +194,8 @@ function renderChecks() {
     box.append(c);
   }
   const sel = $('#play-version'); const keep = state.config.selected; sel.replaceChildren();
-  // Newest first by the version the player sees (so v2.3.0, shown as V1, sorts
-  // below V1.2/V1.1 instead of floating to the top on its raw tag number).
+  // Newest first by the version the player sees (so v2.3.0, shown as v1.0.0, sorts
+  // below v1.2.0/v1.1.0 instead of floating to the top on its raw tag number).
   const tags = [...state.installed].reverse().sort((a, b) => compareVersionRanks(versionRank(b), versionRank(a)));
   if (!tags.length) { const o = new Option(t('noVersion'), ''); sel.append(o); }
   for (const tag of tags) sel.append(new Option(versionLabel(tag), tag));
@@ -315,11 +315,12 @@ function renderRtNotes() {
 
 // Keep the three-component install key for paths, version checks and cache identity.
 function versionLabel(tag) {
-  // VIctory 9060 XT: our first release is the v2.3.0 package underneath, shown as V1.
-  if (tag === 'v2.3.0') return 'V1';
-  // Our own releases by tag: v1 -> V1, v1.1.0 -> V1.1, v1.2.0 -> V1.2.
-  const own = /^v1(?:\.(\d+))?(?:\.\d+)?$/.exec(tag || '');
-  if (own) return own[1] ? `V1.${own[1]}` : 'V1';
+  // VIctory 9060 XT: our first release is the v2.3.0 package underneath, shown in full.
+  if (tag === 'v2.3.0') return 'v1.0.0';
+  // Our own releases always shown with three components: v1 -> v1.0.0,
+  // v1.2.0 -> v1.2.0, and future v1.3.0/v1.3.1 likewise, with no code change.
+  const own = /^v1(?:\.(\d+))?(?:\.(\d+))?$/.exec(tag || '');
+  if (own) return `v1.${own[1] || 0}.${own[2] || 0}`;
   return tag === 'v2.2.0' || tag === 'v2.2.0-carreteras' ? 'v2.20' : tag;
 }
 
@@ -349,14 +350,14 @@ function compareVersionRanks(a, b) {
   return 0;
 }
 
-// Our product's tags: the adopted v2.3.0 base (shown as V1) and own v1.x releases.
+// Our product's tags: the adopted v2.3.0 base (shown as v1.0.0) and own v1.x releases.
 // Frame Lab hides upstream Bogdy session rows carried over in the old history.
 function isOwnVersion(tag) {
   return tag === 'v2.3.0' || /^v1(?:\.\d+){0,2}$/.test(tag || '');
 }
 
 // VIctory 9060 XT: updates are offered from our own releases only (checkOwnUpdate
-// below) - never an upstream Bogdy build over the installed V1.
+// below) - never an upstream Bogdy build over the installed v1.0.0.
 // The values the chosen version takes for a key (its PLAY_AMD.ps1 table; the launcher's own without one).
 const allowedOf = (key) => (state && state.allowed && state.allowed[key]) || [];
 // A switch's "off": the first of its values (`0|`: "0", else unset) the version takes.
@@ -563,7 +564,7 @@ async function checkOwnUpdate(manual = false) {
       el.append(b, document.createTextNode(' '));
     }
     if (u.launcher) {
-      el.append(document.createTextNode(`${t('updateAvail')}${u.tag} `));
+      el.append(document.createTextNode(`${t('updateAvail')}${versionLabel(u.tag)} `));
       const now = document.createElement('button'); now.className = 'ghost'; now.id = 'own-launcher-btn'; now.textContent = t('updateNow');
       now.onclick = async () => {
         if (preparing) { toast(t('prep.start'), 'err'); return; }

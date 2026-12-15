@@ -3528,7 +3528,7 @@ async fn install_own_update(app: AppHandle, tag: String) -> Result<State, String
             } else {
                 installed_tags().into_iter().next_back()
             }
-            .ok_or("no installed version to build on: install the V1 package first")?;
+            .ok_or("no installed version to build on: install the v1.0.0 package first")?;
             let tree = part_files.join("tree");
             let from = root.join(&base);
             tauri::async_runtime::spawn_blocking(move || copy_tree(&from, &tree)).await.map_err(|e| e.to_string())??;
