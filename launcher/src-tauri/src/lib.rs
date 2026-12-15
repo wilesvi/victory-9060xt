@@ -2284,6 +2284,8 @@ async fn preplay_checks(tag: String) -> Result<Vec<preplay::Check>, String> {
             free_disk_gb: cache_drive.and_then(|p| pcinfo::free_gb(&p)),
             free_ram_mb: memory.map(|m| m.0),
             commit_free_mb: memory.map(|m| m.1),
+            pagefile_mb: pcinfo::pagefile_mb(),
+            hags: pcinfo::hags(),
             prepared,
             driver: pcinfo::driver_present(),
             gpu: pcinfo::gpu_support().and_then(|g| preplay::gpu_supported(&g.name, g.vendor, g.mesh_shaders)),
@@ -2796,20 +2798,27 @@ fn start_plan(tag: &str, prepared: Option<bool>) -> Result<StartPlan, String> {
 /// PREPARE builds its warm pipeline manifest with the same switches the first game start uses.
 fn engine_env(config: &Config, tag: &str, dir: &Path, script_text: &str, own: bool, args: &mut Vec<String>) -> Vec<(String, String)> {
     let facts = script_facts(own, script_text);
-    // Fork (VIctory 9060 XT): AMD-only, and frame generation is pinned off at every
-    // start whatever the Play page saved — its first heavy frame cost 626 ms in the
-    // 2026-12-15 log (the same pin as scripts/PLAY_9060XT.ps1, shared by PLAY/PREPARE).
+    // Fork (VIctory 9060 XT): AMD-only, and frame generation defaults to off — its
+    // first heavy frame cost 626 ms in the 2026-12-15 log (the same default as
+    // scripts/PLAY_9060XT.ps1, shared by PLAY/PREPARE). The Play page's explicit
+    // choice wins: "fsr" turns FSR 2x on below, "xess" takes the XeSS path, and
+    // anything else (untouched or explicit off) keeps the off pin.
     let adapters = gpu_adapters();
     let vendor = effective_vendor(&config.gpu_vendor, nvidia::detected_vendor(adapters));
-    let frame_env = frame_generator_env("off", facts.launcher_switches, args);
+    let fg_choice = match config.frame_generator.as_str() {
+        "fsr" => "fsr",
+        "xess" => "xess",
+        _ => "off",
+    };
+    let frame_env = frame_generator_env(fg_choice, facts.launcher_switches, args);
     let mut switches = launcher_switches(&frame_env, config.hdr_off, &config.quality, providers::is_v22_or_later(tag));
     v20_play_options(config, &facts, vendor, args, &mut switches);
     // Only the player's own choice: a saved default "off" would lock ray tracing off in the game.
     if providers::is_v22_or_later(tag) && config.rt_chosen {
         switches.push_str(if config.ray_tracing { ";RT=hardware" } else { ";RT=off" });
     }
-    // Fork: no FRAME_GENERATOR=/FRAME_GENERATION=2x suggestion any more — the pinned
-    // "off" above (frame_env) already carries FRAME_GENERATION=off in the switches.
+    // Fork: the default/explicit-off choice carries FRAME_GENERATION=off in the
+    // switches (frame_env above); the explicit "fsr" choice is pinned to 2x below.
     // V2.2 on: the player's VRAM/RAM choices, by the names the engine reads ([`memory::plan`]).
     let mut memory_env = Vec::new();
     if providers::is_v22_or_later(tag) {
@@ -2864,9 +2873,13 @@ fn engine_env(config: &Config, tag: &str, dir: &Path, script_text: &str, own: bo
     // variables so ENV_AMD.ps1 keeps them at PLAY and PREPARE alike. Kept mips and the
     // VRAM target ride along here too: the memory plan above already sends them where
     // the script hands them on, these make the values unconditional. Ray tracing rides
-    // along the same way: hardware host (a full host-off hung an RX 9060 XT, ENV_AMD's
-    // V2.3 guard) at the title's lowest preset, instead of the full preset the title
-    // defaults to - heavy city scenes are GPU-bound and RT work is part of it.
+    // along the same way: hardware host always (a full host-off hung an RX 9060 XT,
+    // ENV_AMD's V2.3 guard). The preset is pinned to the title's lowest unless the
+    // player toggled ray tracing on in the launcher: then no preset pin is sent and
+    // the title's full preset (the F10 row) applies — heavy city scenes are
+    // GPU-bound and RT work is part of it, so lowest stays the default. Frame
+    // generation likewise: the explicit Play-page "fsr" choice pins 2x here; the
+    // default/explicit-off pin comes from frame_env above.
     // The harvest pack (docs/PERF_HARVEST.md) rides along too: arena keep, recording
     // priority and largest-first translation are runtime-only switches, so they never
     // change the pipeline manifest identity between PREPARE and PLAY.
@@ -2874,6 +2887,13 @@ fn engine_env(config: &Config, tag: &str, dir: &Path, script_text: &str, own: bo
     // part of the translation identity, so it rides here where PREPARE and PLAY share
     // the environment - globally coherent UAVs fix NPC mouth tearing on RDNA but make
     // AMD's shader compiler take minutes per affected pipeline.
+    if fg_choice == "fsr" {
+        fixed.push(("BOGDY_FRAME_GENERATION".to_string(), "2x".to_string()));
+    }
+    fixed.push(("BOGDY_RT".to_string(), "hardware".to_string()));
+    if !(config.rt_chosen && config.ray_tracing) {
+        fixed.push(("BOGDY_RT_PRESET".to_string(), "off".to_string()));
+    }
     for (k, v) in [
         ("BOGDY_FRAME_RATE", "240"),
         ("BOGDY_VSYNC", "0"),
@@ -2882,8 +2902,6 @@ fn engine_env(config: &Config, tag: &str, dir: &Path, script_text: &str, own: bo
         ("BOGDY_KEPT_MIPS_MB", "2048"),
         ("BOGDY_VRAM_TARGET_PCT", "88"),
         ("VICTORY_ANTILAG2_MAX_FPS", "off"),
-        ("BOGDY_RT", "hardware"),
-        ("BOGDY_RT_PRESET", "off"),
         ("BOGDY_ARENA_KEEP", "256"),
         ("BOGDY_RECORD_PRIORITY", "1"),
         ("BOGDY_THIN_LARGEST_FIRST", "1"),
@@ -4465,16 +4483,17 @@ mod tests {
     }
 
     #[test]
-    fn should_pin_the_9060xt_profile_whatever_the_play_page_choice() {
+    fn should_pin_the_9060xt_defaults_but_honor_explicit_fg_and_rt_choices() {
         let script = format!("{V22_SCRIPT}\n{V22_ENV}");
         let env = |c: &Config| engine_env(c, "v2.2.0", Path::new("v2.2.0-none"), &script, true, &mut Vec::new());
         let has = |e: &[(String, String)], k: &str, v: &str| e.contains(&(k.to_string(), v.to_string()));
-        // Fork: every saved choice (FSR/XeSS/AMD, or a saved NVIDIA vendor) starts the
-        // same — frame generation off and the 9060 XT pins, by the engine's own variables.
+        // Fork defaults: untouched or explicit-off choices start the same — frame
+        // generation off, RT hardware at the lowest preset, and the 9060 XT pins,
+        // by the engine's own variables (a saved NVIDIA vendor is still ignored).
         for cfg in [
             Config::default(),
-            Config { gpu_vendor: "AMD".into(), frame_generator: "fsr".into(), ..Default::default() },
-            Config { gpu_vendor: "AMD".into(), frame_generator: "xess".into(), ..Default::default() },
+            Config { gpu_vendor: "AMD".into(), frame_generator: "off".into(), ..Default::default() },
+            Config { gpu_vendor: "AMD".into(), ray_tracing: false, rt_chosen: true, ..Default::default() },
             Config { gpu_vendor: "NVIDIA".into(), nv_frame_generation: "mfg".into(), ..Default::default() },
         ] {
             let e = env(&cfg);
@@ -4497,6 +4516,25 @@ mod tests {
             assert!(!e[0].1.contains("=2x") && !e[0].1.contains("=4x"), "{}", e[0].1);
             assert!(!e[0].1.contains("GPU_VENDOR=NVIDIA"), "{}", e[0].1);
         }
+        // Explicit Play-page FSR frame generation pins 2x instead of off; the rest
+        // of the 9060 XT profile (including the RT lowest-preset default) stands.
+        let fsr = env(&Config { gpu_vendor: "AMD".into(), frame_generator: "fsr".into(), ..Default::default() });
+        assert!(has(&fsr, "BOGDY_FRAME_GENERATION", "2x"), "{fsr:?}");
+        assert!(!has(&fsr, "BOGDY_FRAME_GENERATION", "off"), "{fsr:?}");
+        assert!(!fsr[0].1.contains("FRAME_GENERATION=off") && !fsr[0].1.contains("FRAME_GENERATION=2x"), "{}", fsr[0].1);
+        assert!(has(&fsr, "BOGDY_RT_PRESET", "off"), "{fsr:?}");
+        assert!(has(&fsr, "BOGDY_FRAME_RATE", "240"), "{fsr:?}");
+        // Explicit XeSS takes its own path (no FSR frame-generation pin either way).
+        let xess = env(&Config { gpu_vendor: "AMD".into(), frame_generator: "xess".into(), ..Default::default() });
+        assert!(has(&xess, "BOGDY_XESS_FG", "2"), "{xess:?}");
+        assert!(!has(&xess, "BOGDY_FRAME_GENERATION", "off") && !has(&xess, "BOGDY_FRAME_GENERATION", "2x"), "{xess:?}");
+        // Explicit ray tracing on: hardware host, and no lowest-preset pin — the
+        // title's full preset (the F10 row) applies. Frame generation stays off.
+        let rt = env(&Config { gpu_vendor: "AMD".into(), ray_tracing: true, rt_chosen: true, ..Default::default() });
+        assert!(has(&rt, "BOGDY_RT", "hardware"), "{rt:?}");
+        assert!(!rt.iter().any(|(k, _)| k == "BOGDY_RT_PRESET"), "{rt:?}");
+        assert!(has(&rt, "BOGDY_FRAME_GENERATION", "off"), "{rt:?}");
+        assert!(rt[0].1.contains("RT=hardware"), "{}", rt[0].1);
         // The picture quality choice still fixes the render scale, as before.
         let scaled = env(&Config { gpu_vendor: "AMD".into(), quality: "performance".into(), ..Default::default() });
         assert!(has(&scaled, "BOGDY_UPSCALER_SCALE", "0.5"), "{scaled:?}");

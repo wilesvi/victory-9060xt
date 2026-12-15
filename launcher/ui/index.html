@@ -52,10 +52,10 @@
           <div class="hero-copy">
             <p class="tag">BY WILES · <span data-i18n="hero.sub">Fitted for RX 9060 XT 16 GB · Ryzen 5 7600X</span></p>
             <h1 data-i18n="deck.title">Launch Deck</h1>
-            <p class="hero-note" data-i18n="deck.ready">Your 9060 XT preset is locked in. Pick a build and go.</p>
+            <p class="hero-note" data-i18n="deck.ready">Your 9060 XT preset is loaded. Pick a build and go.</p>
           </div>
           <div class="deck-status" aria-label="Active 9060 XT preset">
-            <div class="readout"><span>Frame generation</span><b>OFF</b></div>
+            <div class="readout"><span>Frame generation</span><b id="hero-fg">OFF</b></div>
             <div class="readout"><span>Frame cap</span><b>240 FPS</b></div>
             <div class="readout"><span>VRAM target</span><b>88%</b></div>
             <div class="readout"><span>DirectStorage</span><b>12 · 6144</b></div>
@@ -112,15 +112,16 @@
             <div class="launch-action">
               <button id="btn-play" class="play" data-i18n="play.button">LAUNCH</button>
               <label class="switch" id="play-hdr-switch"><input type="checkbox" id="play-hdr"><span></span><b data-i18n="s.hdr">HDR (automatic when Windows is in HDR)</b></label>
+              <label class="switch" id="play-fg-switch"><input type="checkbox" id="play-fg"><span></span><b data-i18n="play.fg">Frame generation (FSR 2X)</b></label>
               <label class="switch" id="play-rt-switch"><input type="checkbox" id="play-rt"><span></span><b data-i18n="s.rt">Ray tracing</b></label>
-              <p class="launch-hint">Preset locked · FG off · 240 cap · VRAM 88%</p>
+              <p class="launch-hint">FG/RT off by default · 240 cap · VRAM 88%</p>
             </div>
           </div>
           <p class="gpu-warn" id="gpu-warn" role="status" hidden></p>
           <div class="checks" id="checks"></div>
         </div>
         <div class="preset-strip" aria-label="9060 XT factory preset">
-          <div class="preset-tile"><span>Frame generation</span><b>Off</b></div>
+          <div class="preset-tile"><span>Frame generation</span><b id="preset-fg">Off</b></div>
           <div class="preset-tile"><span>Cap · VSync · Anti-Lag cap</span><b>240 · off · off</b></div>
           <div class="preset-tile"><span>DirectStorage workers · prefetch</span><b>12 · 6144 MB</b></div>
           <div class="preset-tile"><span>Kept mips · VRAM target</span><b>2048 MB · 88%</b></div>

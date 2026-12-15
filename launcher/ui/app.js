@@ -8,14 +8,14 @@ const $$ = (s) => [...document.querySelectorAll(s)];
 const STRINGS = {
   en: {
     'nav.play': 'Launch Deck', 'nav.versions': 'Build Library', 'nav.settings': 'Tuning', 'nav.news': 'News',
-    'hero.sub': 'Fitted for RX 9060 XT 16 GB · Ryzen 5 7600X', 'deck.title': 'Launch Deck', 'deck.ready': 'Your 9060 XT preset is locked in. Pick a build and go.', 'play.version': 'Build', 'play.picture': 'Render preset', 'play.button': 'LAUNCH',
+    'hero.sub': 'Fitted for RX 9060 XT 16 GB · Ryzen 5 7600X', 'deck.title': 'Launch Deck', 'deck.ready': 'Your 9060 XT preset is loaded. Pick a build and go.', 'play.version': 'Build', 'play.picture': 'Render preset', 'play.button': 'LAUNCH',
     'pic.game': 'As the in-game menu says (F10)', 'pic.1440': '1440p (1080p scene)', 'pic.native': 'Native 1440p', 'pic.fsr': 'Series S + AMD FSR · recommended',
     'pic.s': 'Series S without FSR', 'pic.x': 'Series X (game default)', 'pic.1080fsr': '1440p (1080p scene) + AMD FSR (+FG)',
     's.hdr': 'HDR (automatic when Windows is in HDR)', 'play.quality': 'Upscale quality', 'q.perf': 'Performance (AMD FSR)', 'q.native': 'Quality (native, fewer FPS)', 'q.native22': 'Quality (FSR Quality, 1/1.5)',
     'play.amdProfile': 'AMD profile', 'play.amdDefault': 'Standard', 'play.amdNitidez': 'Nitidez',
     'play.amdProfileNote': 'Sharper textures with convolution reverb disabled.',
     'play.vehicleCamera': 'Vehicle camera auto-center', 'play.cameraGame': 'Use the F1 setting', 'play.cameraAuto': 'Automatic', 'play.cameraOn': 'On', 'play.cameraOff': 'Off',
-    's.rt': 'Ray tracing', 'play.fg': 'Frame generation', 'fg.fsr': 'AMD FSR 2X', 'fg.xess': 'XeSS', 'fg.off': 'Off', 'settings.rtnote': 'Better light, shadows and reflections; costs about 5 FPS. The first time it prepares its shaders.',
+    's.rt': 'Ray tracing', 'play.fg': 'Frame generation (FSR 2X)', 'fg.fsr': 'AMD FSR 2X', 'fg.xess': 'XeSS', 'fg.off': 'Off', 'settings.rtnote': 'Better light, shadows and reflections; costs about 5 FPS. The first time it prepares its shaders.',
     'settings.rtwins': 'Ray tracing is on: the test mode is not used.', 'settings.rtmissing': 'The chosen version has no ray tracing switch the launcher could turn on.',
     rtPreparing: 'Ray tracing: its shaders are prepared first (this can take a few minutes), then the game starts.',
     'versions.title': 'Build Library', 'versions.all': 'All builds', 'versions.pc': 'For your PC',
@@ -239,8 +239,12 @@ function renderSettings() {
   const rtOn = state.config.ray_tracing || (v22 && !state.config.rt_chosen);
   $('#ray-tracing').checked = rtOn;
   $('#play-rt').checked = rtOn;
+  // Fork: the Play page's frame-generation switch (FSR 2X on; off is the default pin).
+  const fgOn = state.config.frame_generator === 'fsr' || state.config.frame_generator === 'xess';
+  $('#play-fg').checked = fgOn;
+  const heroFg = $('#hero-fg'); if (heroFg) heroFg.textContent = fgOn ? '2X' : 'OFF';
+  const presetFg = $('#preset-fg'); if (presetFg) presetFg.textContent = fgOn ? '2X' : 'Off';
   for (const id of ['#play-quality']) { const o = $(`${id} option[value=""]`); o.hidden = o.disabled = !v22; }
-  // Fork: no frame-generator choice on the Play page — it is pinned off in engine_env.
   $('#play-hdr').checked = !state.config.hdr_off;
   $('#play-quality').value = state.config.quality || (v22 ? '' : 'performance');
   $('#play-amd-profile').value = state.config.amd_profile || '';
@@ -297,7 +301,7 @@ function renderRtNotes() {
   const has = !!versionSets && versionSets.includes('rt-lite');
   const none = noRtSwitch();
   $('#rt-note').textContent = isV22($('#play-version').value)
-    ? ('Until you use this switch the in-game menu (F10) decides; after that it applies at startup. Adjust quality in F10.')
+    ? ('On: full ray tracing (adjust quality in F10). Off: the title\'s lowest preset — fully off can hang this card, so the structures stay built.')
     : t('settings.rtnote');
   $('#rt-switch').hidden = none; $('#rt-note').hidden = none;
   $('#play-rt-switch').hidden = none;
@@ -626,6 +630,7 @@ function wire() {
   $('#skip-intro').onchange = (e) => saveConfig({ skip_intro: e.target.checked });
   $('#ray-tracing').onchange = (e) => saveConfig({ ray_tracing: e.target.checked, rt_chosen: true });
   $('#play-rt').onchange = (e) => saveConfig({ ray_tracing: e.target.checked, rt_chosen: true });
+  $('#play-fg').onchange = (e) => saveConfig({ frame_generator: e.target.checked ? 'fsr' : 'off' });
   $('#play-hdr').onchange = (e) => saveConfig({ hdr_off: !e.target.checked });
   $('#play-quality').onchange = (e) => saveConfig({ quality: e.target.value });
   $('#play-amd-profile').onchange = (e) => saveConfig({ amd_profile: e.target.value });
@@ -1251,6 +1256,8 @@ Object.assign(STRINGS.en, {
   'pp.disk': "Free space on the caches' drive: {n} GB", 'pp.disk.warn': "{n} GB are free on the caches' drive (under 10): the shader preparation and Windows' virtual memory need room. Free some space.",
   'pp.ram': 'Free RAM: {n} GB', 'pp.ram.warn': 'Only {n} GB of RAM are free (under 6): the game commits 9 to 12 GB. Close the browser and other programs before playing.',
   'pp.commit': 'Memory Windows can still commit: {n} GB', 'pp.commit.warn': 'Windows can commit only {n} GB more (under 8) and the game commits 9 to 12 GB: it may close for lack of memory. Close programs or let Windows manage the page file.',
+  'pp.pagefile': 'Page file: {n} GB', 'pp.pagefile.warn': 'The page file is only {n} GB (under 8): the game commits 9 to 12 GB and may close for lack of memory. Let Windows manage the page file (Settings > System > Advanced system settings > Performance), or raise it.',
+  'pp.hags': 'Hardware-accelerated GPU scheduling (HAGS)', 'pp.hags.warn': 'Hardware-accelerated GPU scheduling is off: it can add stutter on AMD. Turn it on in Settings > Display > Graphics > Default graphics settings, then sign out once.',
   'pp.prepared': 'Version prepared', 'pp.prepared.info': 'This version is not prepared in this mode yet: the start prepares the shaders first and takes a few minutes (done once and kept).',
   'pp.driver': 'Graphics driver', 'pp.driver.warn': "Windows finds no graphics card with a driver of its own (only the basic adapter): install your card's driver (AMD Software: Adrenalin Edition, or NVIDIA's or Intel's).",
   'pp.unknown': 'could not be checked',

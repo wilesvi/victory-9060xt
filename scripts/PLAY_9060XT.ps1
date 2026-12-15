@@ -11,10 +11,11 @@
 #   BOGDY_DSTORAGE_PREFETCH_MB=6144  read-ahead of game files into the file cache (32 GB RAM)
 #   BOGDY_KEPT_MIPS_MB=2048          kept mip levels (16 GB card: 1024 dropped thousands, #168)
 #   BOGDY_VRAM_TARGET_PCT=88         card-memory target of the VRAM saving (ENV_AMD's AMD default)
-#   BOGDY_FRAME_GENERATION=off       no FSR frame generation: its first heavy frame (15,990 draws)
-#                                    cost 626 ms of dlssfg time in the 2026-12-15 log. The env var
-#                                    wins over settings.ini from the first frame (the F10 row only
-#                                    fixes it after the fact).
+#   BOGDY_FRAME_GENERATION=off       no FSR frame generation by default: its first heavy frame
+#                                    (15,990 draws) cost 626 ms of dlssfg time in the 2026-12-15
+#                                    log. The env var wins over settings.ini from the first frame
+#                                    (the F10 row only fixes it after the fact). A caller-set value
+#                                    (e.g. 2x for an A/B, or the Control Deck's FG switch) wins.
 #   BOGDY_FRAME_RATE=240             lifts the title's 60 FPS cap (settings.ini frame_rate=60 asks
 #                                    for a 16.667 ms interval; 240 is what 'unlimited' asks for).
 #                                    The env parser takes a number, not the text 'unlimited'.
@@ -25,7 +26,7 @@
 #                                    refresh and hide the real uncapped frame rate.
 #   BOGDY_RT=hardware                host ray tracing stays on: a full host-off hung an RX 9060 XT
 #   BOGDY_RT_PRESET=off              (ENV_AMD's V2.3 guard), so the structures are still built; but the
-#                                    preset is the title's lowest - every ray-traced shadow field and
+#                                    preset is the title's lowest by default - every ray-traced shadow field and
 #                                    BVH quality at their lowest instead of the title's full preset.
 #                                    Heavy city scenes are GPU-bound (prep ~3 ms of a 39.7 ms frame at
 #                                    8,220 draws, 2026-12-15) and RT work is part of that saturation.
@@ -58,6 +59,14 @@
 #                                    so the title makes its interface plane at screen size (the
 #                                    back buffer already follows the window). Runtime-only.
 #   $env:BOGDY_ASYNC_COMPUTE='1'     AMD async compute opt-in (harvest; still default off).
+# Levers from the non-Bogdy harvest (docs/NON_BOGDY_FEATURE_PLAN.md), also NOT pinned;
+# run them one at a time through scripts\AB_9060XT.ps1:
+#   $env:BOGDY_THIN_PRIORITY='demand'  demand-driven translator priority (vodka #2091):
+#                                    above-normal only while a submission waits on the
+#                                    recording, normal otherwise (default is always-boost).
+#   $env:BOGDY_DETILE_SCRATCH_MB='16'  GPU detile scratch arena 16 MiB instead of 8, so a
+#                                    4096x4096 BC7 mip detiles on the GPU (vodka #1310).
+# Both are runtime-only (bogdy-gpu manifest list): no re-PREPARE needed.
 #
 # Pipeline cache: FRAME_GENERATION, FRAME_RATE, DSTORAGE_WORKERS and VRAM_TARGET_PCT are part of
 # the warm manifest's identity, so prepare under this same wrapper (-PrepareOnly) or the first
@@ -112,6 +121,12 @@ $pins = [ordered]@{
 }
 foreach ($name in $pins.Keys) {
     $before = [Environment]::GetEnvironmentVariable($name)
+    # FG/RT toggles: a value the caller already set (the Control Deck's env, or a
+    # hand-set switch for an A/B) wins over the default pins below.
+    if ($name -in @('BOGDY_FRAME_GENERATION', 'BOGDY_RT', 'BOGDY_RT_PRESET') -and $before) {
+        Write-Host "9060XT: $name kept at $before (caller set; default pin $($pins[$name]) skipped)"
+        continue
+    }
     Set-Item "env:$name" $pins[$name]
     if ($before -and $before -ne $pins[$name]) { Write-Host "9060XT: $name pinned to $($pins[$name]) (was $before)" }
 }
