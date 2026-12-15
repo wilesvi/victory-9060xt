@@ -4,7 +4,7 @@
 param(
     # x86-64-v3 (AVX2/BMI2/FMA) runs on every Ryzen and on Intel since Haswell. znver2 also turns on
     # AMD-only SSE4a, which LLVM may emit, so a znver2 build can fault on Intel processors: keep it for Zen-only tests.
-    [ValidateSet('generic','x86-64-v3','znver2')][string]$CpuTarget = 'x86-64-v3'
+    [ValidateSet('generic','x86-64-v3','znver2','znver4')][string]$CpuTarget = 'x86-64-v3'
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
