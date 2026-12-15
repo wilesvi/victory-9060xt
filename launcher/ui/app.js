@@ -18,8 +18,12 @@ const STRINGS = {
     's.rt': 'Ray tracing', 'play.fg': 'Frame generation', 'fg.fsr': 'AMD FSR 2X', 'fg.xess': 'XeSS', 'fg.off': 'Off', 'settings.rtnote': 'Better light, shadows and reflections; costs about 5 FPS. The first time it prepares its shaders.',
     'settings.rtwins': 'Ray tracing is on: the test mode is not used.', 'settings.rtmissing': 'The chosen version has no ray tracing switch the launcher could turn on.',
     rtPreparing: 'Ray tracing: its shaders are prepared first (this can take a few minutes), then the game starts.',
-    'versions.title': 'Build Library', 'versions.all': 'All', 'versions.releases': 'Releases', 'versions.betas': 'Betas',
+    'versions.title': 'Build Library', 'versions.all': 'All builds', 'versions.pc': 'For your PC',
     'versions.installed': 'Installed', 'versions.refresh': 'Refresh', loading: 'Loading…',
+    'versions.scan': 'Ranked for your PC with the actiVIty estimator (live from activity.wtf)',
+    'act.score': 'score', 'act.onRig': 'FPS est. on your rig', 'act.noEst': 'No estimate yet',
+    'act.verified': 'Verified', 'act.estimated': 'Estimated', 'act.source': 'Source',
+    'act.releases': 'Releases', 'act.activity': 'actiVIty page',
     'settings.title': 'Tuning', 'settings.folders': 'Folders', 'settings.game': 'Game folder (holding game_scarlett_master.exe)',
     'settings.tables': 'BCPack texture tables (yours, not included)', pick: 'Choose…', findTables: 'Find',
     'tables.copied': 'BCPack tables found and put in place: ', 'tables.ok': 'BCPack tables are fine.', 'tables.invalid': 'That file is not a valid BCPack table file (size or content). Choose your bcpack-tables.bin.', 'tables.missing': 'Your BCPack tables were not found. They do not come with the project (they cannot be redistributed): you need your own bcpack-tables.bin. Leave it in Downloads, Desktop, Documents or the game folder and press Find, or pick it with Choose….',
@@ -118,7 +122,8 @@ const errText = (e) => String(e); // Fork: English-only.
 
 let state = null;
 let releases = [];
-let filter = 'all';
+let activity = null;
+let filter = 'pc';
 const busy = new Set();
 
 function applyLang() {
@@ -162,7 +167,7 @@ function show(view) {
   });
   $('main').scrollTop = 0;
   $$('.view').forEach((v) => v.classList.toggle('active', v.id === `view-${view}`));
-  if (view === 'versions' && !releases.length) loadReleases();
+  if (view === 'versions') { loadActivity(); if (!releases.length) loadReleases(); }
   if (view === 'saves') loadSaves();
   if (view === 'storage') loadStorage();
   if (view === 'pc' && !analysis) analyse();
@@ -365,45 +370,77 @@ const latestRelease = () => releases.find((r) => !r.prerelease);
 
 function renderReleases() {
   const list = $('#release-list'); if (!list) return; list.replaceChildren();
-  const latest = latestRelease();
-  const shown = releases.filter((r) => filter === 'all' || (filter === 'beta' && r.prerelease)
-    || (filter === 'release' && !r.prerelease) || (filter === 'installed' && state?.installed.includes(r.tag)));
-  if (!shown.length) { const d = document.createElement('div'); d.className = 'muted'; d.textContent = releases.length ? t('none') : t('loading'); list.append(d); return; }
-  for (const r of shown) {
+  const meta = $('#activity-meta');
+  if (!activity) { const d = document.createElement('div'); d.className = 'muted'; d.textContent = t('loading'); list.append(d); return; }
+  if (meta) meta.textContent = `${t('versions.scan')} — ${activity.gpu_name} · ${activity.cpu_name} · ${activity.ram_gb} GB`;
+  // The Bogdy build installs through the launcher's own release flow; the
+  // other builds are linked (their zips are not this installer's shape).
+  const bogdyTag = latestRelease()?.tag;
+  const shown = activity.builds.filter((b) => filter === 'all'
+    || (filter === 'pc' && b.compatible)
+    || (filter === 'installed' && b.bogdy && bogdyTag && state?.installed.includes(bogdyTag)));
+  if (!shown.length) { const d = document.createElement('div'); d.className = 'muted'; d.textContent = t('none'); list.append(d); return; }
+  const extBtn = (label, which) => {
+    const btn = document.createElement('button'); btn.className = 'ghost'; btn.textContent = label + ' ↗';
+    btn.onclick = () => invoke('open_link', { which }).catch((e) => toast(errText(e), 'err'));
+    return btn;
+  };
+  for (const b of shown) {
     const card = document.createElement('div'); card.className = 'panel release';
     const left = document.createElement('div');
-    const h = document.createElement('h4'); h.textContent = r.name;
-    const meta = document.createElement('div'); meta.className = 'meta';
-    const b = document.createElement('span'); b.className = `badge ${r.prerelease ? 'beta' : 'rel'}`; b.textContent = r.prerelease ? t('beta') : t('release');
-    const inst = state.installed.includes(r.tag);
-    const facts = [versionLabel(r.tag), r.published ? new Date(r.published).toLocaleDateString(lang) : '', r.zip_size ? `${(r.zip_size / 1048576).toFixed(1)} MB` : ''];
-    meta.append(b, document.createTextNode(` ${facts.filter(Boolean).join(' · ')} `));
-    if (latest && r.tag === latest.tag) { const n = document.createElement('span'); n.className = 'badge rel'; n.textContent = t('latest'); meta.append(n); }
-    if (inst) { const i = document.createElement('span'); i.className = 'badge inst'; i.textContent = t('installed'); meta.append(i); }
-    left.append(h, meta);
+    const h = document.createElement('h4'); h.textContent = `${b.rank ? '#' + b.rank + ' ' : ''}${b.name}`;
+    const line = document.createElement('div'); line.className = 'meta';
+    if (b.score_value != null) { const s = document.createElement('span'); s.className = 'badge rel'; s.textContent = `${Math.round(b.score_value)}% ${t('act.score')}`; line.append(s, document.createTextNode(' ')); }
+    if (b.bogdy) { const n = document.createElement('span'); n.className = 'badge inst'; n.textContent = 'Bogdy core'; line.append(n, document.createTextNode(' ')); }
+    const facts = [
+      b.est_avg != null ? `${t('act.onRig')}: ~${b.est_avg.toFixed(1)} FPS (${Math.round(b.est_low)}–${Math.round(b.est_high)})` : t('act.noEst'),
+      b.vendors?.length ? b.vendors.map((v) => v.toUpperCase()).join(' + ') : '',
+      b.os || '', b.status || '',
+      b.verified ? t('act.verified') : t('act.estimated'),
+      b.confidence || '',
+      b.old_score != null ? `old ${Math.round(b.old_score)}` : '',
+    ].filter(Boolean).join(' · ');
+    line.append(document.createTextNode(facts));
+    left.append(h, line);
     const actions = document.createElement('div'); actions.className = 'actions';
-    if (inst) {
-      const rm = document.createElement('button'); rm.className = 'ghost'; rm.textContent = t('remove');
-      rm.onclick = async () => { if (!await ask(t('removeAsk'))) return; try { state = await invoke('uninstall_release', { tag: r.tag }); renderChecks(); renderReleases(); } catch (e) { toast(errText(e), 'err'); } };
-      const pl = document.createElement('button'); pl.className = 'ghost'; pl.textContent = t('play.button');
-      pl.onclick = () => { $('#play-version').value = r.tag; saveConfig({ selected: r.tag }); show('play'); };
-      actions.append(rm, pl);
-    } else {
-      const ins = document.createElement('button'); ins.className = 'ghost'; ins.disabled = !r.installable || busy.has(r.tag);
-      ins.textContent = r.installable ? t('install') : t('noZip');
-      ins.onclick = () => install(r.tag, card);
-      actions.append(ins);
+    if (b.bogdy && bogdyTag) {
+      if (state.installed.includes(bogdyTag)) {
+        const rm = document.createElement('button'); rm.className = 'ghost'; rm.textContent = t('remove');
+        rm.onclick = async () => { if (!await ask(t('removeAsk'))) return; try { state = await invoke('uninstall_release', { tag: bogdyTag }); renderChecks(); renderReleases(); } catch (e) { toast(errText(e), 'err'); } };
+        const pl = document.createElement('button'); pl.className = 'ghost'; pl.textContent = t('play.button');
+        pl.onclick = () => { $('#play-version').value = bogdyTag; saveConfig({ selected: bogdyTag }); show('play'); };
+        actions.append(rm, pl);
+      } else {
+        const rel = releases.find((r) => r.tag === bogdyTag);
+        const ins = document.createElement('button'); ins.className = 'ghost'; ins.disabled = !(rel?.installable) || busy.has(bogdyTag);
+        ins.textContent = rel?.installable ? t('install') : t('noZip');
+        ins.onclick = () => install(bogdyTag);
+        actions.append(ins);
+      }
     }
-    const bar = document.createElement('div'); bar.className = 'bar'; bar.id = `bar-${r.tag.replaceAll('.', '_')}`; bar.hidden = !busy.has(r.tag); bar.append(document.createElement('div'));
-    const det = document.createElement('details'); const sum = document.createElement('summary'); sum.textContent = t('notes');
-    const pre = document.createElement('pre'); pre.textContent = r.notes; det.append(sum, pre);
-    card.append(left, actions, bar, det);
+    if (b.releases_url) actions.append(extBtn(t('act.releases'), 'ext:' + b.releases_url));
+    if (b.repo_url) actions.append(extBtn(t('act.source'), 'ext:' + b.repo_url));
+    actions.append(extBtn(t('act.activity'), 'act:' + b.id));
+    const bar = document.createElement('div'); bar.className = 'bar';
+    if (b.bogdy && bogdyTag) { bar.id = `bar-${bogdyTag.replaceAll('.', '_')}`; bar.hidden = !busy.has(bogdyTag); } else bar.hidden = true;
+    bar.append(document.createElement('div'));
+    card.append(left, actions, bar);
+    if (b.summary) {
+      const det = document.createElement('details'); const sum = document.createElement('summary'); sum.textContent = t('notes');
+      const pre = document.createElement('pre'); pre.textContent = b.summary; det.append(sum, pre);
+      card.append(det);
+    }
     list.append(card);
   }
 }
 
 async function loadReleases() {
   try { releases = await invoke('list_releases'); renderReleases(); showNewVersion(); }
+  catch (e) { toast(t('netErr') + e, 'err'); }
+}
+
+async function loadActivity() {
+  try { activity = await invoke('activity_scan'); renderReleases(); }
   catch (e) { toast(t('netErr') + e, 'err'); }
 }
 
@@ -489,7 +526,7 @@ function wire() {
   $$('[data-link]').forEach((b) => { b.onclick = () => invoke('open_link', { which: b.dataset.link }); });
   // Fork: no Discord/GitHub buttons, no mobile tab and no language toggle any more.
   $$('.tab').forEach((b) => { b.onclick = () => { filter = b.dataset.filter; $$('.tab').forEach((x) => x.classList.toggle('active', x === b)); renderReleases(); }; });
-  $('#btn-refresh').onclick = loadReleases;
+  $('#btn-refresh').onclick = () => { loadActivity(); loadReleases(); };
   $('#play-picture').onchange = async (e) => {
     if (!state?.self_contained) return saveSettings({ VICTORY_MENU_PICTURE: e.target.value });
     try { state = await invoke('set_own_picture', { picture: e.target.value }); renderSettings(); renderChecks(); }

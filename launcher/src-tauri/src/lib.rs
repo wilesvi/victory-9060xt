@@ -11,6 +11,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter};
 
+mod activity;
 mod advice;
 mod memory;
 mod mobile;
@@ -2218,6 +2219,14 @@ async fn analyse_pc() -> Result<Analysis, String> {
     Ok(Analysis { recommendation: advice::recommend(&pc), checks: advice::system_check(&pc, tables_ok), pc })
 }
 
+/// The Build Library's scan: every build actiVIty tracks, projected onto this
+/// PC with their estimator (see [`activity`]), best for this rig first.
+#[tauri::command]
+async fn activity_scan() -> Result<activity::ActivityScan, String> {
+    let pc = tauri::async_runtime::spawn_blocking(pcinfo::read).await.map_err(|e| e.to_string())?;
+    activity::scan(&pc).await
+}
+
 /// Applies the recommended preset for this PC: only F1 menu keys, only those the chosen
 /// version takes ([`advice::preset_for`]), and the texture room. Ray tracing stays as it is.
 #[tauri::command]
@@ -3106,6 +3115,10 @@ fn open_link(app: AppHandle, which: String) -> Result<(), String> {
         "nvidia-dlss-license" => nvidia::DLSS_LICENSE_URL.into(),
         // A mod of the community list: its own GitHub page (the name checked as owner/repo).
         w if w.strip_prefix("repo:").is_some_and(webmods::safe_repo) => format!("https://github.com/{}", &w[5..]),
+        // A build of the actiVIty tracker: its page there (the id checked as a slug)...
+        w if w.strip_prefix("act:").is_some_and(activity::valid_slug) => format!("https://activity.wtf/builds/{}", &w[4..]),
+        // ...or a public https link from its data for that build (releases/source).
+        w if w.strip_prefix("ext:").is_some_and(activity::safe_https_url) => w[4..].to_string(),
         _ => return Err("unknown link".into()),
     };
     app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
@@ -3439,6 +3452,7 @@ pub fn run() {
             save_profile,
             delete_profile,
             analyse_pc,
+            activity_scan,
             history,
             compare_versions,
             perf_report,
