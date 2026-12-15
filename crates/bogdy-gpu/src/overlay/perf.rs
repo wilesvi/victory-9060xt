@@ -739,7 +739,7 @@ mod sampler {
                     Part::Text { text: format!("{rate:.0}"), size: 60.0, weight: Weight::Display, colour: neon::IVORY, spacing: 0.0 },
                     Part::Text { text: "FPS".into(), size: 18.0, weight: Weight::Bold, colour: neon::GOLD, spacing: 2.0 },
                 ]);
-                s.text(WIDTH - PAD - 4.0, y + 24.0, format!("{ms:.1} ms"), 22.0, Weight::Semibold, neon::CYAN, Align::Right);
+                s.text(WIDTH - PAD - 4.0, y + 24.0, format!("{ms:.1} ms"), 22.0, Weight::Semibold, neon::PINK, Align::Right);
             }
             None => s.text(PAD + 4.0, y + 38.0, "-  FPS", 40.0, Weight::Display, neon::DIM, Align::Left),
         }
@@ -782,7 +782,7 @@ mod sampler {
         let start = WIDTH - PAD - step * r.bars.len() as f32;
         for (i, &(tall, hitch)) in r.bars.iter().enumerate() {
             let h = (tall * 62.0).max(1.0);
-            let paint = if hitch { Paint::Solid(neon::PINK) } else { Paint::Vertical(neon::CYAN, neon::VIOLET) };
+            let paint = if hitch { Paint::Solid(neon::PINK) } else { Paint::Vertical(neon::PINK, neon::GOLD) };
             s.rect(area(start + i as f32 * step, base - h, (step * 0.7).max(1.0), h), 0.0, paint);
         }
         y += 86.0;
@@ -807,7 +807,7 @@ mod sampler {
             card(&mut s, y, 10.0 + 32.0 * meters.len() as f32);
             let mut at = y + 17.0;
             for (label, value, share, hot) in meters {
-                let (from, to) = if hot { (neon::AMBER, neon::RED) } else { (neon::VIOLET, neon::CYAN) };
+                let (from, to) = if hot { (neon::AMBER, neon::RED) } else { (neon::DEEP, neon::PINK) };
                 meter(&mut s, at, label, value, share, from, to);
                 at += 32.0;
             }
@@ -873,9 +873,10 @@ mod sampler {
         let all = area(0.0, 0.0, s.width, s.height);
         s.rect(all, 0.0, Paint::Vertical(neon::GROUND_TOP, neon::GROUND));
         s.border(all, 0.0, neon::LINE, 1.0);
-        s.glow(area(0.0, -6.0, s.width, 8.0), 4.0, 16.0, neon::PINK, 0.35);
-        s.rect(area(0.0, 0.0, s.width / 2.0, 3.0), 0.0, Paint::Horizontal(neon::GOLD, neon::PINK));
-        s.rect(area(s.width / 2.0, 0.0, s.width / 2.0, 3.0), 0.0, Paint::Horizontal(neon::PINK, neon::CYAN));
+        // The launcher's flat foil (sky -> blue -> deep), with no glow halo:
+        // the Control Deck theme is matte instrument-panel surfaces.
+        s.rect(area(0.0, 0.0, s.width / 2.0, 3.0), 0.0, Paint::Horizontal(neon::PINK, neon::GOLD));
+        s.rect(area(s.width / 2.0, 0.0, s.width / 2.0, 3.0), 0.0, Paint::Horizontal(neon::GOLD, neon::DEEP));
         s.items.extend(body.items);
         s
     }

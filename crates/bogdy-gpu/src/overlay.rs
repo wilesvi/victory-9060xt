@@ -302,10 +302,11 @@ impl Look {
     }
 }
 
-/// Theme palette for all in-game overlays (F9 performance HUD, F10 settings
-/// menu, and pipeline compilation banner). Mirrors the BOGDY launcher's CSS
-/// design tokens (the launcher theme), defaulting to **Ember** (dark
-/// volcanic charcoal & orange) and overridable via `BOGDY_OVERLAY_THEME`.
+/// Theme palette for the grid in-game overlays (the pipeline compilation
+/// banner; the F9/F10 scene panels use [`theme::neon`] directly). Mirrors
+/// the 9060 XT Control Deck's CSS design tokens, defaulting to **BOGDY**
+/// (matte navy & calm blue, the launcher theme) and overridable via
+/// `BOGDY_OVERLAY_THEME`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct OverlayPalette {
     bg: [u8; 3],
@@ -339,10 +340,11 @@ fn parse_hex_rgb(value: &str) -> Option<[u8; 3]> {
 }
 
 impl OverlayPalette {
-    /// VIctory Bogdy's own (the default): the deep-black/electric-blue
-    /// ground (#05070B to #0B0F17), cool ivory text, electric-blue accent
-    /// ([`theme::neon`]). This preset paints the grid panels (the pipeline
-    /// progress card); the scene panels use the neon tokens directly.
+    /// The 9060 XT Control Deck's own (the default): the matte-navy ground
+    /// (#04070D to #070D18), cool ivory text, calm-blue accent
+    /// ([`theme::neon`], the launcher's `:root` tokens). This preset paints
+    /// the grid panels (the pipeline progress card); the scene panels use
+    /// the neon tokens directly.
     const BOGDY: Self = Self {
         bg: theme::neon::GROUND,
         bg_elevated: theme::neon::GROUND_TOP,

@@ -155,30 +155,39 @@ mod tests {
     }
 }
 
-/// V2.3 "dark luxury neon", reskinned deep-black/electric-blue: the F10
-/// menu's and the F9 panel's own tokens (the grid panels keep the colours
-/// above). Token names are kept; GOLD/PINK/VIOLET now hold the blue accents
-/// (#007BFF primary, #38BDF8 secondary). MINT/AMBER/RED stay as the status
-/// colours (frame generation, warnings, over-budget/hot).
+/// The 9060 XT Control Deck's own tokens (`launcher/ui/styles.css` `:root`):
+/// matte navy grounds, calm blue/sky accents, flat surfaces with no glow
+/// halos. These are the F10 menu's and the F9 panel's colours, so the
+/// in-game panels match the launcher exactly (the grid panels keep the
+/// colours above unless the preset is BOGDY, which reads these tokens).
+/// Token names are kept from the V2.3 neon theme; GOLD/PINK/VIOLET hold
+/// the blue accents (#007BFF primary, #38BDF8 secondary), DEEP is the
+/// launcher's `--deep` foil end (#0A5FD0), and CYAN is a pale-sky tint
+/// kept for secondary text/chart series the launcher has no token for.
+/// MINT/AMBER/RED are the launcher's `--ok`/`--warn`/`--bad` status colours.
 pub mod neon {
     use super::Rgb;
 
-    pub const GROUND: Rgb = [5, 7, 11]; // #05070B
-    pub const GROUND_TOP: Rgb = [11, 15, 23]; // #0B0F17
-    pub const SIDE: Rgb = [5, 7, 11]; // #05070B
-    pub const CARD: Rgb = [11, 15, 23]; // #0B0F17
-    pub const CARD_LIFT: Rgb = [13, 19, 31];
-    pub const LINE: Rgb = [35, 52, 80];
-    pub const IVORY: Rgb = [236, 244, 255];
-    pub const TEXT: Rgb = [186, 205, 226];
-    pub const DIM: Rgb = [125, 145, 170];
-    pub const GOLD: Rgb = [0, 123, 255]; // #007BFF
-    pub const PINK: Rgb = [56, 189, 248]; // #38BDF8
-    pub const CYAN: Rgb = [125, 211, 252];
+    pub const GROUND: Rgb = [4, 7, 13]; // #04070D (--bg)
+    pub const GROUND_TOP: Rgb = [7, 13, 24]; // #070D18 (--bg-top)
+    pub const SIDE: Rgb = [6, 11, 20]; // #060B14 (--side)
+    pub const CARD: Rgb = [10, 17, 32]; // #0A1120 (--panel)
+    // Between --panel and --panel-2 (#0E1828): at --panel-2 the blue accent
+    // text falls just under AA contrast (4.47:1), so the lift stays a shade
+    // darker; every other token is the launcher's exact value.
+    pub const CARD_LIFT: Rgb = [13, 19, 31]; // #0D131F
+    pub const LINE: Rgb = [29, 47, 77]; // #1D2F4D (--hairline)
+    pub const IVORY: Rgb = [234, 242, 255]; // #EAF2FF (--ivory)
+    pub const TEXT: Rgb = [185, 201, 226]; // #B9C9E2 (--text)
+    pub const DIM: Rgb = [127, 150, 184]; // #7F96B8 (--muted)
+    pub const GOLD: Rgb = [0, 123, 255]; // #007BFF (--blue, the launcher's --gold)
+    pub const PINK: Rgb = [56, 189, 248]; // #38BDF8 (--sky, the launcher's --gold-light)
+    pub const CYAN: Rgb = [125, 211, 252]; // #7DD3FC (pale-sky tint)
     pub const VIOLET: Rgb = [0, 123, 255]; // #007BFF
-    pub const MINT: Rgb = [110, 231, 168];
-    pub const AMBER: Rgb = [255, 179, 71];
-    pub const RED: Rgb = [255, 108, 108];
+    pub const DEEP: Rgb = [10, 95, 208]; // #0A5FD0 (--deep)
+    pub const MINT: Rgb = [52, 227, 176]; // #34E3B0 (--ok)
+    pub const AMBER: Rgb = [255, 179, 92]; // #FFB35C (--warn)
+    pub const RED: Rgb = [255, 107, 107]; // #FF6B6B (--bad)
 }
 
 #[cfg(test)]
