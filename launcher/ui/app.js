@@ -18,11 +18,11 @@ const STRINGS = {
     's.rt': 'Ray tracing', 'play.fg': 'Frame generation (FSR 2X)', 'fg.fsr': 'AMD FSR 2X', 'fg.xess': 'XeSS', 'fg.off': 'Off', 'settings.rtnote': 'Better light, shadows and reflections; costs about 5 FPS. The first time it prepares its shaders.',
     'settings.rtwins': 'Ray tracing is on: the test mode is not used.', 'settings.rtmissing': 'The chosen version has no ray tracing switch the launcher could turn on.',
     rtPreparing: 'Ray tracing: its shaders are prepared first (this can take a few minutes), then the game starts.',
-    'versions.title': 'Build Library', 'versions.all': 'All builds', 'versions.pc': 'For your PC',
+    'versions.title': 'Build Library', 'versions.recommended': 'Recommended', 'versions.activity': 'activity.wtf', 'versions.portwatch': 'PortWatch',
     'versions.installed': 'Installed', 'versions.refresh': 'Refresh', loading: 'Loading…',
     'versions.scan': 'Ranked for your PC with the actiVIty estimator (live from activity.wtf), plus PortWatch Lab builds (portwatch-vi.xyz)',
     'act.score': 'score', 'act.onRig': 'FPS est. on your rig', 'act.noEst': 'No estimate yet',
-    'pw.title': 'Also on PortWatch VI (community Lab)', 'pw.lab': 'PortWatch Lab score', 'pw.testers': 'Lab testers',
+    'pw.title': 'Also on PortWatch VI (community Lab)', 'pw.heading': 'PortWatch VI (community Lab)', 'pw.lab': 'PortWatch Lab score', 'pw.testers': 'Lab testers',
     'pw.amd': 'AMD testers', 'pw.win': 'Windows testers', 'pw.range': 'Lab range (4070 reference PC)', 'pw.reached': 'Reached',
     'pw.tracker': 'Tracker only (not Lab-tested)', 'pw.unavailable': 'PortWatch unavailable',
     'act.verified': 'Verified', 'act.estimated': 'Estimated', 'act.source': 'Source',
@@ -126,7 +126,7 @@ const errText = (e) => String(e); // Fork: English-only.
 let state = null;
 let releases = [];
 let activity = null;
-let filter = 'pc';
+let filter = 'recommended';
 const busy = new Set();
 
 function applyLang() {
@@ -404,18 +404,21 @@ function renderReleases() {
   const list = $('#release-list'); if (!list) return; list.replaceChildren();
   const meta = $('#activity-meta');
   if (!activity) { const d = document.createElement('div'); d.className = 'muted'; d.textContent = t('loading'); list.append(d); return; }
-  // PortWatch builds join the Library below the actiVIty ranking (their Lab
-  // numbers are their testers' own PCs, never projected onto this rig).
+  // Tabs: Recommended blends the compatible builds from both sources (actiVIty
+  // ranked first, PortWatch below); activity.wtf and PortWatch each show only
+  // their own list. PortWatch Lab numbers are their testers' own PCs, never
+  // projected onto this rig.
   const pwAll = activity.portwatch || [];
   if (meta) meta.textContent = `${t('versions.scan')} — ${activity.gpu_name} · ${activity.cpu_name} · ${activity.ram_gb} GB`
     + (pwAll.length ? ` · PortWatch: ${pwAll.length}` : activity.portwatch_error ? ` · ${t('pw.unavailable')}` : '');
   // The Bogdy build is listed like the other actiVIty builds: external links
   // only. Our own builds install through the own-release flow, never from here.
   const bogdyTag = latestRelease()?.tag;
-  const shown = activity.builds.filter((b) => filter === 'all'
-    || (filter === 'pc' && b.compatible)
+  const shown = activity.builds.filter((b) => filter === 'activity'
+    || (filter === 'recommended' && b.compatible)
     || (filter === 'installed' && b.bogdy && bogdyTag && state?.installed.includes(bogdyTag)));
-  const shownPw = filter === 'installed' ? [] : pwAll.filter((b) => filter === 'all' || b.compatible);
+  const shownPw = filter === 'portwatch' ? pwAll
+    : filter === 'recommended' ? pwAll.filter((b) => b.compatible) : [];
   if (!shown.length && !shownPw.length) { const d = document.createElement('div'); d.className = 'muted'; d.textContent = t('none'); list.append(d); return; }
   const extBtn = (label, which) => {
     const btn = document.createElement('button'); btn.className = 'ghost'; btn.textContent = label + ' ↗';
@@ -458,7 +461,7 @@ function renderReleases() {
   if (shownPw.length) {
     const head = document.createElement('div'); head.className = 'muted small';
     head.style.marginTop = '18px'; head.style.fontWeight = '700';
-    head.textContent = `${t('pw.title')}${activity.portwatch_updated ? ' · ' + String(activity.portwatch_updated).slice(0, 10) : ''}`;
+    head.textContent = `${filter === 'portwatch' ? t('pw.heading') : t('pw.title')}${activity.portwatch_updated ? ' · ' + String(activity.portwatch_updated).slice(0, 10) : ''}`;
     list.append(head);
     for (const b of shownPw) {
       const card = document.createElement('div'); card.className = 'panel release';
