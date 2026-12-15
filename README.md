@@ -9,12 +9,4 @@
 > - the **VIctory 9060 XT Control Deck** launcher (`launcher/`), plus the
 >   electric-blue VI rebrand (game window/taskbar icon and headers).
 >
-> The core project's own README (Bogdy's, Spanish) follows below.
-
-# VIctory Bogdy
-
-Capa de compatibilidad para ejecutar el titulo en Windows x64 con tarjetas AMD (camino principal) y NVIDIA (camino propio, separado).
-Se usa con el launcher de VIctory Bogdy (`victory-amd.exe`, `scripts\PLAY_AMD.ps1`, `scripts\PREPARE_AMD.ps1`).
-
-- Compilar: `scripts\BUILD_AMD.ps1` (perfil `amd`, LTO fat).
-- Licencia: GPL-3.0 (`LICENSE`). Avisos de terceros: `NOTICE.md`.
+Upstream project: [ByBogdy/victory-bogdy](https://github.com/ByBogdy/victory-bogdy) (GPL-3.0 — see `LICENSE` and `NOTICE.md`).
