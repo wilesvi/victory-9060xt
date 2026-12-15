@@ -194,7 +194,9 @@ function renderChecks() {
     box.append(c);
   }
   const sel = $('#play-version'); const keep = state.config.selected; sel.replaceChildren();
-  const tags = [...state.installed].reverse();
+  // Newest first by the version the player sees (so v2.3.0, shown as V1, sorts
+  // below V1.2/V1.1 instead of floating to the top on its raw tag number).
+  const tags = [...state.installed].reverse().sort((a, b) => compareVersionRanks(versionRank(b), versionRank(a)));
   if (!tags.length) { const o = new Option(t('noVersion'), ''); sel.append(o); }
   for (const tag of tags) sel.append(new Option(versionLabel(tag), tag));
   if (tags.includes(keep)) sel.value = keep;
@@ -313,6 +315,32 @@ function versionLabel(tag) {
   const own = /^v1(?:\.(\d+))?(?:\.\d+)?$/.exec(tag || '');
   if (own) return own[1] ? `V1.${own[1]}` : 'V1';
   return tag === 'v2.2.0' || tag === 'v2.2.0-carreteras' ? 'v2.20' : tag;
+}
+
+// The displayed version as a numeric rank, for newest-first ordering.
+function versionRank(tag) {
+  const shown = versionLabel(tag);
+  const text = shown.startsWith('V') ? `v${shown.slice(1)}` : shown;
+  const dash = text.indexOf('-');
+  const core = dash >= 0 ? text.slice(0, dash) : text;
+  const pre = dash >= 0 ? text.slice(dash + 1) : '';
+  const nums = core.replace(/^v/i, '').split('.').map((p) => Number.parseInt(p, 10) || 0);
+  while (nums.length < 3) nums.push(0);
+  return { core: nums, release: !pre, pre: (pre.match(/\d+/g) || []).map(Number) };
+}
+
+function compareVersionRanks(a, b) {
+  for (let i = 0; i < 3; i++) {
+    const d = a.core[i] - b.core[i];
+    if (d) return d;
+  }
+  if (a.release !== b.release) return a.release ? 1 : -1;
+  const n = Math.max(a.pre.length, b.pre.length);
+  for (let i = 0; i < n; i++) {
+    const d = (a.pre[i] || 0) - (b.pre[i] || 0);
+    if (d) return d;
+  }
+  return 0;
 }
 
 // VIctory 9060 XT: updates are offered from our own releases only (checkOwnUpdate
