@@ -3339,81 +3339,10 @@ async fn latest_news(lang: String) -> Result<String, String> {
     }
 }
 
-/// A newer launcher on the releases page (tags `launcher-vX.Y.Z`), if any.
-#[tauri::command]
-async fn launcher_update() -> Result<Option<String>, String> {
-    Ok(newest_launcher(&fetch_releases().await?).map(|(v, _)| v))
-}
-
-/// The newest launcher release above this one that has its verifiable file: version and file.
-fn newest_launcher(list: &[GhRelease]) -> Option<(String, &GhAsset)> {
-    let mine = selfupdate::version_of(&format!("launcher-v{LAUNCHER_VERSION}"));
-    let (version, r) = list
-        .iter()
-        .filter(|r| !r.draft)
-        .filter_map(|r| selfupdate::version_of(&r.tag_name).map(|v| (v, r)))
-        .max_by_key(|(v, _)| *v)?;
-    if Some(version) <= mine {
-        return None;
-    }
-    let asset = r.assets.iter().find(|a| a.name == selfupdate::ASSET && a.digest.as_deref().and_then(selfupdate::sha_of).is_some())?;
-    Some((r.tag_name.trim_start_matches("launcher-v").to_string(), asset))
-}
-
-/// Replaces this launcher with the newest one and starts it: see [`selfupdate`]. Never while the
-/// game runs (its summary would be lost) or prepares.
-#[tauri::command]
-async fn update_launcher(app: AppHandle) -> Result<(), String> {
-    use futures_util::StreamExt;
-    use tokio::io::AsyncWriteExt;
-    if tauri::async_runtime::spawn_blocking(prepare::game_running).await.map_err(|e| e.to_string())? {
-        return Err("close the game first".into());
-    }
-    let releases = fetch_releases().await?;
-    let (version, asset) = newest_launcher(&releases).ok_or("no newer launcher")?;
-    if !selfupdate::from_our_releases(&asset.browser_download_url, GITHUB) || asset.size > selfupdate::MOST {
-        return Err("unexpected download".into());
-    }
-    let want = asset.digest.as_deref().and_then(selfupdate::sha_of).ok_or("no SHA-256")?;
-    let program = std::env::current_exe().map_err(|e| e.to_string())?;
-    let new = selfupdate::new_of(&program);
-    let resp = client()?.get(&asset.browser_download_url).send().await.map_err(|e| e.to_string())?;
-    if !resp.status().is_success() {
-        return Err(format!("download answered {}", resp.status()));
-    }
-    let mut file = tokio::fs::File::create(&new).await.map_err(|e| e.to_string())?;
-    let (mut hasher, mut done) = (Sha256::new(), 0u64);
-    let mut stream = resp.bytes_stream();
-    let got: Result<(), String> = async {
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| e.to_string())?;
-            done += chunk.len() as u64;
-            if done > selfupdate::MOST {
-                return Err("unexpected download".into());
-            }
-            hasher.update(&chunk);
-            file.write_all(&chunk).await.map_err(|e| e.to_string())?;
-            let _ = app.emit("launcher-progress", Progress { tag: version.clone(), stage: "download", done, total: asset.size });
-        }
-        file.sync_all().await.map_err(|e| e.to_string())
-    }
-    .await;
-    drop(file);
-    let checked = got.and_then(|()| {
-        if hex::encode(hasher.finalize()) == want {
-            Ok(())
-        } else {
-            Err("the download does not match GitHub's SHA-256: nothing was changed".to_string())
-        }
-    });
-    if let Err(e) = checked.and_then(|()| selfupdate::swap(&program, &new)) {
-        let _ = std::fs::remove_file(&new);
-        return Err(e);
-    }
-    std::process::Command::new(&program).spawn().map_err(|e| e.to_string())?;
-    app.exit(0);
-    Ok(())
-}
+// VIctory 9060 XT: unlinked from the upstream Bogdy releases for updates. There is
+// no launcher_update/update_launcher any more: nothing here fetches a Bogdy game or
+// launcher release to offer as an update over the installed V1 build. (The Bogdy
+// build's own card in the Build Library still installs through list_releases.)
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -3451,8 +3380,6 @@ pub fn run() {
             open_folder,
             experiments,
             latest_news,
-            launcher_update,
-            update_launcher,
             detect_tables,
             apply_profile,
             save_profile,

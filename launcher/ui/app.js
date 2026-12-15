@@ -312,23 +312,8 @@ function versionLabel(tag) {
   return tag === 'v2.2.0' || tag === 'v2.2.0-carreteras' ? 'v2.20' : tag;
 }
 
-function newerCore(installed, candidate) {
-  const core = tag => /^v?(\d+)\.(\d+)\.(\d+)/.exec(tag || '')?.slice(1).map(Number);
-  const a = core(installed), b = core(candidate);
-  if (!a || !b) return false;
-  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] > b[i];
-  return false;
-}
-function showNewVersion() {
-  const box = $('#new-version'); if (!box || !state || !releases.length) return;
-  // The newest release, never a beta (betas are offered on their own tab).
-  const newest = latestRelease();
-  if (!newest || !newest.installable || state.installed.some(tag => newerCore(tag, newest.tag)) || state.installed.includes(newest.tag)) { box.hidden = true; return; }
-  box.hidden = false; box.replaceChildren(document.createTextNode(`${t('newVersion')}${newest.name} `));
-  const b = document.createElement('button'); b.className = 'ghost'; b.textContent = t('installNew');
-  b.onclick = () => { show('versions'); install(newest.tag); }; box.append(b);
-}
-
+// VIctory 9060 XT: unlinked from the upstream Bogdy releases - no banner ever
+// offers another player's build as an "update" over the installed V1.
 // The values the chosen version takes for a key (its PLAY_AMD.ps1 table; the launcher's own without one).
 const allowedOf = (key) => (state && state.allowed && state.allowed[key]) || [];
 // A switch's "off": the first of its values (`0|`: "0", else unset) the version takes.
@@ -435,7 +420,7 @@ function renderReleases() {
 }
 
 async function loadReleases() {
-  try { releases = await invoke('list_releases'); renderReleases(); showNewVersion(); }
+  try { releases = await invoke('list_releases'); renderReleases(); }
   catch (e) { toast(t('netErr') + e, 'err'); }
 }
 
@@ -473,13 +458,8 @@ async function install(tag) {
     toast(`${versionLabel(tag)} ✓`, 'ok');
   }
   catch (e) { toast(errText(e), 'err'); }
-  finally { busy.delete(tag); renderReleases(); renderChecks(); showNewVersion(); loadExperiments(); }
+  finally { busy.delete(tag); renderReleases(); renderChecks(); loadExperiments(); }
 }
-
-T.event.listen('launcher-progress', ({ payload }) => {
-  const b = $('#launcher-update button'); if (!b || !payload.total) return;
-  b.textContent = `${t('updating')} ${Math.min(100, (payload.done / payload.total) * 100).toFixed(0)} %`;
-});
 
 T.event.listen('install-progress', ({ payload }) => {
   const bar = document.getElementById(`bar-${payload.tag.replaceAll('.', '_')}`); if (!bar) return;
@@ -500,23 +480,8 @@ async function loadNews() {
   } catch (e) { box.textContent = t('netErr') + e; }
 }
 
-async function checkUpdate() {
-  try {
-    const v = await invoke('launcher_update');
-    if (!v) return;
-    const el = $('#launcher-update'); el.hidden = false; el.replaceChildren(document.createTextNode(t('updateAvail') + v + ' '));
-    const now = document.createElement('button'); now.className = 'ghost'; now.textContent = t('updateNow');
-    now.onclick = async () => {
-      if (preparing) { toast(t('prep.start'), 'err'); return; }
-      now.disabled = true; now.textContent = t('updating');
-      try { await invoke('update_launcher'); }
-      catch (e) { toast(errText(e), 'err'); now.disabled = false; now.textContent = t('updateNow'); }
-    };
-    const b = document.createElement('button'); b.className = 'ghost'; b.textContent = t('openReleases');
-    b.onclick = () => invoke('open_link', { which: 'releases' }); el.append(now, document.createTextNode(' '), b);
-  } catch { /* offline: nothing to say */ }
-}
-
+// VIctory 9060 XT: the launcher never self-updates from the upstream Bogdy
+// releases; a new Control Deck ships only with this package's own release.
 function wire() {
   const win = T.window.getCurrentWindow();
   $('#btn-min').onclick = () => win.minimize();
@@ -1032,7 +997,6 @@ async function findTables(loud) {
   if (state.tables_needed && !state.tables_ok) await findTables(false);
   applyLang(); renderSettings();
   if (gave) toast(t('defaults.given'), 'ok');
-  checkUpdate();
   loadExperiments();
   loadReleases();
   loadCache();
