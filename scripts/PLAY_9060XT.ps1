@@ -23,6 +23,14 @@
 #                                    generation off, Anti-Lag 2 is no longer paused, so its cap bites.
 #   BOGDY_VSYNC=0                    present at once (tearing allowed); =1 would cap at the display
 #                                    refresh and hide the real uncapped frame rate.
+#   BOGDY_RT=hardware                host ray tracing stays on: a full host-off hung an RX 9060 XT
+#   BOGDY_RT_PRESET=off              (ENV_AMD's V2.3 guard), so the structures are still built; but the
+#                                    preset is the title's lowest - every ray-traced shadow field and
+#                                    BVH quality at their lowest instead of the title's full preset.
+#                                    Heavy city scenes are GPU-bound (prep ~3 ms of a 39.7 ms frame at
+#                                    8,220 draws, 2026-12-15) and RT work is part of that saturation.
+#                                    'lite' (sun shadows medium, rest low) is the step back up if the
+#                                    lowest looks too flat.
 # All BOGDY_* pins are switches the engine reads, so ENV_AMD.ps1 keeps them (issue #170).
 #
 # Pipeline cache: FRAME_GENERATION, FRAME_RATE, DSTORAGE_WORKERS and VRAM_TARGET_PCT are part of
@@ -69,13 +77,15 @@ $pins = [ordered]@{
     BOGDY_FRAME_RATE             = '240'
     VICTORY_ANTILAG2_MAX_FPS     = 'off'
     BOGDY_VSYNC                  = '0'
+    BOGDY_RT                     = 'hardware'
+    BOGDY_RT_PRESET              = 'off'
 }
 foreach ($name in $pins.Keys) {
     $before = [Environment]::GetEnvironmentVariable($name)
     Set-Item "env:$name" $pins[$name]
     if ($before -and $before -ne $pins[$name]) { Write-Host "9060XT: $name pinned to $($pins[$name]) (was $before)" }
 }
-Write-Host "9060XT profile: RX 9060 XT / 7600X / 32 GB - workers=12 prefetch=6144MB kept-mips=2048MB vram-target=88% frame-generation=off frame-rate=240 antilag2-max-fps=off vsync=0"
+Write-Host "9060XT profile: RX 9060 XT / 7600X / 32 GB - workers=12 prefetch=6144MB kept-mips=2048MB vram-target=88% frame-generation=off frame-rate=240 antilag2-max-fps=off vsync=0 rt=hardware+preset-off(lowest)"
 
 # --- Find the release folder (victory-amd.exe + scripts\PLAY_AMD.ps1 beside it) ----------------
 function Test-ReleaseFolder([string]$Folder) {

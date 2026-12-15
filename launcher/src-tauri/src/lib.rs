@@ -2846,7 +2846,10 @@ fn engine_env(config: &Config, tag: &str, dir: &Path, script_text: &str, own: bo
     // Fork: the 9060 XT profile pins (scripts/PLAY_9060XT.ps1), by the engine's own
     // variables so ENV_AMD.ps1 keeps them at PLAY and PREPARE alike. Kept mips and the
     // VRAM target ride along here too: the memory plan above already sends them where
-    // the script hands them on, these make the values unconditional.
+    // the script hands them on, these make the values unconditional. Ray tracing rides
+    // along the same way: hardware host (a full host-off hung an RX 9060 XT, ENV_AMD's
+    // V2.3 guard) at the title's lowest preset, instead of the full preset the title
+    // defaults to - heavy city scenes are GPU-bound and RT work is part of it.
     for (k, v) in [
         ("BOGDY_FRAME_RATE", "240"),
         ("BOGDY_VSYNC", "0"),
@@ -2855,6 +2858,8 @@ fn engine_env(config: &Config, tag: &str, dir: &Path, script_text: &str, own: bo
         ("BOGDY_KEPT_MIPS_MB", "2048"),
         ("BOGDY_VRAM_TARGET_PCT", "88"),
         ("VICTORY_ANTILAG2_MAX_FPS", "off"),
+        ("BOGDY_RT", "hardware"),
+        ("BOGDY_RT_PRESET", "off"),
     ] {
         fixed.push((k.to_string(), v.to_string()));
     }
@@ -4281,6 +4286,8 @@ mod tests {
             assert!(has(&e, "BOGDY_KEPT_MIPS_MB", "2048"), "{e:?}");
             assert!(has(&e, "BOGDY_VRAM_TARGET_PCT", "88"), "{e:?}");
             assert!(has(&e, "VICTORY_ANTILAG2_MAX_FPS", "off"), "{e:?}");
+            assert!(has(&e, "BOGDY_RT", "hardware"), "{e:?}");
+            assert!(has(&e, "BOGDY_RT_PRESET", "off"), "{e:?}");
             assert!(e[0].1.contains("FRAME_GENERATION=off"), "{}", e[0].1);
             assert!(!e[0].1.contains("FRAME_GENERATOR="), "{}", e[0].1);
             assert!(!e[0].1.contains("=2x") && !e[0].1.contains("=4x"), "{}", e[0].1);
