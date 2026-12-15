@@ -20,8 +20,11 @@ const STRINGS = {
     rtPreparing: 'Ray tracing: its shaders are prepared first (this can take a few minutes), then the game starts.',
     'versions.title': 'Build Library', 'versions.all': 'All builds', 'versions.pc': 'For your PC',
     'versions.installed': 'Installed', 'versions.refresh': 'Refresh', loading: 'Loading…',
-    'versions.scan': 'Ranked for your PC with the actiVIty estimator (live from activity.wtf)',
+    'versions.scan': 'Ranked for your PC with the actiVIty estimator (live from activity.wtf), plus PortWatch Lab builds (portwatch-vi.xyz)',
     'act.score': 'score', 'act.onRig': 'FPS est. on your rig', 'act.noEst': 'No estimate yet',
+    'pw.title': 'Also on PortWatch VI (community Lab)', 'pw.lab': 'PortWatch Lab score', 'pw.testers': 'Lab testers',
+    'pw.amd': 'AMD testers', 'pw.win': 'Windows testers', 'pw.range': 'Lab range (4070 reference PC)', 'pw.reached': 'Reached',
+    'pw.tracker': 'Tracker only (not Lab-tested)', 'pw.unavailable': 'PortWatch unavailable',
     'act.verified': 'Verified', 'act.estimated': 'Estimated', 'act.source': 'Source',
     'act.releases': 'Releases', 'act.activity': 'actiVIty page',
     'settings.title': 'Tuning', 'settings.folders': 'Folders', 'settings.game': 'Game folder (holding game_scarlett_master.exe)',
@@ -401,14 +404,19 @@ function renderReleases() {
   const list = $('#release-list'); if (!list) return; list.replaceChildren();
   const meta = $('#activity-meta');
   if (!activity) { const d = document.createElement('div'); d.className = 'muted'; d.textContent = t('loading'); list.append(d); return; }
-  if (meta) meta.textContent = `${t('versions.scan')} — ${activity.gpu_name} · ${activity.cpu_name} · ${activity.ram_gb} GB`;
+  // PortWatch builds join the Library below the actiVIty ranking (their Lab
+  // numbers are their testers' own PCs, never projected onto this rig).
+  const pwAll = activity.portwatch || [];
+  if (meta) meta.textContent = `${t('versions.scan')} — ${activity.gpu_name} · ${activity.cpu_name} · ${activity.ram_gb} GB`
+    + (pwAll.length ? ` · PortWatch: ${pwAll.length}` : activity.portwatch_error ? ` · ${t('pw.unavailable')}` : '');
   // The Bogdy build is listed like the other actiVIty builds: external links
   // only. Our own builds install through the own-release flow, never from here.
   const bogdyTag = latestRelease()?.tag;
   const shown = activity.builds.filter((b) => filter === 'all'
     || (filter === 'pc' && b.compatible)
     || (filter === 'installed' && b.bogdy && bogdyTag && state?.installed.includes(bogdyTag)));
-  if (!shown.length) { const d = document.createElement('div'); d.className = 'muted'; d.textContent = t('none'); list.append(d); return; }
+  const shownPw = filter === 'installed' ? [] : pwAll.filter((b) => filter === 'all' || b.compatible);
+  if (!shown.length && !shownPw.length) { const d = document.createElement('div'); d.className = 'muted'; d.textContent = t('none'); list.append(d); return; }
   const extBtn = (label, which) => {
     const btn = document.createElement('button'); btn.className = 'ghost'; btn.textContent = label + ' ↗';
     btn.onclick = () => invoke('open_link', { which }).catch((e) => toast(errText(e), 'err'));
@@ -446,6 +454,42 @@ function renderReleases() {
       card.append(det);
     }
     list.append(card);
+  }
+  if (shownPw.length) {
+    const head = document.createElement('div'); head.className = 'muted small';
+    head.style.marginTop = '18px'; head.style.fontWeight = '700';
+    head.textContent = `${t('pw.title')}${activity.portwatch_updated ? ' · ' + String(activity.portwatch_updated).slice(0, 10) : ''}`;
+    list.append(head);
+    for (const b of shownPw) {
+      const card = document.createElement('div'); card.className = 'panel release';
+      const left = document.createElement('div');
+      const h = document.createElement('h4'); h.textContent = b.name;
+      const line = document.createElement('div'); line.className = 'meta';
+      if (b.lab_score != null) { const s = document.createElement('span'); s.className = 'badge rel'; s.textContent = `${Math.round(b.lab_score)}% ${t('pw.lab')}`; line.append(s, document.createTextNode(' ')); }
+      if (b.origin === 'tracker') { const s = document.createElement('span'); s.className = 'badge beta'; s.textContent = t('pw.tracker'); line.append(s, document.createTextNode(' ')); }
+      const facts = [
+        b.reached ? `${t('pw.reached')}: ${b.reached}` : '',
+        b.testers ? `${t('pw.testers')} ${b.testers}` : '',
+        b.amd_fps != null ? `${t('pw.amd')}: ~${Math.round(b.amd_fps)} FPS (${b.amd_reports})` : '',
+        b.windows_fps != null ? `${t('pw.win')}: ~${Math.round(b.windows_fps)} FPS (${b.windows_reports})` : '',
+        b.fps_low != null && b.fps_high != null ? `${t('pw.range')}: ${Math.round(b.fps_low)}–${Math.round(b.fps_high)} FPS` : '',
+        b.stars ? `★ ${b.stars}` : '',
+        b.vendors?.length ? b.vendors.map((v) => v.toUpperCase()).join(' + ') : '',
+        b.status || '',
+      ].filter(Boolean).join(' · ');
+      line.append(document.createTextNode(facts));
+      left.append(h, line);
+      const actions = document.createElement('div'); actions.className = 'actions';
+      if (b.releases_url) actions.append(extBtn(t('act.releases'), 'ext:' + b.releases_url));
+      if (b.repo_url) actions.append(extBtn(t('act.source'), 'ext:' + b.repo_url));
+      card.append(left, actions);
+      if (b.summary) {
+        const det = document.createElement('details'); const sum = document.createElement('summary'); sum.textContent = t('notes');
+        const pre = document.createElement('pre'); pre.textContent = b.summary; det.append(sum, pre);
+        card.append(det);
+      }
+      list.append(card);
+    }
   }
 }
 
