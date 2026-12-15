@@ -155,10 +155,10 @@ pub(super) fn when(when: When) -> String {
 /// default, which leaves the title's own values.
 pub(super) fn default_text() -> String {
     let mut out = String::from(
-        "; The compatibility layer's settings for this title: the title's graphics settings, which the
-; console build has no menu for, and the layer's own options.
+        "; VIctory 9060 XT settings: the game's graphics settings, which the
+; console build has no menu for, and this build's own options.
 ;
-; `default` leaves the title's own value (the layer's, for one of the layer's options): with every key at
+; `default` leaves the game's own value (this build's, for one of its own options): with every key at
 ; default this file changes nothing. The menu over the game (F10) shows the same options and writes
 ; each change here at once, keeping these comments. An environment variable that sets the same thing
 ; (each option's comment names it) wins over this file. Unknown keys and values not listed are

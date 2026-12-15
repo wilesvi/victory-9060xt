@@ -15752,7 +15752,7 @@ impl Meter {
             return;
         }
         let text = if counters {
-            format!(" | bogdy {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame")
+            format!(" | victory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame")
         } else {
             String::new()
         };

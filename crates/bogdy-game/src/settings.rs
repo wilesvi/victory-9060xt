@@ -920,7 +920,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (Streamline; RTX 40/50 or MFG-Unlocker), AMD FSR (2x on any card), or Intel XeSS (2x on NVIDIA/AMD, 2x-4x on Intel Arc; libxess_fg.dll + libxell.dll in xess\\ beside bogdy.exe; takes effect on restart).",
+        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (Streamline; RTX 40/50 or MFG-Unlocker), AMD FSR (2x on any card), or Intel XeSS (2x on NVIDIA/AMD, 2x-4x on Intel Arc; libxess_fg.dll + libxell.dll in xess\\ beside victory-amd.exe; takes effect on restart).",
         target: Target::FrameGenerator,
         choices: &[c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0)],
         when: When::Now,
@@ -1296,7 +1296,7 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Start("samplers are made with it once"),
         env: Some("BOGDY_ANISOTROPY"),
     },
-    readout("vram_target", "Card memory target", "Share of the card's budget the layer aims to stay under (launcher's texture room).", "BOGDY_VRAM_TARGET_PCT"),
+    readout("vram_target", "Card memory target", "Share of the card's budget this build aims to stay under (the launcher's texture room).", "BOGDY_VRAM_TARGET_PCT"),
     readout("kept_mips", "Kept texture levels", "MB of fine texture levels kept on the card (launcher's VRAM saving).", "BOGDY_KEPT_MIPS_MB"),
     readout("inflate_cache", "Inflate cache", "MB of decompressed data kept in RAM (launcher).", "BOGDY_INFLATE_CACHE_MB"),
     Setting {

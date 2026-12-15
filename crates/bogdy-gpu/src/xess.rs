@@ -184,7 +184,7 @@ fn library_path() -> Result<String, String> {
         .map(|folder| folder.join(LIBRARY))
         .find(|file| file.is_file())
         .map(|file| file.display().to_string())
-        .ok_or_else(|| format!("Could not find {LIBRARY} beside bogdy.exe or in its xess subfolder. Set BOGDY_XESS_PATH to the folder containing {LIBRARY}."))
+        .ok_or_else(|| format!("Could not find {LIBRARY} beside victory-amd.exe or in its xess subfolder. Set BOGDY_XESS_PATH to the folder containing {LIBRARY}."))
 }
 
 fn wide(s: &str) -> Vec<u16> {

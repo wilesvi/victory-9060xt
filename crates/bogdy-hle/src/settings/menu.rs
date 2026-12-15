@@ -819,7 +819,7 @@ fn change(s: &mut State, o: usize, to: Pick) {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
             super::ours(def.target, opt.written());
-            if w == When::Now { "at once, by the layer" } else { "at the title's frame reset, which the layer asks for" }
+            if w == When::Now { "at once, here" } else { "at the game's frame reset" }
                 .to_owned()
         }
         w @ (When::Now | When::Reset) => {
@@ -1127,7 +1127,7 @@ fn frame(s: &State, page: usize, total: usize) -> View {
     let waiting = (0..s.opts.len()).filter(|&o| s.opts[o].def.in_menu(gpu()) && pending(s, o)).count();
     let total_rows = total;
     View {
-        subtitle: format!("{}  \u{00B7}  Xbox Series {console}", tr("menu.brand.settings", "Engine settings")),
+        subtitle: format!("{}  \u{00B7}  Xbox Series {console}", tr("menu.brand.settings", "Settings")),
         chain,
         pending: (waiting > 0).then(|| format!("{}: {waiting}", tr("menu.restart_needed", "Restart to apply"))),
         categories: shown_pages(s)
@@ -1211,7 +1211,7 @@ fn controls_view(s: &State) -> View {
     };
     let status = s.menu.note.clone().unwrap_or_else(|| match mnk::bindings_path() {
         Some(p) => format!("File: {}", p.display()),
-        None => "Inactive: Mouse & Keyboard disabled (BOGDY_MNK=0, Enabled=0, or invalid bindings.ini).".to_owned(),
+        None => "Inactive: Mouse & Keyboard is off (switched off, or bindings.ini is missing or invalid).".to_owned(),
     });
     view.status = (status, neon::DIM);
     view

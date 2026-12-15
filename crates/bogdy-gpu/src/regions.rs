@@ -1079,7 +1079,7 @@ pub(crate) fn log_pool(textures: &[(usize, usize, u64)], all: &[(usize, usize, u
     let texture_host: u64 = textures.iter().map(|t| t.2).sum();
     let texture_title: u64 = textures.iter().map(|t| (t.1 - t.0) as u64).sum();
     let pages = match MAPPED_PAGES.get() {
-        None => "physical pages not known: bogdy_hle gave no way to ask".to_owned(),
+        None => "physical pages not known: the host gave no way to ask".to_owned(),
         Some(ask) => {
             // Asked with no lock of ours held: `bogdy_hle` calls into
             // this crate under its own lock.
