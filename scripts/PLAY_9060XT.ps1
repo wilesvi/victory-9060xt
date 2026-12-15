@@ -66,7 +66,17 @@
 #                                    recording, normal otherwise (default is always-boost).
 #   $env:BOGDY_DETILE_SCRATCH_MB='16'  GPU detile scratch arena 16 MiB instead of 8, so a
 #                                    4096x4096 BC7 mip detiles on the GPU (vodka #1310).
-# Both are runtime-only (bogdy-gpu manifest list): no re-PREPARE needed.
+#   $env:BOGDY_ADAPTIVE_MIP_LIMITS='1' after two slow frames, up to 4x texture requests
+#                                    per frame until the rate recovers (vodka #1296);
+#                                    back to native under RAM/VRAM pressure. Default off.
+#   $env:BOGDY_BARRIER_NARROW_OPT='1'  Dagorhir's texture SYNC_ALL narrowing: a shader-
+#                                    resource texture given COMMON/ALL barriers as
+#                                    SHADER_RESOURCE|COPY_SOURCE with ALL_SHADING|COPY.
+#                                    Default off here (Dagorhir ships it on); A/B it.
+# All four are runtime-only (bogdy-gpu manifest list): no re-PREPARE needed.
+# Always on, no lever: the decoded-result store is sharded (16 shards) and writes in
+# batches of up to 32 entries/16 MiB with one index write, and over-cap entries are
+# rejected before their CRC32 scan (vodka #2181/#2260). Same on-disk format.
 #
 # Pipeline cache: FRAME_GENERATION, FRAME_RATE, DSTORAGE_WORKERS and VRAM_TARGET_PCT are part of
 # the warm manifest's identity, so prepare under this same wrapper (-PrepareOnly) or the first

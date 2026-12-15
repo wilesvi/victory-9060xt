@@ -253,6 +253,19 @@ const UPLOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 const UPLOAD_LIMIT: usize = 8;
 const UPLOAD_IDLE_MS: u64 = 10_000;
 static PRESSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LOW_RAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn low_ram() -> bool {
+    LOW_RAM.load(Ordering::Relaxed)
+}
+
+// Stay lean until both commit and physical RAM recover (hysteresis), sampled
+// once a second in `second` below. Adapted from vodka's heaps policy
+// (JamesCicada's #1675), published here for adaptive mip limits.
+fn ram_pressure(previous: bool, headroom: Option<(u64, u64)>) -> bool {
+    let Some((commit, physical)) = headroom else { return previous };
+    commit.min(physical) < if previous { 3 << 30 } else { 2 << 30 }
+}
 
 fn needs_room(pool: &Pool) -> bool {
     pool.growth == Growth::Ready && !PRESSURE.load(Ordering::Relaxed)
@@ -288,6 +301,8 @@ fn trim_upload(empty: usize, since: Option<u64>, now: u64, pressure: bool) -> bo
 /// Trim one cold spare per tick, or all empty uploads under memory pressure.
 /// Freeing a heap can enter the driver, so release after unlocking the table.
 pub(crate) fn second() {
+    let ram = ram_pressure(low_ram(), crate::pipeline::avail_memory_headroom());
+    LOW_RAM.store(ram, Ordering::Relaxed);
     if !crate::perf_flags::upload_heap_retain() && !crate::perf_flags::heap_grow_one() {
         return;
     }

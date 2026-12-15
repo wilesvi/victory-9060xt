@@ -34,6 +34,40 @@ Verified. Our baseline to beat: Dec 15 heavy-scene median 32.8 ms.
   (`-Prepare` for identity switches such as submit-ahead) wraps
   `PLAY_9060XT.ps1` and summarises the newest runtime log afterwards.
 
+## Status 2026-12-15 — second implementation batch
+
+Live re-rank (actiVIty estimator, this PC): clancy-larp 38.7 > Dagorhir 36.8 >
+Victory Bogdy baseline 35.0 (our unlisted build's proxy) > vodka 34.1 estimated
+(44.7 Series S at its 540p default — a visual trade, not counted here).
+
+- **DStorage store sharded + batched + over-cap CRC32 skip, always on**
+  (vodka #2181/#2260): 16-shard index (`Key::shard` mixes path hash and
+  aligned offset; a growing shard stalls only its own readers), the writer
+  drains ≤32 entries / ≤16 MiB and flushes one `index.bin` write after the
+  data records, publishing one shard lock at a time; over-cap entries are
+  rejected before the payload CRC32 and smaller later records in the batch
+  still land. Semantics-preserving — same on-disk format and identity, so
+  existing stores load unchanged. Four ported tests (batch caps, intra-batch
+  dedup + reload, shard isolation/stale eviction, CRC-skip exact fit).
+- **Adaptive mip limits, opt-in** (vodka #1296): `BOGDY_ADAPTIVE_MIP_LIMITS=1`
+  — `frame/mip_limits.rs` publishes a ×1–×4 allowance multiplier after two
+  slow frames; the `tex_mip_request_eligible_q` detour in
+  `apps/bogdy/src/hooks.rs` (now typed signature + stack-copy job counts,
+  slot 0) applies it. Returns to native under VRAM pressure
+  (`cardmem::pressure_level`) or RAM pressure (new `heaps::low_ram` 1-second
+  sample with hysteresis in commit/physical headroom). Runtime-only.
+- **Barrier narrowing, opt-in** (Dagorhir `LARP_BARRIER_NARROW_OPT`):
+  `BOGDY_BARRIER_NARROW_OPT=1` narrows a `LAYOUT_SHADER_RESOURCE` texture
+  given `ACCESS_COMMON`/`SYNC_ALL` to `(GENERIC_READ,
+  SHADER_RESOURCE|COPY_SOURCE, ALL_SHADING|COPY)` in `barriers.rs::side` —
+  exact for the only accesses that layout permits, and split-hoistable.
+  Runtime-only; default off here (Dagorhir ships it on) until it clears A/B.
+- Streaming pressure level 4 audited against vodka: already in our tree
+  (upstream #5691, `MOST_PRESSURE = 4`, same refused-floor shape) — not a port.
+- Still deferred: CardConstPool (large, needs Bind-VRAM measurement first),
+  async mip copy (Agility-SDK native batched copies — device-path risk, not
+  verifiable here), pre-faulted arenas, broader early-depth recovery.
+
 Phase 0 audit results (2026-12-15):
 
 - Detile pool cap was the 8 MiB above — fixed by the switch. No re-pin

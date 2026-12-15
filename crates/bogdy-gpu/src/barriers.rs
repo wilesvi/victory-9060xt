@@ -262,8 +262,21 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
                 (LAYOUT_COMMON, ACCESS_COMMON, with_copy(sync))
             }
         }
-        LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => {
-            let layout = if layout == LAYOUT_SHADER_RESOURCE { LAYOUT_GENERIC_READ } else { layout };
+        LAYOUT_SHADER_RESOURCE => {
+            if barrier_narrow_opt_enabled() && access == ACCESS_COMMON && (sync & SYNC_ALL) != 0 {
+                // `LAYOUT_SHADER_RESOURCE` only permits shader-resource reads;
+                // narrowing before rewriting to `LAYOUT_GENERIC_READ` preserves
+                // exact sync/access (plus `COPY_SOURCE` for the layer's own
+                // copy-reads) and keeps the barrier eligible for split-hoisting.
+                // Dagorhir's `LARP_BARRIER_NARROW_OPT`, opt-in here.
+                (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_ALL_SHADING | SYNC_COPY)
+            } else if access != ACCESS_NO_ACCESS && access & ACCESS_SHADER_RESOURCE != 0 {
+                (LAYOUT_GENERIC_READ, access | ACCESS_COPY_SOURCE, with_copy(sync))
+            } else {
+                (LAYOUT_GENERIC_READ, access, sync)
+            }
+        }
+        LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => {
             if access != ACCESS_NO_ACCESS && access & ACCESS_SHADER_RESOURCE != 0 {
                 (layout, access | ACCESS_COPY_SOURCE, with_copy(sync))
             } else {
@@ -929,6 +942,24 @@ fn barrier_merge_setting(value: Option<&str>) -> bool {
 fn barrier_merge_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| barrier_merge_setting(std::env::var("BOGDY_BARRIER_MERGE").ok().as_deref()))
+}
+
+/// The `BOGDY_BARRIER_NARROW_OPT` setting for a raw env value: Dagorhir's
+/// texture `SYNC_ALL` narrowing (`LARP_BARRIER_NARROW_OPT`), opt-in here --
+/// only `1`/`on`/`true`/`yes` (trimmed, any case) turn it on.
+fn barrier_narrow_opt_setting(value: Option<&str>) -> bool {
+    matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+/// Whether a title `LAYOUT_SHADER_RESOURCE` texture entry given as
+/// `ACCESS_COMMON`/`SYNC_ALL` is narrowed to shader-resource reads with
+/// `SYNC_ALL_SHADING | SYNC_COPY` in [`side`] (default off; opt-in A/B).
+fn barrier_narrow_opt_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| barrier_narrow_opt_setting(std::env::var("BOGDY_BARRIER_NARROW_OPT").ok().as_deref()))
 }
 
 /// Deduplicates, same-sync merges, and subsumption-prunes `Global` barriers
@@ -3035,6 +3066,18 @@ mod tests {
         let mut off_full = vec![g1, FULL, g2];
         dedup_globals_with(&mut off_full, false);
         assert_eq!(off_full, vec![FULL]);
+    }
+
+    #[test]
+    fn barrier_narrow_opt_setting_is_opt_in() {
+        assert!(!barrier_narrow_opt_setting(None));
+        assert!(!barrier_narrow_opt_setting(Some("")));
+        assert!(!barrier_narrow_opt_setting(Some("0")));
+        assert!(!barrier_narrow_opt_setting(Some("off")));
+        assert!(barrier_narrow_opt_setting(Some("1")));
+        assert!(barrier_narrow_opt_setting(Some(" on ")));
+        assert!(barrier_narrow_opt_setting(Some("TRUE")));
+        assert!(barrier_narrow_opt_setting(Some("yes")));
     }
 
     #[test]

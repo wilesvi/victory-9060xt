@@ -328,7 +328,6 @@ pub fn run(
     // SAFETY: the mapped title image; the hold only writes one f32 global of it.
     unsafe { bogdy_hle::speeddrop::install(&hash, image.base()) };
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
-    #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());
