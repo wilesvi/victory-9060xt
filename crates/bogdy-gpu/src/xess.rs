@@ -558,6 +558,15 @@ pub(crate) fn dispatch(
         return Err(());
     };
     let exposure = crate::dlss::input_resource(list, d.exposure);
+    // The layer's sharpening of XeSS's picture, as of DLSS's: XeSS writes
+    // the scratch, the sharpening pass reads it into the title's output
+    // (vodka-rdna 1.4.1-pre.2, GPL-3.0-or-later).
+    let hdr = ctx.flags & FFX_HDR != 0;
+    let sharpen_src = crate::sharpen::prepare_dlss_target(output.as_raw(), hdr);
+    let xess_out = sharpen_src.as_ref().map_or(output.as_raw(), |(r, _, _)| {
+        list.keep(r);
+        r.as_raw()
+    });
     let mut s = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
     let flags = match s.initialised {
         Some(flags) => flags,
@@ -655,7 +664,7 @@ pub(crate) fn dispatch(
         depth: depth.as_raw(),
         exposure_scale: exposure_texture,
         responsive_mask,
-        output: output.as_raw(),
+        output: xess_out,
         jitter,
         exposure: 1.0,
         reset_history: u32::from(d.reset || !s.evaluated),
@@ -681,6 +690,9 @@ pub(crate) fn dispatch(
     if result < SUCCESS {
         once_failed("executing", result);
         return Err(());
+    }
+    if let Some((src, strength, mode)) = sharpen_src {
+        crate::sharpen::record_from(list, state, &src, output.as_raw(), hdr, strength, mode);
     }
     runtime.state.lock().unwrap_or_else(|e| e.into_inner()).evaluated = true;
     EVALUATED.fetch_add(1, Relaxed);

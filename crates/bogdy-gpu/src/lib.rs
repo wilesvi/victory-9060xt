@@ -88,6 +88,7 @@ pub mod xess;
 pub mod xefg;
 mod fsrfg;
 mod fsrfg_proxy;
+mod fgspeed;
 pub(crate) mod hudless;
 pub mod capture;
 pub mod console;

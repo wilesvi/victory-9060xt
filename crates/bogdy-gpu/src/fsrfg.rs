@@ -37,6 +37,7 @@
 //! its present callback over every picture it shows ([`crate::fsrfg_proxy`]).
 
 use std::ffi::c_void;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 pub(crate) use crate::fsrfg_proxy::{PresentUi, finish_interface, proxy, set_interface, wrap};
@@ -57,6 +58,33 @@ const HIGH_DYNAMIC_RANGE: u32 = 1 << 5;
 
 /// `FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY`.
 const NO_SWAP_CHAIN: u32 = 1 << 3;
+
+/// `FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_RESET_INDICATORS` and
+/// `FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_VIEW`. Adapted from vodka-rdna
+/// (GPL-3.0-or-later).
+const DEBUG_RESETS: u32 = 1 << 1;
+const DEBUG_VIEW: u32 = 1 << 2;
+
+/// The runtime's own debug drawing, asked for by `BOGDY_FSR_FG_DEBUG`: `1`
+/// (or `view`) the debug view in place of the generated picture (its
+/// inputs: the motion vectors, the optical flow, the disocclusion), `resets`
+/// the marks of a reset only. For finding whether the inputs are wrong where
+/// the generated frames are.
+fn debug_flags() -> u32 {
+    static FLAGS: OnceLock<u32> = OnceLock::new();
+    *FLAGS.get_or_init(|| {
+        let asked = std::env::var("BOGDY_FSR_FG_DEBUG").unwrap_or_default().trim().to_ascii_lowercase();
+        let flags = match asked.as_str() {
+            "1" | "on" | "true" | "view" => DEBUG_VIEW | DEBUG_RESETS,
+            "resets" => DEBUG_RESETS,
+            _ => 0,
+        };
+        if flags != 0 {
+            tracing::info!(flags = format_args!("{flags:#x}"), "FSR frame generation: the runtime's debug drawing on (BOGDY_FSR_FG_DEBUG)");
+        }
+        flags
+    })
+}
 
 /// `FFX_FRAMEGENERATION_VERSION`: the headers these descriptions are from
 /// (4.0.2).
@@ -455,7 +483,7 @@ impl Context {
         // Under AMD's swap chain it generates and shows the frame itself: the
         // context goes onto it with the callbacks; only the configuration and
         // the preparation are ours.
-        let own_flags = if onto { 0 } else { NO_SWAP_CHAIN };
+        let own_flags = if onto { 0 } else { NO_SWAP_CHAIN } | debug_flags();
         let configure = Configure {
             header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
             swap_chain: f.swap_chain,

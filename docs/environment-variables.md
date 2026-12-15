@@ -50,6 +50,10 @@ Fabricante: `GPU_VENDOR` del launcher o `BOGDY_GPU_VENDOR`; si no, AMD si hay un
 | (motor) shader-replace-amd\ | carpeta junto al exe | shaders de reemplazo AMD (`shader_replace.rs`) |
 | BOGDY_FSR_FG_PROXY | por defecto on en RX 9000 (FSR 4 FG), off en el resto | solo AMD: la swap chain de frame generation de AMD genera, muestra y ritma FSR FG (como V2.1); 0 = pacer propio; 1 = forzar. BOGDY_FSR_FG_PACING_TUNING=1 opcional (hybrid spin). NVIDIA no cambia |
 | BOGDY_FSR_HUDLESS | 0 por defecto (como V2.1) | solo AMD con FSR frame generation: copia la imagen sin HUD antes de la composicion del interfaz y se la da a FSR (contra el ghosting del HUD, #151/#175/#179); DLSS/NVIDIA no cambia |
+| BOGDY_FG_PAUSE_SPEED | 10 (unidades del titulo/s, ~36 km/h) | vodka-rdna: frames del titulo tal cual con la camara rapida (vehiculo a velocidad): FSR FG dibuja la sombra y el borde inferior tras camara; reanuda bajo el 70% durante 30 frames; 0 = nunca pausar |
+| BOGDY_FG_MOTION_BLUR | on | la escala del motion blur del titulo se divide entre n+1 con FG (el blur de una imagen mostrada); usa el conteo pedido, no el en ejecucion; 0 = sin escalar |
+| BOGDY_FSR_FG_DEBUG | sin definir | diagnostico: 1/view = vista de depuracion del runtime FSR FG en lugar de la imagen generada; resets = solo marcas de reset |
+| BOGDY_XESS_FG_FORCE | sin definir | prueba: pide a la swap chain de Intel el multiplicador pedido aun pasado el maximo de la libreria (2x fuera de Arc); si Intel lo rechaza se toma su maximo |
 | BOGDY_CMP_SAMPLER_FIX | 1 por defecto salvo en NVIDIA (como V2.1 en AMD) | traductor: un sampler estatico de comparacion pierde su reduccion (min/max) en vez de volverse "maximum"; 0 = como antes; entra en la clave de shaders |
 | BOGDY_KEEP_DRAWN_PIPELINES / BOGDY_PRELOAD_NO_DEPTH | 1 / all con 16 GB de RAM o mas | V2.2: los pipelines dibujados en sesiones anteriores y los sin profundidad se hacen al inicio y se quedan hechos (nada se rehace en juego) |
 | BOGDY_KEEP_QUAD | all con 32 GB de RAM o mas | tambien las variantes quad |
