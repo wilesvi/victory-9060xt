@@ -2862,6 +2862,10 @@ fn engine_env(config: &Config, tag: &str, dir: &Path, script_text: &str, own: bo
     // The harvest pack (docs/PERF_HARVEST.md) rides along too: arena keep, recording
     // priority and largest-first translation are runtime-only switches, so they never
     // change the pipeline manifest identity between PREPARE and PLAY.
+    // Coherent views off (clancy-larp, scripts/PLAY_9060XT.ps1) is the opposite: it IS
+    // part of the translation identity, so it rides here where PREPARE and PLAY share
+    // the environment - globally coherent UAVs fix NPC mouth tearing on RDNA but make
+    // AMD's shader compiler take minutes per affected pipeline.
     for (k, v) in [
         ("BOGDY_FRAME_RATE", "240"),
         ("BOGDY_VSYNC", "0"),
@@ -2875,6 +2879,7 @@ fn engine_env(config: &Config, tag: &str, dir: &Path, script_text: &str, own: bo
         ("BOGDY_ARENA_KEEP", "256"),
         ("BOGDY_RECORD_PRIORITY", "1"),
         ("BOGDY_THIN_LARGEST_FIRST", "1"),
+        ("BOGDY_COHERENT_VIEWS", "0"),
     ] {
         fixed.push((k.to_string(), v.to_string()));
     }
@@ -4238,6 +4243,7 @@ mod tests {
             assert!(has(&e, "BOGDY_ARENA_KEEP", "256"), "{e:?}");
             assert!(has(&e, "BOGDY_RECORD_PRIORITY", "1"), "{e:?}");
             assert!(has(&e, "BOGDY_THIN_LARGEST_FIRST", "1"), "{e:?}");
+            assert!(has(&e, "BOGDY_COHERENT_VIEWS", "0"), "{e:?}");
             assert!(e[0].1.contains("FRAME_GENERATION=off"), "{}", e[0].1);
             assert!(!e[0].1.contains("FRAME_GENERATOR="), "{}", e[0].1);
             assert!(!e[0].1.contains("=2x") && !e[0].1.contains("=4x"), "{}", e[0].1);
