@@ -30,6 +30,11 @@ bogdy-tracy.workspace = true
 bogdy-ultrawide.workspace = true
 tracing.workspace = true
 
+# `main.rs` reads `BOGDY_ALLOCATOR` inside the global allocator itself, where
+# `std::env` would allocate; the stack-buffer Win32 read needs this crate.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Environment"] }
+
 [features]
 replay = ["bogdy-gpu/replay"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,

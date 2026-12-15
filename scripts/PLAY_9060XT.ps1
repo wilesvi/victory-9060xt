@@ -40,9 +40,24 @@
 #   BOGDY_THIN_LARGEST_FIRST=1       the translator threads take the largest untranslated lists
 #                                    first (SHADDER's longest-first recording; upstream's own
 #                                    COMPARE_FSR_RUNS.ps1 A/B harness covers this switch).
+#   BOGDY_COHERENT_VIEWS=0           from clancy-larp (docs/CLANCY_PORT.md): globally coherent
+#                                    UAVs fix NPC mouth tearing on RDNA (#1119) but AMD's shader
+#                                    compiler then takes minutes on each affected compute pipeline
+#                                    (~1,500 of 94,000 in 10 minutes on an RX 7800 XT; the whole
+#                                    set in ~5 minutes without). Clancy ships it off; so do we.
+#                                    Visual trade, labelled: mouths can tear in cutscenes on the
+#                                    affected programs. Revert by deleting this pin (one
+#                                    re-PREPARE either way: unlike the three pins above it is
+#                                    part of the translation identity).
 # The last three are runtime-only (bogdy-gpu's manifest test list): they reuse prepared
 # pipeline entries, so PLAY and PREPARE need not match on them (docs/PERF_HARVEST.md).
 # All BOGDY_* pins are switches the engine reads, so ENV_AMD.ps1 keeps them (issue #170).
+#
+# A/B levers ported from clancy-larp but deliberately NOT pinned (docs/CLANCY_PORT.md):
+#   $env:BOGDY_DISPLAY_SIZE='host'   report the host display's mode instead of fixed 3840x2160,
+#                                    so the title makes its interface plane at screen size (the
+#                                    back buffer already follows the window). Runtime-only.
+#   $env:BOGDY_ASYNC_COMPUTE='1'     AMD async compute opt-in (harvest; still default off).
 #
 # Pipeline cache: FRAME_GENERATION, FRAME_RATE, DSTORAGE_WORKERS and VRAM_TARGET_PCT are part of
 # the warm manifest's identity, so prepare under this same wrapper (-PrepareOnly) or the first
@@ -93,13 +108,14 @@ $pins = [ordered]@{
     BOGDY_ARENA_KEEP             = '256'
     BOGDY_RECORD_PRIORITY        = '1'
     BOGDY_THIN_LARGEST_FIRST     = '1'
+    BOGDY_COHERENT_VIEWS         = '0'
 }
 foreach ($name in $pins.Keys) {
     $before = [Environment]::GetEnvironmentVariable($name)
     Set-Item "env:$name" $pins[$name]
     if ($before -and $before -ne $pins[$name]) { Write-Host "9060XT: $name pinned to $($pins[$name]) (was $before)" }
 }
-Write-Host "9060XT profile: RX 9060 XT / 7600X / 32 GB - workers=12 prefetch=6144MB kept-mips=2048MB vram-target=88% frame-generation=off frame-rate=240 antilag2-max-fps=off vsync=0 rt=hardware+preset-off(lowest) arena-keep=256 record-priority=1 thin-largest-first=1"
+Write-Host "9060XT profile: RX 9060 XT / 7600X / 32 GB - workers=12 prefetch=6144MB kept-mips=2048MB vram-target=88% frame-generation=off frame-rate=240 antilag2-max-fps=off vsync=0 rt=hardware+preset-off(lowest) arena-keep=256 record-priority=1 thin-largest-first=1 coherent-views=off"
 
 # --- Find the release folder (victory-amd.exe + scripts\PLAY_AMD.ps1 beside it) ----------------
 function Test-ReleaseFolder([string]$Folder) {

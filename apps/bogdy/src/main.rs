@@ -26,18 +26,159 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
-/// The process's allocator: mimalloc v3 (3.3.2), whose per-thread heaps
-/// keep the translation workers and the recording threads from queueing on
-/// the system heap's locks. Only Rust's global allocator goes through
-/// mimalloc; the title's CRT `malloc`, `XMemVirtualAlloc`, D3D12 and the
-/// driver keep the system's heaps and `VirtualAlloc`.
+/// The process's allocator: the system heap by default, mimalloc only with
+/// `BOGDY_ALLOCATOR=mimalloc` ([`Heap`]). VIctory 9060 XT, ported from
+/// clancy-larp (its `Heap`, since its 1.3.3): three runs of each there gave
+/// the same frame times (median 37.1 against 37.6 ms, p99 48.0 against
+/// 47.2) with the system heap 0.7 to 1.0 GB less committed memory and 0.1
+/// to 0.2 GB less working set. Commit is what runs short on a 32 GB PC in
+/// play (the world commits ~24-30 GB). Only Rust's global allocator goes
+/// through this choice either way; the title's CRT `malloc`,
+/// `XMemVirtualAlloc`, D3D12 and the driver keep the system's heaps and
+/// `VirtualAlloc`.
 #[cfg(not(feature = "diagnostics"))]
 #[global_allocator]
-static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static HEAP: Heap = Heap;
 
+/// The global allocator: the system heap, or mimalloc with
+/// `BOGDY_ALLOCATOR=mimalloc`. The choice is read once, at the first
+/// allocation, before any other thread runs, without allocating
+/// ([`system_heap`]), and never changes after: every block is freed by the
+/// allocator that gave it.
+struct Heap;
+
+/// 0 not read yet, 1 mimalloc, 2 the system heap.
+static HEAP_CHOICE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether the system heap is the allocator: unless `BOGDY_ALLOCATOR` is
+/// `mimalloc` (any case).
+#[inline]
+fn system_heap() -> bool {
+    use std::sync::atomic::Ordering;
+    match HEAP_CHOICE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let system = allocator_asked_is_system();
+            HEAP_CHOICE.store(if system { 2 } else { 1 }, Ordering::Relaxed);
+            system
+        }
+    }
+}
+
+/// `BOGDY_ALLOCATOR` read into a buffer on the stack (no allocation: this
+/// runs inside the allocator). Off Windows there is no such read without
+/// allocating, so mimalloc stays the choice there, as before.
+#[cfg(windows)]
+#[cold]
+fn allocator_asked_is_system() -> bool {
+    const NAME: [u16; 16] = {
+        let bytes = b"BOGDY_ALLOCATOR\0";
+        let mut name = [0u16; 16];
+        let mut i = 0;
+        while i < bytes.len() {
+            name[i] = bytes[i] as u16;
+            i += 1;
+        }
+        name
+    };
+    let mut value = [0u16; 16];
+    // SAFETY: a NUL-terminated name and a buffer of the length given.
+    let len = unsafe {
+        windows_sys::Win32::System::Environment::GetEnvironmentVariableW(
+            NAME.as_ptr(),
+            value.as_mut_ptr(),
+            value.len() as u32,
+        )
+    } as usize;
+    !is_mimalloc_word(value.get(..len).unwrap_or(&[]))
+}
+
+#[cfg(not(windows))]
+fn allocator_asked_is_system() -> bool {
+    false
+}
+
+/// Whether a UTF-16 value is `mimalloc` (any case, spaces around ignored).
+#[cfg(windows)]
+fn is_mimalloc_word(value: &[u16]) -> bool {
+    let space = |c: &u16| *c == u16::from(b' ') || *c == u16::from(b'\t');
+    let start = value.iter().position(|c| !space(c)).unwrap_or(value.len());
+    let end = value.iter().rposition(|c| !space(c)).map_or(start, |e| e + 1);
+    let word = &value[start..end.max(start)];
+    word.len() == 8 && word.iter().zip(b"mimalloc").all(|(&c, &w)| c < 128 && (c as u8).to_ascii_lowercase() == w)
+}
+
+// SAFETY: each call goes whole to one allocator, the same for the process's
+// life ([`system_heap`]), which upholds `GlobalAlloc`'s contract itself.
+unsafe impl std::alloc::GlobalAlloc for Heap {
+    #[inline]
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        // SAFETY: as the caller's.
+        unsafe { if system_heap() { std::alloc::System.alloc(layout) } else { mimalloc::MiMalloc.alloc(layout) } }
+    }
+
+    #[inline]
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        // SAFETY: as the caller's.
+        unsafe {
+            if system_heap() {
+                std::alloc::System.alloc_zeroed(layout)
+            } else {
+                mimalloc::MiMalloc.alloc_zeroed(layout)
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        // SAFETY: as the caller's; given by the same allocator.
+        unsafe {
+            if system_heap() {
+                std::alloc::System.dealloc(ptr, layout);
+            } else {
+                mimalloc::MiMalloc.dealloc(ptr, layout);
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: as the caller's; given by the same allocator.
+        unsafe {
+            if system_heap() {
+                std::alloc::System.realloc(ptr, layout, new_size)
+            } else {
+                mimalloc::MiMalloc.realloc(ptr, layout, new_size)
+            }
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod heap_tests {
+    use super::is_mimalloc_word;
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn only_the_word_mimalloc_picks_mimalloc() {
+        for v in ["mimalloc", "MiMalloc", " MIMALLOC ", "\tmimalloc"] {
+            assert!(is_mimalloc_word(&wide(v)), "{v:?}");
+        }
+        for v in ["", "system", "mimallocs", "mi", "1", "  "] {
+            assert!(!is_mimalloc_word(&wide(v)), "{v:?}");
+        }
+    }
+}
+
+/// In diagnostics builds every block of ours is counted on its way to the
+/// chosen allocator (`bogdy_gpu` `copystat`'s memory lines).
 #[cfg(feature = "diagnostics")]
 #[global_allocator]
-static HEAP: bogdy_gpu::Counting<mimalloc::MiMalloc> = bogdy_gpu::Counting(mimalloc::MiMalloc);
+static HEAP: bogdy_gpu::Counting<Heap> = bogdy_gpu::Counting(Heap);
 
 /// mimalloc commit tuning (ported code: see NOTICE.md): purge freed pages
 /// after 200 ms instead of v3's 1000 ms and commit page memory on demand,
@@ -251,8 +392,12 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    // The mimalloc commit tuning below only speaks to mimalloc's option
+    // table; with the system heap (the default) there is nothing to tune.
     #[cfg(windows)]
-    tune_allocator();
+    if !system_heap() {
+        tune_allocator();
+    }
     bogdy_core::logging::init();
     // The baseline launcher inspects this marker before starting a v3 binary
     // on older CPUs. Leave custom builds targeting a lower baseline alone.

@@ -498,7 +498,7 @@ pub(super) mod tests {
         let file = Instance {
             base: Object::new("dstorage file", &FILE_VTABLE),
             refs: std::sync::atomic::AtomicU32::new(1),
-            state: File::new(handle, id, String::new()),
+            state: File::new(handle, Some(false), id, String::new()),
         };
         // Feed the pooled reader a different record. Recovery always uses
         // the original handle, so no file needs to change while open.

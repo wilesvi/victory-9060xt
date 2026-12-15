@@ -159,8 +159,10 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     tracing::debug!(archive = basename(&name), iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    let seeks = seek_penalty(&file);
+    tracing::debug!(archive = basename(&name), iid = iid_text(iid), seek_penalty = ?seeks, "dstorage: file opened");
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, id, name));
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, seeks, id, name));
     put(out, file)
 }
 
@@ -319,7 +321,12 @@ struct File {
     length: Option<u64>,
     /// Per-worker reopened handles so concurrent `seek_read` calls don't
     /// serialize on Windows' kernel `FILE_OBJECT` lock (#3951, ~4x faster).
+    /// Opened only where the drive is known not to seek ([`File::new`]);
+    /// elsewhere every read goes through `file`, one at a time.
     readers: Mutex<Vec<std::fs::File>>,
+    /// No more handles are opened: `file` is on a drive that seeks (or one
+    /// the host can't tell), side-by-side reads are switched off, or the
+    /// host refused to reopen it.
     no_readers: AtomicBool,
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
@@ -327,15 +334,18 @@ struct File {
 }
 
 impl File {
-    fn new(file: std::fs::File, id: Option<store::FileId>, name: String) -> Self {
+    /// `seeks`: whether the drive under `file` pays for seeks (`None`: the
+    /// host can't tell). Reads go side by side only where it's known not to.
+    fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>, name: String) -> Self {
         static NEXT_OPEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let side_by_side = seeks == Some(false) && side_by_side_reads();
         Self {
             name,
             generation: NEXT_OPEN.fetch_add(1, Ordering::Relaxed),
             length: file.metadata().ok().map(|m| m.len()),
             file,
             readers: Mutex::new(Vec::new()),
-            no_readers: AtomicBool::new(false),
+            no_readers: AtomicBool::new(!side_by_side),
             id,
         }
     }
@@ -362,6 +372,78 @@ impl File {
         // SAFETY: freshly opened handle owned exclusively by this `File`.
         Some(unsafe { std::fs::File::from_raw_handle(handle) })
     }
+}
+
+/// Whether reads of one file may run side by side, each worker through a handle of its own, on
+/// a drive that does not seek (`BOGDY_DSTORAGE_SIDE_BY_SIDE`, on unless `0`: off, every read
+/// goes through the file's one handle, one at a time). VIctory 9060 XT, ported from
+/// clancy-larp (`CLANCY_DSTORAGE_SIDE_BY_SIDE`, upstream 447b9cb1: p99 329 -> 89 ms while
+/// streaming hard on NVMe, where it barely streams in their standard start).
+fn side_by_side_reads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BOGDY_DSTORAGE_SIDE_BY_SIDE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Whether the drive under `file` pays for seeks (a spinning disk), where
+/// reads side by side could cost more seeks than they save. `None` if the
+/// host can't tell. Ported from clancy-larp.
+fn seek_penalty(file: &std::fs::File) -> Option<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFinalPathNameByHandleW, OPEN_EXISTING, VOLUME_NAME_GUID,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{
+        DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_QUERY,
+        StorageDeviceSeekPenaltyProperty,
+    };
+    // `\\?\Volume{...}\the\path`: the volume is the part before the 4th `\`.
+    let mut path = vec![0u16; 512];
+    loop {
+        // SAFETY: `path` holds `path.len()` characters.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(file.as_raw_handle(), path.as_mut_ptr(), path.len() as u32, VOLUME_NAME_GUID)
+        } as usize;
+        match n {
+            0 => return None,
+            n if n >= path.len() => path.resize(n + 1, 0),
+            n => break path.truncate(n),
+        }
+    }
+    let end = path.iter().enumerate().filter(|&(_, &c)| c == u16::from(b'\\')).nth(3)?.0;
+    path.truncate(end);
+    path.push(0);
+    // SAFETY: a NUL-terminated path; no access is asked, only queries.
+    let handle = unsafe {
+        CreateFileW(path.as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut())
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: a handle we just opened and nobody else owns; closed on drop.
+    let volume = unsafe { std::fs::File::from_raw_handle(handle) };
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut answer = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+    let mut size = 0u32;
+    // SAFETY: both buffers are the sizes passed; the call is synchronous.
+    let ok = unsafe {
+        DeviceIoControl(
+            volume.as_raw_handle(),
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&raw const query).cast(),
+            size_of_val(&query) as u32,
+            (&raw mut answer).cast(),
+            size_of_val(&answer) as u32,
+            &mut size,
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0 && size as usize >= size_of_val(&answer)).then_some(answer.IncursSeekPenalty)
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -2393,7 +2475,7 @@ mod queue_tests {
 
             let handle = std::fs::File::open(&fixture.0).unwrap();
             let id = store::FileId::of(&fixture.0.to_string_lossy(), &handle).unwrap();
-            let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(handle, Some(id), String::new()));
+            let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(handle, Some(false), Some(id), String::new()));
             let mut out = [0xa5u8; 8];
             let request = QueuedRequest::new(Request {
                 source: file.cast_const(),
@@ -2424,11 +2506,40 @@ mod queue_tests {
         }
     }
 
+    /// Only a drive known not to seek reads side by side (VIctory 9060 XT,
+    /// ported from clancy-larp): one that seeks, or one the host can't tell,
+    /// keeps reading through its one handle.
+    #[test]
+    fn only_a_drive_known_not_to_seek_reads_side_by_side() {
+        let path = std::env::temp_dir().join(format!("bogdy-dstorage-seeks-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..64u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        for (seeks, side_by_side) in [(Some(false), true), (Some(true), false), (None, false)] {
+            let state = File::new(std::fs::File::open(&path).unwrap(), seeks, None, String::new());
+            assert_eq!(state.reader().is_some(), side_by_side, "{seeks:?}");
+            let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+            let request = Request {
+                source: file.cast_const(),
+                offset: 8,
+                ..test_req(16, 0)
+            };
+            let mut out = [0u8; 16];
+            assert_eq!(read_from(&request, &mut out), Ok(()));
+            assert_eq!(out[..], bytes[8..24]);
+            // A reopened handle is kept for the next read; none is opened otherwise.
+            // SAFETY: created above and not shared.
+            let kept = unsafe { &*file.cast::<Instance<File>>() }.state.readers.lock().unwrap().len();
+            assert_eq!(kept, usize::from(side_by_side), "{seeks:?}");
+            release::<File>(file.cast());
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
     #[test]
     fn a_short_file_read_cannot_publish_an_earlier_requests_bytes() {
         let path = std::env::temp_dir().join(format!("bogdy-dstorage-short-{}.bin", std::process::id()));
         std::fs::write(&path, b"hello").unwrap();
-        let mut state = File::new(std::fs::File::open(&path).unwrap(), None, String::new());
+        let mut state = File::new(std::fs::File::open(&path).unwrap(), Some(false), None, String::new());
         // Simulate an unexpected short read after the original range check.
         state.length = Some(8);
         let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
@@ -2460,7 +2571,7 @@ mod queue_tests {
         assert_eq!(basename(name), "TEST.RPF");
         let id = store::FileId::of(name, &handle).unwrap();
         assert_eq!(id.basename(), Some("test.rpf"));
-        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(handle, Some(id), String::new()));
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(handle, Some(false), Some(id), String::new()));
         let request = Request {
             source: file.cast_const(),
             offset: 2,
@@ -2480,7 +2591,7 @@ mod queue_tests {
     fn a_past_eof_file_read_fails_without_allocating_source_size() {
         let path = std::env::temp_dir().join(format!("bogdy-dstorage-eof-{}.bin", std::process::id()));
         std::fs::write(&path, b"hello").unwrap();
-        let state = File::new(std::fs::File::open(&path).unwrap(), None, String::new());
+        let state = File::new(std::fs::File::open(&path).unwrap(), Some(false), None, String::new());
         let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
         let mut out = [0xa5u8; 4];
         let request = Request {
