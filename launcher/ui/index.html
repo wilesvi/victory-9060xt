@@ -78,7 +78,7 @@
                   <option value="series-s-fsr" data-i18n="pic.fsr">Series S + AMD FSR · recommended</option>
                   <option value="1080p-to-1440p" data-i18n="pic.1440">1440p (1080p scene)</option>
                   <option value="native-1440p" data-i18n="pic.native">Native 1440p</option>
-                  <option value="1080p-fsr" data-i18n="pic.1080fsr">1440p (1080p scene) + AMD FSR (+FG)</option>
+                  <option value="1080p-fsr" data-i18n="pic.1080fsr">1440p (1080p scene) + AMD FSR</option>
                   <option value="series-s" data-i18n="pic.s">Series S without FSR</option>
                   <option value="series-x" data-i18n="pic.x">Series X (game default)</option>
                 </select>
@@ -95,9 +95,9 @@
                 <label for="play-amd-profile" data-i18n="play.amdProfile">AMD profile</label>
                 <select id="play-amd-profile" aria-describedby="play-amd-profile-note">
                   <option value="" data-i18n="play.amdDefault">Standard</option>
-                  <option value="nitidez" data-i18n="play.amdNitidez">Nitidez</option>
+                  <option value="nitidez" data-i18n="play.amdNitidez">Sharpness</option>
                 </select>
-                <small id="play-amd-profile-note" data-i18n="play.amdProfileNote">Sharper textures with convolution reverb disabled.</small>
+                <small id="play-amd-profile-note" data-i18n="play.amdProfileNote">Sharper picture; convolution reverb disabled.</small>
               </div>
               <div class="field" id="play-vehicle-camera-field" hidden>
                 <label for="play-vehicle-camera" data-i18n="play.vehicleCamera">Vehicle camera auto-center</label>
@@ -114,7 +114,7 @@
               <label class="switch" id="play-hdr-switch"><input type="checkbox" id="play-hdr"><span></span><b data-i18n="s.hdr">HDR (automatic when Windows is in HDR)</b></label>
               <label class="switch" id="play-fg-switch"><input type="checkbox" id="play-fg"><span></span><b data-i18n="play.fg">Frame generation (FSR 2X)</b></label>
               <label class="switch" id="play-rt-switch"><input type="checkbox" id="play-rt"><span></span><b data-i18n="s.rt">Ray tracing</b></label>
-              <p class="launch-hint">FG/RT off by default · 240 cap · VRAM 88%</p>
+              <p class="launch-hint" id="launch-hint">FG off · RT lowest · 240 cap · VRAM 88%</p>
             </div>
           </div>
           <p class="gpu-warn" id="gpu-warn" role="status" hidden></p>
@@ -225,7 +225,7 @@
             <p class="small" id="pc-tier" hidden></p>
             <div id="pc-rec" class="rec"><div class="muted" data-i18n="pc.none">Press Analyse.</div></div>
             <div class="row-buttons"><button class="ghost" id="btn-apply-rec" data-i18n="pc.apply" disabled>Apply this profile</button></div>
-            <p class="muted small" data-i18n="pc.unmeasured">A recommendation, not a measurement: the port has only been tested on a Ryzen 5 3600X with an RX 9060 XT 16 GB and 48 GB of RAM. There are no numbers for other cards yet; if something runs worse, go back to "Recommended" in Settings. It changes only the picture, FSR, frame generation, filtering and the room for textures.</p>
+            <p class="muted small" data-i18n="pc.unmeasured">A recommendation, not a measurement. This build is fitted for a Ryzen 5 7600X with an RX 9060 XT 16 GB; other PCs have no measured numbers yet. If something runs worse, use Recommended in Tuning. On current builds it only applies settings the build actually reads — picture, frame generation and ray tracing live in the F10 menu and the FG/RT switches on the Launch Deck.</p>
           </div>
           <div class="panel">
             <h3 data-i18n="pc.check">System check</h3>
@@ -323,7 +323,7 @@
             <div class="field"><label data-i18n="s.build">Build for your processor</label>
               <select id="cpu-build"><option value="" data-i18n="build.auto">Automatic (recommended)</option><option value="znver2" data-i18n="build.zen2">AMD Zen 2 or newer</option><option value="generic" data-i18n="build.generic">Generic (Intel and older AMD)</option></select></div>
             <label class="switch"><input type="checkbox" id="skip-intro"><span></span><b data-i18n="s.intro">Skip intro</b></label>
-            <p class="muted small" data-i18n="s.intronote">From beta23: the game starts without the intro. Off by default.</p>
+            <p class="muted small" data-i18n="s.intronote">The game starts without the intro. Off by default.</p>
             <label class="switch"><input type="checkbox" id="skip-prep"><span></span><b data-i18n="s.skip">Skip shader preparation</b></label>
             <p class="muted small" data-i18n="s.skipnote">Unticked, every start goes over the preparation before the game opens: with everything already kept it takes seconds.</p>
           </div>

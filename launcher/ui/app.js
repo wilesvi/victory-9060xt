@@ -10,10 +10,10 @@ const STRINGS = {
     'nav.play': 'Launch Deck', 'nav.versions': 'Build Library', 'nav.settings': 'Tuning', 'nav.news': 'News',
     'hero.sub': 'Fitted for RX 9060 XT 16 GB · Ryzen 5 7600X', 'deck.title': 'Launch Deck', 'deck.ready': 'Your 9060 XT preset is loaded. Pick a build and go.', 'play.version': 'Build', 'play.picture': 'Render preset', 'play.button': 'LAUNCH',
     'pic.game': 'As the in-game menu says (F10)', 'pic.1440': '1440p (1080p scene)', 'pic.native': 'Native 1440p', 'pic.fsr': 'Series S + AMD FSR · recommended',
-    'pic.s': 'Series S without FSR', 'pic.x': 'Series X (game default)', 'pic.1080fsr': '1440p (1080p scene) + AMD FSR (+FG)',
+    'pic.s': 'Series S without FSR', 'pic.x': 'Series X (game default)', 'pic.1080fsr': '1440p (1080p scene) + AMD FSR',
     's.hdr': 'HDR (automatic when Windows is in HDR)', 'play.quality': 'Upscale quality', 'q.perf': 'Performance (AMD FSR)', 'q.native': 'Quality (native, fewer FPS)', 'q.native22': 'Quality (FSR Quality, 1/1.5)',
-    'play.amdProfile': 'AMD profile', 'play.amdDefault': 'Standard', 'play.amdNitidez': 'Nitidez',
-    'play.amdProfileNote': 'Sharper textures with convolution reverb disabled.',
+    'play.amdProfile': 'AMD profile', 'play.amdDefault': 'Standard', 'play.amdNitidez': 'Sharpness',
+    'play.amdProfileNote': 'Sharper picture; convolution reverb disabled.',
     'play.vehicleCamera': 'Vehicle camera auto-center', 'play.cameraGame': 'Use the F1 setting', 'play.cameraAuto': 'Automatic', 'play.cameraOn': 'On', 'play.cameraOff': 'Off',
     's.rt': 'Ray tracing', 'play.fg': 'Frame generation (FSR 2X)', 'fg.fsr': 'AMD FSR 2X', 'fg.xess': 'XeSS', 'fg.off': 'Off', 'settings.rtnote': 'Better light, shadows and reflections; costs about 5 FPS. The first time it prepares its shaders.',
     'settings.rtwins': 'Ray tracing is on: the test mode is not used.', 'settings.rtmissing': 'The chosen version has no ray tracing switch the launcher could turn on.',
@@ -234,9 +234,10 @@ function renderSettings() {
   $('#skip-prep').checked = state.config.skip_preparation;
   $('#skip-intro').checked = !!state.config.skip_intro;
   $('#cpu-build').value = state.config.cpu_build || '';
-  // V2.2 on: what is not chosen here is left to the game's own menu (ray tracing: on there).
+  // The switch shows the explicit launcher choice engine_env will pin: untouched
+  // or off launches the lowest RT preset, only an explicit on drops that pin.
   const v22 = isV22(state.config.selected);
-  const rtOn = state.config.ray_tracing || (v22 && !state.config.rt_chosen);
+  const rtOn = !!state.config.ray_tracing;
   $('#ray-tracing').checked = rtOn;
   $('#play-rt').checked = rtOn;
   // Fork: the Play page's frame-generation switch (FSR 2X on; off is the default pin).
@@ -244,6 +245,7 @@ function renderSettings() {
   $('#play-fg').checked = fgOn;
   const heroFg = $('#hero-fg'); if (heroFg) heroFg.textContent = fgOn ? '2X' : 'OFF';
   const presetFg = $('#preset-fg'); if (presetFg) presetFg.textContent = fgOn ? '2X' : 'Off';
+  const launchHint = $('#launch-hint'); if (launchHint) launchHint.textContent = `FG ${fgOn ? '2X' : 'off'} · RT ${rtOn ? 'full' : 'lowest'} · 240 cap · VRAM 88%`;
   for (const id of ['#play-quality']) { const o = $(`${id} option[value=""]`); o.hidden = o.disabled = !v22; }
   $('#play-hdr').checked = !state.config.hdr_off;
   $('#play-quality').value = state.config.quality || (v22 ? '' : 'performance');
@@ -399,8 +401,8 @@ function renderReleases() {
   const meta = $('#activity-meta');
   if (!activity) { const d = document.createElement('div'); d.className = 'muted'; d.textContent = t('loading'); list.append(d); return; }
   if (meta) meta.textContent = `${t('versions.scan')} — ${activity.gpu_name} · ${activity.cpu_name} · ${activity.ram_gb} GB`;
-  // The Bogdy build installs through the launcher's own release flow; the
-  // other builds are linked (their zips are not this installer's shape).
+  // The Bogdy build is listed like the other actiVIty builds: external links
+  // only. Our own builds install through the own-release flow, never from here.
   const bogdyTag = latestRelease()?.tag;
   const shown = activity.builds.filter((b) => filter === 'all'
     || (filter === 'pc' && b.compatible)
@@ -429,26 +431,12 @@ function renderReleases() {
     line.append(document.createTextNode(facts));
     left.append(h, line);
     const actions = document.createElement('div'); actions.className = 'actions';
-    if (b.bogdy && bogdyTag) {
-      if (state.installed.includes(bogdyTag)) {
-        const rm = document.createElement('button'); rm.className = 'ghost'; rm.textContent = t('remove');
-        rm.onclick = async () => { if (!await ask(t('removeAsk'))) return; try { state = await invoke('uninstall_release', { tag: bogdyTag }); renderChecks(); renderReleases(); } catch (e) { toast(errText(e), 'err'); } };
-        const pl = document.createElement('button'); pl.className = 'ghost'; pl.textContent = t('play.button');
-        pl.onclick = () => { $('#play-version').value = bogdyTag; saveConfig({ selected: bogdyTag }); show('play'); };
-        actions.append(rm, pl);
-      } else {
-        const rel = releases.find((r) => r.tag === bogdyTag);
-        const ins = document.createElement('button'); ins.className = 'ghost'; ins.disabled = !(rel?.installable) || busy.has(bogdyTag);
-        ins.textContent = rel?.installable ? t('install') : t('noZip');
-        ins.onclick = () => install(bogdyTag);
-        actions.append(ins);
-      }
-    }
+    // No internal install/play/remove actions for the upstream Bogdy card.
     if (b.releases_url) actions.append(extBtn(t('act.releases'), 'ext:' + b.releases_url));
     if (b.repo_url) actions.append(extBtn(t('act.source'), 'ext:' + b.repo_url));
     actions.append(extBtn(t('act.activity'), 'act:' + b.id));
     const bar = document.createElement('div'); bar.className = 'bar';
-    if (b.bogdy && bogdyTag) { bar.id = `bar-${bogdyTag.replaceAll('.', '_')}`; bar.hidden = !busy.has(bogdyTag); } else bar.hidden = true;
+    bar.hidden = true;
     bar.append(document.createElement('div'));
     card.append(left, actions, bar);
     if (b.summary) {
@@ -1186,7 +1174,7 @@ async function addToSunshine() {
 
 // Launcher 0.2.1: the F1 menu's settings, all of them and the same file; what is kept of the preparation.
 const RECOMMENDED = {
-  VICTORY_MENU_PICTURE: 'series-s-fsr', VICTORY_MENU_FSR_QUALITY: 'quality', VICTORY_FSR_VERSION: '',VICTORY_MENU_FRAMEGEN: '2', VICTORY_ANISOTROPY: '16',
+  VICTORY_MENU_PICTURE: 'series-s-fsr', VICTORY_MENU_FSR_QUALITY: 'quality', VICTORY_FSR_VERSION: '',VICTORY_MENU_FRAMEGEN: '0', VICTORY_ANISOTROPY: '16',
   VICTORY_FPS_LINE: '1', VICTORY_PANEL: '0', VICTORY_AMBIENT_FLOOR: '0',VICTORY_FULLSCREEN: '', VICTORY_MOUSE_CAPTURE: '', VICTORY_IME_ENGLISH: '',
   VICTORY_MOUSE_SENSITIVITY: '1', VICTORY_MOUSE_INVERT_Y: '0', VICTORY_FPS_CAP: '', VICTORY_DISCORD_PRESENCE: '',
   VICTORY_KEY_A: '', VICTORY_KEY_B: '', VICTORY_KEY_X: '', VICTORY_KEY_Y: '', VICTORY_PAD_A: '', VICTORY_PAD_B: '', VICTORY_PAD_X: '', VICTORY_PAD_Y: '',
@@ -1278,10 +1266,10 @@ Object.assign(STRINGS.en, {
   'tier.8': 'Recommended profile: an 8 GB card ({vram} GB). The same picture, with more VRAM left free against stutters.',
   'tier.low': 'Recommended profile: a card under 8 GB ({vram} GB). A lighter FSR and less room for textures; the port is not made for this size.',
   'pc.apply': 'Apply this profile',
-  'pc.unmeasured': 'A recommendation, not a measurement: the port has only been tested on a Ryzen 5 3600X with an RX 9060 XT 16 GB and 48 GB of RAM. There are no numbers for other cards yet; if something runs worse, go back to "Recommended" in Settings. It changes only the picture, FSR, frame generation, filtering and the room for textures.',
+  'pc.unmeasured': 'A recommendation, not a measurement. This build is fitted for a Ryzen 5 7600X with an RX 9060 XT 16 GB; other PCs have no measured numbers yet. If something runs worse, use Recommended in Tuning. On current builds it only applies settings the build actually reads — picture, frame generation and ray tracing live in the F10 menu and the FG/RT switches on the Launch Deck.',
   'note.ram.16': 'You have {ram} GB of RAM: the game commits 9 to 12 GB. With 16 GB or less close the browser and other programs before playing, and let Windows manage the page file; there can be stutters and crashes.',
-  'note.ram.32': 'You have {ram} GB of RAM: enough, but the game commits 9 to 12 GB. Close a browser with many tabs or other big programs. (The test PC has 48 GB.)',
-  'note.try.x': 'You have {cores} cores and {vram} GB of VRAM, more than the test PC: you can try the picture "1440p (1080p scene) + AMD FSR" in Play. It is not measured on your PC; if it runs worse, go back to Series S + FSR.',
+  'note.ram.32': 'You have {ram} GB of RAM: enough, but the game commits 9 to 12 GB. Close a browser with many tabs or other big programs.',
+  'note.try.x': 'You have {cores} cores and {vram} GB of VRAM: you can try the picture "1440p (1080p scene) + AMD FSR" in Play. It is not measured on your PC; if it runs worse, go back to Series S + FSR.',
   'why.room.full': '80 % of the VRAM for textures, the default (measured with 16 GB).',
   'clean.note': 'Only what is safe to delete: versions not chosen, unfinished downloads, logs older than 30 days and preparation marks of versions that are gone. Never the saved games, the settings or the shader caches. Nothing can be deleted while the game is open.',
   'kind.marks': 'preparation marks of versions no longer installed',
@@ -1400,7 +1388,7 @@ Object.assign(STRINGS.en, {
   'own.note': "This version carries the texture tables inside it and makes its pipelines in the game. The picture options (FSR, DLSS, frame generation, FPS cap) are in the game's own menu and are kept beside your saved games; here the console (Series S or X) of the chosen picture is what counts.",
   'cache.ingame': 'Pipelines made and kept by the game: {mb} (last time: {when})',
   'cache.ingame.first': 'No pipelines kept yet: the first session makes them all before the game takes input (wait for the count at the top to finish; it takes a few minutes and is done once).',
-  'size.engine': 'Shaders and pipelines (beta23 on)',
+  'size.engine': 'Shaders and pipelines (current builds)',
   'pp.firststart': 'Pipelines made', 'pp.firststart.info': 'The first session with this version makes every pipeline before the game takes input: wait for the count at the top to finish (a few minutes, once).',
   'pp.dlls': "The version's DLLs are all there", 'pp.dlls.warn': 'DLLs of this version are missing: {files}. The game may not start: uninstall it and install it again (and check whether the antivirus took them).',
   'pp.dlls.ask': 'Missing DLLs: {files}. The game will most likely not start; install the version again. Try to play anyway?',
@@ -1418,7 +1406,7 @@ Object.assign(STRINGS.en, {
   'fail.src.script': 'Start', 'fail.src.log': "Game log (end)", 'fail.src.console': "Game console (end)",
   'fail.help': 'If you do not know what to do, copy these lines and share them on Discord.',
   'cap.own': "FPS cap: in this version it is set in the game's own menu (F1).",
-  's.intro': 'Skip intro', 's.intronote': 'From beta23: the game starts without the intro. Off by default.',
+  's.intro': 'Skip intro', 's.intronote': 'The game starts without the intro. Off by default.',
   'f1.own': "In this version the picture, AMD FSR, frame generation, texture filtering, mouse, keyboard, gamepad and Discord are chosen in the game's own menu (F1) and kept beside your saved games.",
   'f1.own.switches': "In this version the picture, AMD FSR, texture filtering, mouse, keyboard, gamepad and Discord are chosen in the game's own menu (F1) and kept beside your saved games, except the Play page's frame generation, HDR and image quality, which override the F1 menu.",
   'profile.own': "In this version profiles change nothing: everything is chosen in the game's own menu (F1).",
@@ -1556,7 +1544,7 @@ Object.assign(STRINGS.en, {
   'st.purged': 'Deleted: {size} freed',
   'st.caches': 'Game cache',
   'st.cachenote': 'Translated shaders, pipelines and decoded textures. Deleting it frees space or fixes a damaged cache; your saved games and settings are not touched. The next start prepares the shaders again and takes much longer (once).',
-  'st.c.engine': 'Shaders, pipelines and textures (V1 and beta23 on)', 'st.c.preload': 'Shaders and pipelines of the betas before beta23', 'st.c.old': 'Cache of the first betas',
+  'st.c.engine': 'Current shader, pipeline and texture cache', 'st.c.preload': 'Older preloaded shader/pipeline cache', 'st.c.old': 'Legacy cache from earlier builds',
   'st.saves': 'Saved games',
   'st.savesnote': "The saves and the game's local storage. The launcher never deletes them: a restore first backs up the current ones and moves them aside.",
   'st.settings': 'Settings file (F1 menu)',
@@ -1721,7 +1709,7 @@ Object.assign(STRINGS.en, {
 });
 
 // Fork: AMD-only. The vendor picker and NVIDIA panel are gone; the backend forces
-// AMD (effective_vendor) and pins frame generation off (the 9060 XT profile).
+// AMD (effective_vendor) and defaults frame generation off (the 9060 XT profile).
 function renderGpu() {
   if (!state || !state.gpu) return;
   const g = state.gpu;
