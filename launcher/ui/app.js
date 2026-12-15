@@ -8,7 +8,7 @@ const $$ = (s) => [...document.querySelectorAll(s)];
 const STRINGS = {
   en: {
     'nav.play': 'Launch Deck', 'nav.versions': 'Build Library', 'nav.settings': 'Tuning', 'nav.news': 'News',
-    'hero.sub': 'Fitted for RX 9060 XT 16 GB · Ryzen 5 7600X', 'deck.title': 'Launch Deck', 'deck.ready': 'Your 9060 XT preset is loaded. Pick a build and go.', 'play.version': 'Build', 'play.picture': 'Render preset', 'play.button': 'LAUNCH',
+    'hero.sub': 'Fitted for RX 9060 XT 16 GB · Ryzen 5 7600X', 'deck.title': 'Launch Deck', 'deck.ready': 'Your 9060 XT preset is loaded. Pick a build and go.', 'play.version': 'Build', 'play.picture': 'Render preset', 'play.button': 'Launch',
     'pic.game': 'As the in-game menu says (F10)', 'pic.1440': '1440p (1080p scene)', 'pic.native': 'Native 1440p', 'pic.fsr': 'Series S + AMD FSR · recommended',
     'pic.s': 'Series S without FSR', 'pic.x': 'Series X (game default)', 'pic.1080fsr': '1440p (1080p scene) + AMD FSR',
     's.hdr': 'HDR (automatic when Windows is in HDR)', 'play.quality': 'Upscale quality', 'q.perf': 'Performance (AMD FSR)', 'q.native': 'Quality (native, fewer FPS)', 'q.native22': 'Quality (FSR Quality, 1/1.5)',
