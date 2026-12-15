@@ -12,6 +12,9 @@ pub const LOW_COMMIT_MB: u64 = 8 * 1024;
 /// Free space on the caches' drive below this is warned about (GiB): a preparation writes
 /// about a gigabyte of shaders and the page file may have to grow on the same drive.
 pub const LOW_DISK_GB: u64 = 10;
+/// Total page file below this is warned about (MiB): the game commits 9 to 12 GB,
+/// and a small or fixed page file leaves commit room short even on a 32 GB PC.
+pub const LOW_PAGEFILE_MB: u64 = 8 * 1024;
 
 /// What was read; `None`: no answer (shown as unknown, never as a problem).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -22,6 +25,10 @@ pub struct Facts {
     pub free_disk_gb: Option<u64>,
     pub free_ram_mb: Option<u64>,
     pub commit_free_mb: Option<u64>,
+    /// Total page file size (MiB); `None`: no answer.
+    pub pagefile_mb: Option<u64>,
+    /// Hardware-accelerated GPU scheduling is on; `None`: the driver default, unknown.
+    pub hags: Option<bool>,
     /// The launcher prepared the chosen version for the mode it would start in; `None`: no version chosen.
     pub prepared: Option<bool>,
     pub driver: Option<bool>,
@@ -134,6 +141,8 @@ pub fn checks(f: &Facts) -> Vec<Check> {
         line("disk", level(f.free_disk_gb.map(|g| g >= LOW_DISK_GB), "warn"), f.free_disk_gb),
         line("ram", level(f.free_ram_mb.map(|m| m >= LOW_FREE_RAM_MB), "warn"), gib(f.free_ram_mb)),
         line("commit", level(f.commit_free_mb.map(|m| m >= LOW_COMMIT_MB), "warn"), gib(f.commit_free_mb)),
+        line("pagefile", level(f.pagefile_mb.map(|m| m >= LOW_PAGEFILE_MB), "warn"), gib(f.pagefile_mb)),
+        line("hags", level(f.hags, "warn"), None),
         // Not prepared is no fault: the start prepares first, and says how long it takes
         // (the launcher's preparation, or the game's own first start).
         line(if f.pipelines_in_game && !f.prepare_first { "firststart" } else { "prepared" }, level(f.prepared, "info"), None),
@@ -171,6 +180,8 @@ mod tests {
             free_disk_gb: Some(200),
             free_ram_mb: Some(30 * 1024),
             commit_free_mb: Some(40 * 1024),
+            pagefile_mb: Some(32 * 1024),
+            hags: Some(true),
             prepared: Some(true),
             driver: Some(true),
             pipelines_in_game: false,
@@ -193,7 +204,7 @@ mod tests {
     #[test]
     fn should_say_nothing_is_wrong_when_the_pc_is_ready() {
         let list = checks(&fine());
-        assert_eq!(list.len(), 7);
+        assert_eq!(list.len(), 9);
         assert!(list.iter().all(|c| c.level == "ok"), "{list:?}");
         assert!(!blocked(&list));
     }
@@ -209,6 +220,8 @@ mod tests {
             free_disk_gb: Some(3),
             free_ram_mb: Some(2 * 1024),
             commit_free_mb: Some(4 * 1024),
+            pagefile_mb: Some(1024),
+            hags: Some(false),
             prepared: Some(false),
             driver: Some(false),
             pipelines_in_game: false,
@@ -219,7 +232,7 @@ mod tests {
         });
         assert!(!blocked(&bad));
         assert_eq!(level_of(&bad, "gpu"), "warn");
-        for code in ["folder", "disk", "ram", "commit", "driver"] {
+        for code in ["folder", "disk", "ram", "commit", "pagefile", "hags", "driver"] {
             assert_eq!(level_of(&bad, code), "warn", "{code}");
         }
         assert_eq!(level_of(&bad, "prepared"), "info");
@@ -235,6 +248,12 @@ mod tests {
         // The numbers the page names, in GiB.
         assert_eq!(under.iter().find(|c| c.code == "commit").and_then(|c| c.value), Some(7));
         assert_eq!((LOW_FREE_RAM_MB, LOW_COMMIT_MB), (6 * 1024, 8 * 1024));
+        // The page file line follows the same edge rule, in GiB.
+        let at = checks(&Facts { pagefile_mb: Some(LOW_PAGEFILE_MB), ..fine() });
+        let under = checks(&Facts { pagefile_mb: Some(LOW_PAGEFILE_MB - 1), ..fine() });
+        assert_eq!((level_of(&at, "pagefile"), level_of(&under, "pagefile")), ("ok", "warn"));
+        assert_eq!(under.iter().find(|c| c.code == "pagefile").and_then(|c| c.value), Some(7));
+        assert_eq!(LOW_PAGEFILE_MB, 8 * 1024);
     }
 
     #[test]
@@ -247,7 +266,7 @@ mod tests {
         assert_eq!(first.iter().find(|c| c.code == "dlls").map(|c| c.files.clone()), Some(vec!["SDL3.dll"]));
         let later = checks(&Facts { pipelines_in_game: true, prepared: Some(true), missing_dlls: Some(Vec::new()), ..fine() });
         assert!(later.iter().all(|c| c.level == "ok"), "{later:?}");
-        assert_eq!(later.len(), 8);
+        assert_eq!(later.len(), 10);
         // A new program with pipelines listed already: its own preparation runs first, said as such.
         let again = checks(&Facts { pipelines_in_game: true, prepared: Some(false), prepare_first: true, missing_dlls: Some(Vec::new()), ..fine() });
         assert!(again.iter().all(|c| c.code != "firststart"), "{again:?}");
@@ -256,8 +275,8 @@ mod tests {
 
     #[test]
     fn should_show_unknown_and_not_warn_when_a_fact_could_not_be_read() {
-        let list = checks(&Facts { free_disk_gb: None, free_ram_mb: None, commit_free_mb: None, prepared: None, driver: None, ..fine() });
-        for code in ["disk", "ram", "commit", "prepared", "driver"] {
+        let list = checks(&Facts { free_disk_gb: None, free_ram_mb: None, commit_free_mb: None, pagefile_mb: None, hags: None, prepared: None, driver: None, ..fine() });
+        for code in ["disk", "ram", "commit", "pagefile", "hags", "prepared", "driver"] {
             assert_eq!(level_of(&list, code), "unknown", "{code}");
         }
         assert!(!blocked(&list));
@@ -268,7 +287,7 @@ mod tests {
         let good = GameFiles { ttpf_bytes: Some(TTPF_BYTES), appdata0: true };
         let ok = checks(&Facts { game_files: Some(good.clone()), ..fine() });
         assert_eq!((level_of(&ok, "ttpf"), level_of(&ok, "appdata0")), ("ok", "ok"));
-        assert_eq!(ok.len(), 9);
+        assert_eq!(ok.len(), 11);
         let missing = checks(&Facts { game_files: Some(GameFiles { ttpf_bytes: None, appdata0: false }), ..fine() });
         assert_eq!((level_of(&missing, "ttpf"), level_of(&missing, "appdata0")), ("warn", "warn"));
         assert!(!blocked(&missing));

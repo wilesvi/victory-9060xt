@@ -274,6 +274,21 @@ pub fn memory_now() -> Option<(u64, u64)> {
     Some((mem.ullAvailPhys >> 20, mem.ullAvailPageFile >> 20))
 }
 
+/// The total page file size in MiB: the commit limit (RAM and page files
+/// together) less the physical RAM; `None` without an answer.
+pub fn pagefile_mb() -> Option<u64> {
+    let mut mem = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: our structure with its length set.
+    unsafe { GlobalMemoryStatusEx(&mut mem) }.ok()?;
+    Some((mem.ullTotalPageFile.saturating_sub(mem.ullTotalPhys)) >> 20)
+}
+
+/// Hardware-accelerated GPU scheduling: HwSchMode 2 on, 1 off (absent: the
+/// driver's default, so unknown).
+pub fn hags() -> Option<bool> {
+    reg_dword(HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers", "HwSchMode").map(|v| v == 2)
+}
+
 /// Whether a graphics card with a driver of its own answers (DXGI alone, no device is made):
 /// `Some(false)` when Windows offers only its software adapter; `None` without an answer.
 pub fn driver_present() -> Option<bool> {
@@ -315,8 +330,7 @@ pub fn read() -> PcInfo {
     if unsafe { GlobalMemoryStatusEx(&mut mem) }.is_ok() {
         info.ram_mb = mem.ullTotalPhys >> 20;
     }
-    // Hardware-accelerated GPU scheduling: HwSchMode 2 on, 1 off (absent: the driver's default, unknown).
-    info.hags = reg_dword(HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers", "HwSchMode").map(|v| v == 2);
+    info.hags = hags();
     // Game Mode is on unless the player turned it off.
     info.game_mode = Some(reg_dword(HKEY_CURRENT_USER, r"Software\Microsoft\GameBar", "AutoGameModeEnabled").is_none_or(|v| v != 0));
     info.free_disk_gb = crate::local_app_data().ok().and_then(|p| free_gb(&p));
