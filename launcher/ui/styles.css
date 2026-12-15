@@ -56,7 +56,7 @@ button:disabled { cursor: not-allowed; }
 .brand { display: flex; align-items: center; gap: 12px; font-family: var(--mono); font-size: 11px;
   font-weight: 700; letter-spacing: .22em; color: var(--ivory); }
 .brand em { font-style: normal; color: var(--sky); margin-left: 10px; }
-.vi-mark { display: block; width: 26px; height: 26px; object-fit: cover; border-radius: 6px; pointer-events: none;
+.vi-mark { display: block; width: 30px; height: 30px; object-fit: contain; border-radius: 7px; background: #07080a; pointer-events: none;
   filter: drop-shadow(0 0 6px rgba(0, 123, 255, .5)); }
 .win-buttons { display: flex; height: 100%; }
 .win-buttons button { width: 46px; height: 100%; border: 0; background: transparent;
@@ -92,8 +92,8 @@ main { flex: 1; min-width: 0; overflow: auto; padding: 26px 34px 42px; }
 /* Deck header */
 #view-play { max-width: 1180px; }
 .hero { display: grid; grid-template-columns: 92px minmax(0, 1fr) auto; align-items: center; gap: 24px; margin: 2px 0 22px; }
-.hero-logo { display: block; width: 92px; height: 92px; object-fit: cover; border-radius: 16px; pointer-events: none;
-  border: 1px solid var(--hairline); background: #000;
+.hero-logo { display: block; width: 92px; height: 92px; object-fit: contain; border-radius: 16px; pointer-events: none;
+  border: 1px solid var(--hairline); background: #07080a;
   box-shadow: 0 0 0 4px var(--bg), 0 0 26px rgba(0, 123, 255, .28); }
 .hero-copy { min-width: 0; }
 .hero h1 { margin: 4px 0 0; font: 800 34px/1.1 var(--sans); letter-spacing: .01em;
