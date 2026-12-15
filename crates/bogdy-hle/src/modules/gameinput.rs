@@ -419,8 +419,16 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
+// Adapted from vodka 0.7.5 `30e05ef` (Beer-by-Foxhound 58ac30e,
+// GPL-3.0-or-later). Require both buttons on one routed pad. Report the
+// held action just like F10 so the menu owns the rising edge and the hold
+// after closing.
+fn menu_chord(pads: &[Option<PadState>; PADS], hid: Option<PadState>) -> bool {
+    pads.iter().chain([&hid]).flatten().any(|pad| pad.buttons & (VIEW | MENU) == (VIEW | MENU))
+}
+
 /// Menu inputs held on the host's pads (joined) and keyboard.
-fn menu_held(pad: &PadState, keys: &[KeyState], back: u32) -> u32 {
+fn menu_held(pad: &PadState, keys: &[KeyState], back: u32, chord: bool) -> u32 {
     use crate::settings as menu;
     // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down.
     const KEYS: [(u8, u32); 11] = [
@@ -456,7 +464,33 @@ fn menu_held(pad: &PadState, keys: &[KeyState], back: u32) -> u32 {
             held |= action;
         }
     }
+    if chord {
+        held |= menu::TOGGLE;
+    }
     held | back
+}
+
+#[test]
+fn view_and_menu_have_the_same_toggle_edges_as_f10() {
+    use crate::settings::TOGGLE;
+    let pad = |buttons| Some(PadState { buttons, ..Default::default() });
+    let mut pads = [None; PADS];
+    pads[0] = pad(VIEW);
+    assert!(!menu_chord(&pads, pad(MENU)));
+    assert!(menu_chord(&pads, pad(VIEW | MENU)));
+    let both = VIEW | MENU;
+    let mut previous = 0;
+    let edges = [VIEW, MENU, both, both, both, VIEW, both, 0, both].map(|buttons| {
+        pads[0] = pad(buttons);
+        let held = menu_held(&pads[0].unwrap(), &[], 0, menu_chord(&pads, None));
+        let keys = [KeyState { virtual_key: 0x79, ..Default::default() }];
+        let f10 = if buttons == both { &keys[..] } else { &[] };
+        assert_eq!(held, menu_held(&PadState::default(), f10, 0, false));
+        let pressed = held & !previous;
+        previous = held;
+        pressed
+    });
+    assert_eq!(edges, [0, 0, TOGGLE, 0, 0, 0, TOGGLE, 0, TOGGLE]);
 }
 
 fn menu_back_buttons(pads: &[Option<PadState>; PADS], hid: Option<PadState>) -> u32 {
@@ -532,10 +566,10 @@ fn menu_back_sources_remain_distinct() {
     let esc = [KeyState { virtual_key: 0x1B, ..KeyState::default() }];
     let pad = PadState { buttons: B, ..PadState::default() };
     let mut pads = [None; PADS];
-    assert_eq!(menu_held(&PadState::default(), &esc, menu_back_buttons(&pads, None)), menu::BACK);
+    assert_eq!(menu_held(&PadState::default(), &esc, menu_back_buttons(&pads, None), false), menu::BACK);
     pads[0] = Some(pad);
-    assert_eq!(menu_held(&pad, &[], menu_back_buttons(&pads, None)), menu::PAD_BACK);
-    assert_eq!(menu_held(&pad, &esc, menu_back_buttons(&pads, None)), menu::BACK | menu::PAD_BACK);
+    assert_eq!(menu_held(&pad, &[], menu_back_buttons(&pads, None), false), menu::PAD_BACK);
+    assert_eq!(menu_held(&pad, &esc, menu_back_buttons(&pads, None), false), menu::BACK | menu::PAD_BACK);
     pads[2] = Some(pad);
     assert_eq!(menu_back_buttons(&pads, Some(pad)), menu::PAD_BACK * 0b10101);
     pads[0] = None;
@@ -543,8 +577,8 @@ fn menu_back_sources_remain_distinct() {
 }
 
 /// While the settings menu takes the input the title gets a pad at rest and no keys.
-fn menu_input(pad: PadState, mut keys: Vec<KeyState>, back: crate::settings::BackPads) -> (PadState, Vec<KeyState>) {
-    let held = menu_held(&pad, &keys, back.held);
+fn menu_input(pad: PadState, mut keys: Vec<KeyState>, back: crate::settings::BackPads, chord: bool) -> (PadState, Vec<KeyState>) {
+    let held = menu_held(&pad, &keys, back.held, chord);
     let anything = !keys.is_empty() || pad.pressed();
     let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
     let taken = crate::settings::input_with_pad_ids(held, anything, &raw_vks, back.ids);
@@ -1713,7 +1747,8 @@ impl Hub {
         } else {
             Default::default()
         };
-        let (mut pad, keys) = menu_input_held(host_pad, perf_key(keys), back);
+        let chord = host_pad.buttons & (VIEW | MENU) == (VIEW | MENU) && menu_chord(&pads, hid_ps_pad);
+        let (mut pad, keys) = menu_input_held(host_pad, perf_key(keys), back, chord);
         // The gamepad remaps (`padmap`, `VICTORY_PAD_*`): after the menu,
         // which reads the buttons as they are.
         padmap::apply(&mut pad);
@@ -2724,7 +2759,7 @@ mod extended_scan_tests {
 /// VIctory Bogdy: Bogdy Menu's hold (`crate::menu_hold`): the pad buttons it
 /// names are released and, with its keyboard bit, the navigation keys taken
 /// away, before the layer's menu and the title see the poll.
-fn menu_input_held(mut pad: PadState, mut keys: Vec<KeyState>, back: crate::settings::BackPads) -> (PadState, Vec<KeyState>) {
+fn menu_input_held(mut pad: PadState, mut keys: Vec<KeyState>, back: crate::settings::BackPads, chord: bool) -> (PadState, Vec<KeyState>) {
     use crate::menu_hold as hold;
     const BITS: [(u32, u32); 7] = [
         (hold::XINPUT_DPAD_UP, UP),
@@ -2740,5 +2775,5 @@ fn menu_input_held(mut pad: PadState, mut keys: Vec<KeyState>, back: crate::sett
         pad.buttons &= !hold::pad_bits(mask, &BITS);
         keys.retain(|k| !hold::hides_key(mask, k.virtual_key));
     }
-    menu_input(pad, keys, back)
+    menu_input(pad, keys, back, chord)
 }

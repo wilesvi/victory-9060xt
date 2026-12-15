@@ -13312,31 +13312,17 @@ impl HostList {
         }
         let at = *used;
         *used += room;
-        // Read as a constant buffer (a root view) and through a raw view (a
-        // table's constants): every read state a shader's buffer takes on this
-        // command list type (Issue #206: omit PIXEL_SHADER_RESOURCE on COMPUTE).
-        let constants = if self.compute {
-            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
-                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-        } else {
-            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
-                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-                | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
-        };
         self.note_gpu_work();
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         unsafe {
-            if *readable {
-                self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
-            }
-            // What shaders of this list wrote to the copy before, first.
-            self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                ..Default::default()
-            }]);
+            // Scoped enhanced barriers (vodka 0.7.5 rain fix): a legacy UAV
+            // barrier does not establish SYNC_COPY / ACCESS_COPY_SOURCE
+            // visibility after compute UAV writes, so promoted 4-byte GPU
+            // counters read stale zeros.
+            crate::barriers::card_copy_before(self, Some(&shadow.buffer), buffer, *readable);
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
-            self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
+            crate::barriers::card_copy_after(self, Some(&shadow.buffer), buffer);
             *readable = true;
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
                 std::ptr::from_ref(shadow) as usize,
@@ -16207,6 +16193,8 @@ impl Host {
             {
                 let _zone = bogdy_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
+                #[cfg(windows)]
+                leave_dxgi_fullscreen(&p.swap_chain);
                 if xefg {
                     crate::xefg::before_present();
                 }
@@ -16249,6 +16237,11 @@ impl Host {
         // SAFETY: plain object creation for our window.
         unsafe {
             let mut factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            // Adapted from vodka 0.7.5 `30e05ef` (Beer-by-Foxhound b001b2f,
+            // GPL-3.0-or-later). Streamline's proxy may accept the association
+            // without forwarding it, so keep the plain factory too.
+            #[cfg(windows)]
+            let plain = factory.clone();
             // Intel's XeSS frame generation swap chain when requested (`BOGDY_XESS_FG=2..4`);
             // otherwise Streamline's factory proxy, else our plain swap chain.
             if !crate::xefg::on() {
@@ -16329,13 +16322,24 @@ impl Host {
             // state, where a flip-model swap chain presents nothing until
             // its buffers are made again for the screen; ours follow the
             // title's picture. The layer takes the key itself
-            // ([`alt_enter`]). On the factory the swap chain names as its
-            // parent, which is the one whose association counts.
-            let associated = swap_chain
-                .GetParent::<IDXGIFactory1>()
-                .and_then(|parent| parent.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER));
-            if let Err(e) = associated {
-                tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
+            // ([`alt_enter`]). Address the proxy directly, even if GetParent
+            // reports the plain factory or fails.
+            if let Err(e) = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER) {
+                tracing::warn!(error = %e, "window: could not disable Alt+Enter on the swap chain factory");
+            }
+            #[cfg(windows)]
+            if plain.as_raw() != factory.as_raw()
+                && let Err(e) = plain.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)
+            {
+                tracing::warn!(error = %e, "window: could not disable Alt+Enter on the system DXGI factory");
+            }
+            // XeSS creates its own swap chain and can have a separate parent.
+            if crate::xefg::on()
+                && let Ok(parent) = swap_chain.GetParent::<IDXGIFactory1>()
+                && parent.as_raw() != factory.as_raw()
+                && let Err(e) = parent.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)
+            {
+                tracing::warn!(error = %e, "window: could not disable Alt+Enter on the swap chain parent");
             }
             SWAPCHAIN_SIZE.store(
                 (u64::from(width) << 32) | u64::from(height),
@@ -16589,6 +16593,39 @@ fn window_gone(hwnd: HWND) {
             // SAFETY: ends our own process, with no DLL teardown.
             let _ = unsafe { TerminateProcess(GetCurrentProcess(), 1) };
         }
+    }
+}
+
+/// The window thread only requests a check. Keep DXGI calls on the presenter
+/// thread, with just one relaxed load on frames without window events
+/// (vodka 0.7.5 `30e05ef`, Beer-by-Foxhound b001b2f).
+#[cfg(windows)]
+static CHECK_FULLSCREEN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+fn exclusive_after_event(pending: &AtomicBool, query: impl FnOnce() -> Option<bool>) -> bool {
+    if !pending.load(Ordering::Relaxed) {
+        return false;
+    }
+    pending.store(false, Ordering::Relaxed);
+    query() == Some(true)
+}
+
+#[cfg(windows)]
+fn leave_dxgi_fullscreen(swap_chain: &IDXGISwapChain3) {
+    let exclusive = exclusive_after_event(&CHECK_FULLSCREEN, || {
+        let mut full = windows::core::BOOL(0);
+        // SAFETY: a live swap chain and a writable BOOL. Request no output interface.
+        unsafe { swap_chain.GetFullscreenState(Some(&mut full), None) }.ok()?;
+        Some(full.as_bool())
+    });
+    if !exclusive {
+        return;
+    }
+    // SAFETY: the presenter owns the swap chain. Windowed mode takes no target.
+    match unsafe { swap_chain.SetFullscreenState(false, None) } {
+        Ok(()) => tracing::info!("display mode: left DXGI exclusive fullscreen"),
+        Err(e) => tracing::warn!(error = %e, "display mode: could not leave DXGI exclusive fullscreen"),
     }
 }
 
@@ -17572,6 +17609,10 @@ pub fn display_mode_status() -> String {
 /// generation (made for the picture's size) is told anything.
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
     let shown = SHOWN_IN.load(Ordering::Acquire);
+    #[cfg(windows)]
+    if shown != 0 && hwnd as usize == shown && matches!(message, WM_ACTIVATE | WM_SIZE) {
+        CHECK_FULLSCREEN.store(true, Ordering::Relaxed);
+    }
     if message == WM_APP_BORDERLESS && hwnd as usize == shown {
         if wparam == REFIT {
             refit_borderless(HWND(hwnd));
@@ -17911,7 +17952,7 @@ fn switch_borderless(hwnd: HWND) {
                 (None, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED)
             };
             let _ = SetWindowPos(hwnd, z_after, 0, 0, 0, 0, flags);
-            tracing::debug!("display mode: window restored to windowed");
+            tracing::info!("display mode: window restored to windowed");
             return;
         }
         let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
@@ -18068,7 +18109,7 @@ fn fit_borderless(hwnd: HWND) -> Option<Fit> {
         } else {
             hide_backdrop();
         }
-        tracing::debug!(
+        tracing::info!(
             left = m.left + ox,
             top = m.top + oy,
             width = fit_w,
@@ -18870,6 +18911,19 @@ mod borderless_tests {
         ASKED_BORDERLESS, ASKED_WINDOWED, Borderless, PerMonitorDpiAwareness, fit_aspect,
         startup_borderless,
     };
+
+    #[cfg(windows)]
+    #[test]
+    fn dxgi_recovery_queries_once_per_event_and_requires_exclusive_mode() {
+        use super::{AtomicBool, Ordering, exclusive_after_event};
+        let pending = AtomicBool::new(false);
+        for state in [None, Some(false), Some(true)] {
+            assert!(!exclusive_after_event(&pending, || panic!("unexpected DXGI query")));
+            pending.store(true, Ordering::Relaxed);
+            assert_eq!(exclusive_after_event(&pending, || state), state == Some(true));
+            assert!(!pending.load(Ordering::Relaxed));
+        }
+    }
 
     #[test]
     fn fit_aspect_letterboxes_and_pillarboxes_cleanly() {

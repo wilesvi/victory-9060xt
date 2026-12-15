@@ -1368,6 +1368,12 @@ fn wait_for_writer(stripe: &std::sync::atomic::AtomicU64, observed: u64) {
     }
 }
 
+/// Spin iterations before yielding or parking in `WaitOnAddress` under burst
+/// descriptor write contention: keeps fast cache-miss retries without burning
+/// SMT sibling cores on <=16T CPUs when a writer is preempted (vodka 0.7.4).
+const READ_RECORD_YIELD: u32 = 64;
+const READ_RECORD_SPINS: u32 = 128;
+
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
@@ -1397,7 +1403,7 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
                 }
                 return words;
             }
-        } else if spins >= 32 {
+        } else if spins >= READ_RECORD_SPINS {
             wait_for_writer(stripe, before);
             spins = 0;
         }
@@ -1406,7 +1412,11 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
         {
             again = true;
         }
-        std::hint::spin_loop();
+        if spins == READ_RECORD_YIELD {
+            std::thread::yield_now();
+        } else {
+            std::hint::spin_loop();
+        }
     }
 }
 

@@ -107,7 +107,7 @@ impl Live {
 }
 
 const SHARDS: usize = 64;
-const TRACK_CACHE_LEN: usize = 256;
+const TRACK_CACHE_LEN: usize = 4096;
 const VIEW_CACHE_LEN: usize = 64;
 
 #[derive(Default)]

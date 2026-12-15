@@ -704,6 +704,16 @@ fn boost_level_for(asked: Option<&str>) -> i32 {
     }
 }
 
+/// The thread-priority level a demand translator runs at while a submission
+/// waits for it (0 = normal floor): `BOGDY_DSTORAGE_PRIORITY=match` mirrors it.
+pub(crate) fn translator_priority() -> i32 {
+    if priority_mode() == PriorityMode::Demand {
+        boost_level()
+    } else {
+        0
+    }
+}
+
 fn boost_level() -> i32 {
     static LEVEL: OnceLock<i32> = OnceLock::new();
     *LEVEL.get_or_init(|| {

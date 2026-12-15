@@ -46,6 +46,12 @@ pub use cores::{core_threads_main, core_threads_main_started, core_threads_title
 pub fn thin_submitting() -> bool {
     list::thin_submitting()
 }
+
+/// The thread-priority level demand translators run at while a submission
+/// waits for them (0 = normal floor); `BOGDY_DSTORAGE_PRIORITY=match` mirrors it.
+pub fn translator_priority() -> i32 {
+    list::translator_priority()
+}
 mod tdr;
 // VIctory Bogdy V2.0: AMD Radeon Anti-Lag 2 (AMD path only).
 pub mod antilag;

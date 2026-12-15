@@ -177,6 +177,20 @@ const NAMES: [&str; 10] = [
 ];
 const OPEN: usize = 0;
 const CLOSE: usize = 1;
+/// `BinkDoFrame` in [`NAMES`] (index 4 here; vodka-rdna has it at 3).
+const DO_FRAME: usize = 4;
+
+/// Decodes a skipped `movie`'s first frame into its frame buffers, once,
+/// before it is put on its last frame; whether it did (vodka-rdna pre.3).
+/// Without it the buffers stay zeroed — zero Y, Cr and Cb is a green
+/// picture, a green flash on the intro.
+fn prime(movie: usize) -> bool {
+    if ORIGINALS[DO_FRAME].load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    forward(DO_FRAME, movie, 0, 0, 0);
+    true
+}
 
 type Export = extern "system" fn(usize, usize, usize, usize) -> usize;
 
@@ -372,6 +386,9 @@ fn skipped(movie: usize) -> bool {
             }
             return false;
         }
+        // Decode the first frame before the movie is put on its last
+        // frame below, so the title draws a real frame, not a green one.
+        prime(movie);
         skip.checked = true;
     }
     // SAFETY: the title passes the handle the DLL opened; the DLL does not

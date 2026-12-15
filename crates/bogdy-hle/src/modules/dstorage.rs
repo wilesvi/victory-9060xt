@@ -751,7 +751,14 @@ fn amd_worker_priority() -> Option<i32> {
         if bogdy_gpu::vendor::card_vendor() != Some(bogdy_gpu::vendor::AMD) {
             return None;
         }
-        let p = worker_priority(std::env::var("BOGDY_DSTORAGE_PRIORITY").ok().as_deref());
+        let asked = std::env::var("BOGDY_DSTORAGE_PRIORITY").ok();
+        // `match` (vodka 0.7.4): run at the translators' demand level,
+        // normal floor. Explicit values keep their fixed mapping.
+        let p = if asked.as_deref().is_some_and(|v| v.trim().eq_ignore_ascii_case("match")) {
+            Some(bogdy_gpu::translator_priority().max(0))
+        } else {
+            worker_priority(asked.as_deref())
+        };
         if let Some(p) = p {
             tracing::info!(priority = p, "dstorage: worker thread priority (BOGDY_DSTORAGE_PRIORITY)");
         }

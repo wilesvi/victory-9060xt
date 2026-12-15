@@ -117,13 +117,22 @@ struct Slabs<H> {
     now: Option<Now<H>>,
 }
 
+/// The outcome of a placement: the placed copy (if any) and the heap it
+/// replaced, which the caller drops only after releasing the slabs lock —
+/// dropping an `ID3D12Heap` releases COM references and must not run under
+/// the lock (vodka-rdna `098203d`).
+struct Placing<H> {
+    result: Option<(H, u64, Placed)>,
+    gone: Option<H>,
+}
+
 impl<H: Clone> Slabs<H> {
     /// A heap and an offset in it, never placed before, for a buffer of
     /// `size` bytes, made by `make` if the last does not hold it; `None`
     /// for a copy to commit on its own.
     #[cfg(test)]
     fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
-        self.place_with(size, true, SLACK, make)
+        self.place_with(size, true, SLACK, make).result
     }
 
     fn place_with(
@@ -132,9 +141,9 @@ impl<H: Clone> Slabs<H> {
         allow_grow: bool,
         slack: u64,
         make: impl FnOnce() -> Option<H>,
-    ) -> Option<(H, u64, Placed)> {
+    ) -> Placing<H> {
         if size == 0 || size > LARGEST {
-            return None;
+            return Placing { result: None, gone: None };
         }
         let bytes = size.next_multiple_of(ALIGN);
         let counts = self.counts;
@@ -147,17 +156,23 @@ impl<H: Clone> Slabs<H> {
                 book: n.book.clone(),
                 bytes,
             };
-            return Some((n.heap.clone(), at, placed));
+            return Placing { result: Some((n.heap.clone(), at, placed)), gone: None };
         }
-        // The last heap is let go here: the copies in it hold it.
-        self.now = None;
+        // The last heap is let go here: the copies in it hold it. It is
+        // handed back in `gone` and dropped by the caller off-lock.
+        let gone = self.now.take().map(|n| n.heap);
         if !allow_grow || !may_grow_with_slack(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, slack) {
-            return None;
+            return Placing { result: None, gone };
         }
-        let heap = make()?;
+        let Some(heap) = make() else {
+            return Placing { result: None, gone };
+        };
         counts.kept.fetch_add(HEAP, Relaxed);
         let book = Arc::new(Book { counts });
-        let (at, end) = fit(0, bytes)?;
+        // `bytes <= LARGEST`, so a fresh heap always fits it.
+        let Some((at, end)) = fit(0, bytes) else {
+            return Placing { result: None, gone };
+        };
         counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed {
             book: book.clone(),
@@ -168,7 +183,7 @@ impl<H: Clone> Slabs<H> {
             next: end,
             book,
         });
-        Some((heap, at, placed))
+        Placing { result: Some((heap, at, placed)), gone }
     }
 }
 
@@ -202,7 +217,13 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
         return None;
     }
     let (allow_grow, slack) = growth();
-    SLABS.lock().unwrap_or_else(|e| e.into_inner()).place_with(size, allow_grow, slack, || make(false))
+    let placing = {
+        let mut slabs = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        slabs.place_with(size, allow_grow, slack, || make(false))
+    };
+    // Off-lock: the replaced heap is released here, not under `SLABS`.
+    drop(placing.gone);
+    placing.result
 }
 
 #[cfg(test)]
@@ -228,7 +249,13 @@ pub(crate) fn shadow_buffer(size: u64, shared: bool) -> Option<(windows::Win32::
     }
     let (heap, offset, placed) = if shared {
         let (allow_grow, slack) = growth();
-        SHARED.lock().unwrap_or_else(|e| e.into_inner()).place_with(size, allow_grow, slack, || make(true))?
+        let placing = {
+            let mut slabs = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+            slabs.place_with(size, allow_grow, slack, || make(true))
+        };
+        // Off-lock: the replaced heap is released here, not under `SHARED`.
+        drop(placing.gone);
+        placing.result?
     } else {
         place(size)?
     };
@@ -438,16 +465,16 @@ mod tests {
     fn over_target_reuses_current_slab_without_growing_a_new_one() {
         let c = counts();
         let mut slabs = Slabs::<u32> { counts: c, now: None };
-        let a = slabs.place_with(LARGEST, true, TIGHT_SLACK, || Some(1)).unwrap();
+        let a = slabs.place_with(LARGEST, true, TIGHT_SLACK, || Some(1)).result.unwrap();
         // Existing slab still has space even when growth is disallowed.
-        let b = slabs.place_with(LARGEST, false, TIGHT_SLACK, || unreachable!()).unwrap();
+        let b = slabs.place_with(LARGEST, false, TIGHT_SLACK, || unreachable!()).result.unwrap();
         assert_eq!((a.0, b.0), (1, 1));
         // Fill the rest of the first slab, then verify no new slab is created.
         let mut rest = Vec::new();
         for _ in 0..((HEAP / LARGEST) - 2) {
-            rest.push(slabs.place_with(LARGEST, false, TIGHT_SLACK, || unreachable!()).unwrap());
+            rest.push(slabs.place_with(LARGEST, false, TIGHT_SLACK, || unreachable!()).result.unwrap());
         }
-        assert!(slabs.place_with(LARGEST, false, TIGHT_SLACK, || unreachable!()).is_none());
+        assert!(slabs.place_with(LARGEST, false, TIGHT_SLACK, || unreachable!()).result.is_none());
         assert_eq!(c.kept.load(Relaxed), HEAP);
         drop((a, b, rest));
         assert_eq!(c.kept.load(Relaxed), 0);

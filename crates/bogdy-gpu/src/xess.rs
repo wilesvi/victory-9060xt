@@ -317,6 +317,7 @@ unsafe extern "C" fn log(message: *const std::ffi::c_char, level: i32) {
 fn preset(ratio: f32) -> (i32, &'static str) {
     match ratio {
         r if r <= 1.01 => (106, "native anti-aliasing"),
+        r if r <= 1.35 => (105, "ultra quality plus"),
         r if r <= 1.51 => (104, "ultra quality"),
         r if r <= 1.71 => (103, "quality"),
         r if r <= 2.01 => (102, "balanced"),
