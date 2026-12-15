@@ -1432,6 +1432,13 @@ fn burst_workers(cpus: usize) -> usize {
     (cpus / 2).saturating_sub(1).min(3)
 }
 
+/// Workers for a bounded streaming pool (vodka wave 2, GPL-3.0-or-later):
+/// two on a 6C/12T host, then one per four logical CPUs, clamped to 2..=4.
+/// The texture-event reader shards size themselves by this.
+pub(crate) fn pool_workers(logical: usize) -> usize {
+    if logical <= 12 { 2 } else { (logical / 4).clamp(2, 4) }
+}
+
 #[test]
 fn burst_workers_leave_capacity_for_gameplay_and_the_drain() {
     assert_eq!(burst_workers(1), 0);
