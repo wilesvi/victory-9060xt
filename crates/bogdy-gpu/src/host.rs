@@ -9111,13 +9111,12 @@ impl Host {
     /// lists submitted so far left it in to the copy destination layout
     /// where those do not hold a copy's write (`crate::barriers::bracket`),
     /// copies every upload in event order, and takes it back.
-    fn object_send(&self, number: u64, coalesce: Option<&mut PreludeSends>) {
+    fn object_send(&self, number: u64, mut coalesce: Option<&mut PreludeSends>) {
         let _zone = bogdy_tracy::zone!("object_send");
         let uploads = crate::texevents::take_objects();
         if uploads.is_empty() {
             return;
         }
-        let ahead = coalesce.is_none();
         self.graphics_send(crate::queues::SEND_OBJECT_TEXTURES, |t| uploads.iter().any(|u| t.textures.contains_key(&(std::sync::Arc::as_ptr(&u.host) as usize))));
         // Each texture is taken once to the copy layout and once out of it.
         let mut seen = std::collections::BTreeSet::new();
@@ -9127,10 +9126,12 @@ impl Host {
             if !seen.insert(std::sync::Arc::as_ptr(&u.host) as usize) {
                 continue;
             }
-            let (there, from) = crate::barriers::bracket(&u.host, crate::barriers::ACCESS_COPY_DEST);
-            to_copy.extend(there);
-            back.extend(from);
+            crate::barriers::append_bracket(&u.host, crate::barriers::ACCESS_COPY_DEST, &mut to_copy, &mut back);
         }
+        let coalesce = coalesce.filter(|_| {
+            crate::barriers::can_prepend_upload(&back, crate::barriers::scoped_barriers())
+        });
+        let ahead = coalesce.is_none();
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the texture events' uploads into texture objects"));
         };
@@ -17477,6 +17478,61 @@ pub(crate) fn transition(
                 Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                 StateBefore: before,
                 StateAfter: after,
+            }),
+        },
+    }
+}
+
+/// Bound the work of scoping a NULL UAV wait. Repeated pieces of the
+/// same resource need one wait. Fall back to the original global wait
+/// for large sets instead of allocating or issuing a partial set.
+fn scoped_inputs<T: Copy>(inputs: impl Iterator<Item = T>, key: impl Fn(T) -> usize) -> Option<smallvec::SmallVec<[T; 8]>> {
+    let mut unique = smallvec::SmallVec::<[T; 8]>::new();
+    for input in inputs {
+        let id = key(input);
+        if unique.iter().any(|&item| key(item) == id) {
+            continue;
+        }
+        if unique.len() == unique.inline_size() {
+            return None;
+        }
+        unique.push(input);
+    }
+    (!unique.is_empty()).then_some(unique)
+}
+
+/// Adapted from @frizzynero's Whiskey v0.1.2 via vodka (GPL-3.0-or-later).
+/// The inputs are borrowed from the submission, which holds the buffers
+/// or twins through execution.
+pub(crate) fn order_uav_inputs<'a>(list: &ID3D12GraphicsCommandList, inputs: impl Iterator<Item = &'a ID3D12Resource>) {
+    if crate::barriers::scoped_barriers()
+        && let Some(unique) = scoped_inputs(inputs, |resource| resource.as_raw() as usize)
+    {
+        let barriers: smallvec::SmallVec<[_; 8]> = unique.into_iter().map(uav_barrier_for).collect();
+        // SAFETY: open list, borrowed resources live through this call.
+        unsafe { list.ResourceBarrier(&barriers) };
+    } else {
+        // SAFETY: open list, NULL orders all UAVs.
+        unsafe {
+            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                ..Default::default()
+            }]);
+        }
+    }
+}
+
+/// A resource-scoped legacy UAV barrier for `resource` (borrowing `resource`
+/// for the duration of the `ResourceBarrier` call), avoiding a full-GPU
+/// `pResource = NULL` pipeline drain.
+pub(crate) fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: a borrowed pointer; the barrier never releases it.
+                pResource: std::mem::ManuallyDrop::new(unsafe { std::mem::transmute_copy(resource) }),
             }),
         },
     }

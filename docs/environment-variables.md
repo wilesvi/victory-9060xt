@@ -54,6 +54,8 @@ Fabricante: `GPU_VENDOR` del launcher o `BOGDY_GPU_VENDOR`; si no, AMD si hay un
 | BOGDY_FG_MOTION_BLUR | on | la escala del motion blur del titulo se divide entre n+1 con FG (el blur de una imagen mostrada); usa el conteo pedido, no el en ejecucion; 0 = sin escalar |
 | BOGDY_FSR_FG_DEBUG | sin definir | diagnostico: 1/view = vista de depuracion del runtime FSR FG en lugar de la imagen generada; resets = solo marcas de reset |
 | BOGDY_XESS_FG_FORCE | sin definir | prueba: pide a la swap chain de Intel el multiplicador pedido aun pasado el maximo de la libreria (2x fuera de Arc); si Intel lo rechaza se toma su maximo |
+| BOGDY_SCOPED_BARRIERS | sin definir (off) | experimento (Whiskey via vodka): esperas de copia y retornos de bracket solo con el sync/acceso que el layout necesita, y UAV puro de twin en vez de global; 1 = activarlo |
+| BOGDY_TEXEVENT_THREADS | 2 con 12 procesadores logicos (rango 1-8) | lectores de bytes de textura por fragmentacion FIFO direccionada (vodka wave 2); invalido = automatico |
 | BOGDY_CMP_SAMPLER_FIX | 1 por defecto salvo en NVIDIA (como V2.1 en AMD) | traductor: un sampler estatico de comparacion pierde su reduccion (min/max) en vez de volverse "maximum"; 0 = como antes; entra en la clave de shaders |
 | BOGDY_KEEP_DRAWN_PIPELINES / BOGDY_PRELOAD_NO_DEPTH | 1 / all con 16 GB de RAM o mas | V2.2: los pipelines dibujados en sesiones anteriores y los sin profundidad se hacen al inicio y se quedan hechos (nada se rehace en juego) |
 | BOGDY_KEEP_QUAD | all con 32 GB de RAM o mas | tambien las variantes quad |
