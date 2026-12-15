@@ -100,7 +100,7 @@ Object.assign(STRINGS.en, {
   'fix.hags': 'Turn it on in Settings → System → Display → Graphics → Change default graphics settings, then restart.',
   'fix.gamemode': 'Turn it on in Settings → Gaming → Game Mode.', 'fix.disk': 'Free some space (Settings → Free space below, or in Windows): versions and the shader cache need room.',
   'fix.tables': 'Your bcpack-tables.bin is missing: in Settings press Find or Choose…. It does not come with the project.',
-  'perf.title': 'Frame Lab', 'perf.view': 'View report', 'perf.copy': 'Copy', 'perf.issue': 'Open GitHub issue', 'perf.compare': 'Compare installed betas',
+  'perf.title': 'Frame Lab', 'perf.view': 'View report', 'perf.copy': 'Copy', 'perf.issue': 'Open GitHub issue', 'perf.compare': 'Compare our builds',
   'perf.note': "Measured from the game's own log when it closes: real FPS (median of 5-second windows). Light scenes = few draws per frame (cutscenes and close shots). The report has no name, paths or identifiers, and nothing is sent by itself.",
   'perf.none': 'No measured sessions yet: play from the launcher and, when the game closes, it shows here.', 'perf.last': 'Last session', copied: 'Copied',
   'perf.noSession': 'Nothing played yet: play a few minutes with this version and the report will carry the numbers.',
@@ -341,6 +341,12 @@ function compareVersionRanks(a, b) {
     if (d) return d;
   }
   return 0;
+}
+
+// Our product's tags: the adopted v2.3.0 base (shown as V1) and own v1.x releases.
+// Frame Lab hides upstream Bogdy session rows carried over in the old history.
+function isOwnVersion(tag) {
+  return tag === 'v2.3.0' || /^v1(?:\.\d+){0,2}$/.test(tag || '');
 }
 
 // VIctory 9060 XT: updates are offered from our own releases only (checkOwnUpdate
@@ -1027,11 +1033,14 @@ function renderPerf() {
     last.append(dl);
   } else last.append(el('div', 'muted', t('perf.none')));
   const table = $('#perf-table'); table.replaceChildren();
-  if (!perfRows.length) return;
+  const rows = perfRows
+    .filter((r) => isOwnVersion(r.tag))
+    .sort((a, b) => compareVersionRanks(versionRank(b.tag), versionRank(a.tag)));
+  if (!rows.length) return;
   const head = el('tr');
   for (const k of ['col.version', 'col.mode', 'col.sessions', 'col.light', 'col.world', 'col.all', 'col.long', 'col.errors', '']) head.append(el('th', '', k ? t(k) : ''));
   table.append(head);
-  for (const r of perfRows) {
+  for (const r of rows) {
     const tr = el('tr');
     for (const v of [versionLabel(r.tag), r.mode, r.sessions, fps(r.light_fps), fps(r.world_fps), fps(r.all_fps), r.long_frames, r.errors]) tr.append(el('td', '', String(v)));
     const td = el('td');
