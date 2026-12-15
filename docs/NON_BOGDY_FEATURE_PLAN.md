@@ -24,8 +24,9 @@ Verified. Our baseline to beat: Dec 15 heavy-scene median 32.8 ms.
   threads only). Default remains the historical always-boost; `0`/`normal`/
   `off` still mean untouched. Unit-tested parser.
 - **Detile scratch arena size is a switch**: `BOGDY_DETILE_SCRATCH_MB`
-  (default 8 MiB, clamped 1–16) in `detile_gpu.rs`; `=16` admits a full
-  4096×4096 BC7 mip on the GPU path instead of the CPU fallback. Runtime-only
+  (default 16 MiB, clamped 1–16) in `detile_gpu.rs`; the default admits a full
+  4096×4096 BC7 mip on the GPU path instead of the CPU fallback (`=8` keeps the
+  old baseline for A/B). Runtime-only
   (registered in bogdy-gpu's manifest list + `engine-switches.txt`).
 - **Rig Check gains pagefile + HAGS lines** (launcher `preplay.rs` +
   `pcinfo.rs`): pagefile total (commit limit − RAM) warns under 8 GiB,

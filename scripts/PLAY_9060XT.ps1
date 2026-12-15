@@ -64,8 +64,9 @@
 #   $env:BOGDY_THIN_PRIORITY='demand'  demand-driven translator priority (vodka #2091):
 #                                    above-normal only while a submission waits on the
 #                                    recording, normal otherwise (default is always-boost).
-#   $env:BOGDY_DETILE_SCRATCH_MB='16'  GPU detile scratch arena 16 MiB instead of 8, so a
-#                                    4096x4096 BC7 mip detiles on the GPU (vodka #1310).
+#   $env:BOGDY_DETILE_SCRATCH_MB='16'  GPU detile scratch arena (default 16 MiB, clamped
+#                                    1-16, so a 4096x4096 BC7 mip detiles on the GPU -
+#                                    vodka #1310; set '8' for the pre-raise baseline).
 #   $env:BOGDY_ADAPTIVE_MIP_LIMITS='1' after two slow frames, up to 4x texture requests
 #                                    per frame until the rate recovers (vodka #1296);
 #                                    back to native under RAM/VRAM pressure. Default off.

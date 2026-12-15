@@ -45,10 +45,11 @@ struct Pass {
 static PASS: OnceLock<Option<Pass>> = OnceLock::new();
 
 /// A scratch buffer is reused only after every command holding it finishes.
-const SCRATCH_BYTES: u64 = 8 * 1024 * 1024;
-/// The most an arena may be (`BOGDY_DETILE_SCRATCH_MB`): a 4096x4096 BC7 mip
-/// is exactly 16 MiB of output, which the default 8 MiB arena sends to the
-/// CPU detile path instead (vodka #1310 raised theirs the same way).
+/// Default arena size (`BOGDY_DETILE_SCRATCH_MB` unset): 16 MiB, so a
+/// 4096x4096 BC7 mip detiles on the GPU instead of the CPU path (vodka #1310
+/// raised theirs the same way). Set `=8` to A/B against the old default.
+const SCRATCH_BYTES: u64 = 16 * 1024 * 1024;
+/// The most an arena may be (`BOGDY_DETILE_SCRATCH_MB`, clamped 1-16 MiB).
 const SCRATCH_BYTES_MAX: u64 = 16 * 1024 * 1024;
 
 fn scratch_bytes_from(raw: Option<&str>) -> u64 {
@@ -375,11 +376,13 @@ mod tests {
         assert_eq!(scratch_bytes_from(Some("1024")), SCRATCH_BYTES_MAX);
         assert_eq!(scratch_bytes_from(Some("0")), 1024 * 1024);
         assert_eq!(scratch_bytes_from(Some("4")), 4 * 1024 * 1024);
-        // A 4096x4096 BC7 mip (16 MiB out) is refused at the default limit
-        // and admitted at 16 MiB.
+        // A 4096x4096 BC7 mip (16 MiB out) is refused at the old 8 MiB limit
+        // and admitted at the 16 MiB default (which is also the maximum).
+        assert_eq!(SCRATCH_BYTES, SCRATCH_BYTES_MAX);
+        assert_eq!(scratch_bytes_from(Some("8")), 8 * 1024 * 1024);
         let pool = Mutex::new(ScratchPool::<u64>::new());
-        assert!(output_buffer_in(&pool, SCRATCH_BYTES_MAX, SCRATCH_BYTES, Some).is_none());
-        assert!(output_buffer_in(&pool, SCRATCH_BYTES_MAX, SCRATCH_BYTES_MAX, Some).is_some());
+        assert!(output_buffer_in(&pool, SCRATCH_BYTES_MAX, 8 * 1024 * 1024, Some).is_none());
+        assert!(output_buffer_in(&pool, SCRATCH_BYTES_MAX, SCRATCH_BYTES, Some).is_some());
     }
 
     fn layout(
