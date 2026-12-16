@@ -3562,7 +3562,9 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
 /// installed yet starts from the newest installed version's folder (scripts,
 /// shaders, runtimes), so the loose release assets land in a runnable tree.
 /// A release that ships the three files only inside its zip (v1.4.0 on) is
-/// unpacked the same way, with the zip's own digest checked first.
+/// unpacked the same way, with the zip's own digest checked first. With
+/// nothing installed yet, the unpacked zip itself is the tree, so a
+/// launcher-only download installs cleanly with no manual bootstrap.
 #[tauri::command]
 async fn install_own_update(app: AppHandle, tag: String) -> Result<State, String> {
     refuse_while_game_runs().await?;
@@ -3627,18 +3629,32 @@ async fn install_own_update(app: AppHandle, tag: String) -> Result<State, String
         if target.is_dir() {
             place(&target)
         } else {
+            // A new version folder starts as a copy of the newest installed one
+            // (scripts, shaders, prepared runtimes carry over). With nothing
+            // installed yet, the unpacked release zip is the whole tree, so it
+            // becomes the new folder as-is (see the doc comment above).
+            let tree = part_files.join("tree");
             let base = if root.join("v2.3.0").is_dir() {
                 Some("v2.3.0".to_string())
             } else {
                 installed_tags().into_iter().next_back()
+            };
+            match base {
+                Some(base) => {
+                    let from = root.join(&base);
+                    let into = tree.clone();
+                    tauri::async_runtime::spawn_blocking(move || copy_tree(&from, &into)).await.map_err(|e| e.to_string())??;
+                }
+                None => {
+                    let ziptree = part_files.join("ziptree");
+                    if !ziptree.is_dir() {
+                        Err("no installed version to build on: install the v1.0.0 package first".to_string())?
+                    }
+                    std::fs::rename(&ziptree, &tree).map_err(|e| e.to_string())?;
+                }
             }
-            .ok_or("no installed version to build on: install the v1.0.0 package first")?;
-            let tree = part_files.join("tree");
-            let from = root.join(&base);
-            tauri::async_runtime::spawn_blocking(move || copy_tree(&from, &tree)).await.map_err(|e| e.to_string())??;
-            let staged = part_files.join("tree");
-            place(&staged)?;
-            std::fs::rename(&staged, &target).map_err(|e| e.to_string())?;
+            place(&tree)?;
+            std::fs::rename(&tree, &target).map_err(|e| e.to_string())?;
             Ok(())
         }
     }
