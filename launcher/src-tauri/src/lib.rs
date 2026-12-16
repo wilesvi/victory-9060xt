@@ -394,6 +394,10 @@ pub struct Config {
     /// Frame generation of the Play page: "" or "fsr" (AMD FSR 2X, the game's own menu decides), "xess" (Intel XeSS 2X, V1.8 on)
     /// or "off".
     frame_generator: String,
+    /// Frame Warp of the Play page: pinned as `BOGDY_FRAME_WARP` (1/0) in
+    /// [`engine_env`], where the engine's environment override wins over the
+    /// in-game menu's `frame_warp` entry. Off by default.
+    frame_warp: bool,
     /// HDR of the Play page (launcher 1.3.0): off only when the player turns it off; on, the engine
     /// outputs HDR10 while Windows shows the display in HDR (V1.8's auto).
     hdr_off: bool,
@@ -2919,7 +2923,10 @@ fn engine_env(config: &Config, tag: &str, dir: &Path, script_text: &str, own: bo
     // plus frame warp is the low-latency stack, and the warp mode itself is
     // settings.ini-driven (one in-game toggle, then it sticks), so the
     // launcher only has to allow it on the FG path. On AMD the warp runs the
-    // native async reprojection; no NVIDIA DLL is needed.
+    // native async reprojection; no NVIDIA DLL is needed. The warp mode
+    // itself is pinned below from the Play page's Frame Warp switch
+    // (BOGDY_FRAME_WARP, both ways like the frame-generation pin): the
+    // engine's environment override wins over the in-game menu's entry.
     // The harvest pack (docs/PERF_HARVEST.md) rides along too: arena keep, recording
     // priority and largest-first translation are runtime-only switches, so they never
     // change the pipeline manifest identity between PREPARE and PLAY.
@@ -2933,6 +2940,10 @@ fn engine_env(config: &Config, tag: &str, dir: &Path, script_text: &str, own: bo
     if fg_choice == "fsr" || fg_choice == "xess" {
         fixed.push(("BOGDY_FRAME_WARP_WITH_FG".to_string(), "1".to_string()));
     }
+    fixed.push((
+        "BOGDY_FRAME_WARP".to_string(),
+        if config.frame_warp { "1" } else { "0" }.to_string(),
+    ));
     fixed.push(("BOGDY_RT".to_string(), "hardware".to_string()));
     if !(config.rt_chosen && config.ray_tracing) {
         fixed.push(("BOGDY_RT_PRESET".to_string(), "off".to_string()));
@@ -4640,6 +4651,7 @@ mod tests {
             assert!(has(&e, "BOGDY_THIN_LARGEST_FIRST", "1"), "{e:?}");
             assert!(has(&e, "BOGDY_COHERENT_VIEWS", "0"), "{e:?}");
             assert!(!has(&e, "BOGDY_FRAME_WARP_WITH_FG", "1"), "{e:?}");
+            assert!(has(&e, "BOGDY_FRAME_WARP", "0"), "{e:?}");
             assert!(e[0].1.contains("FRAME_GENERATION=off"), "{}", e[0].1);
             assert!(!e[0].1.contains("FRAME_GENERATOR="), "{}", e[0].1);
             assert!(!e[0].1.contains("=2x") && !e[0].1.contains("=4x"), "{}", e[0].1);
@@ -4652,6 +4664,10 @@ mod tests {
         assert!(!has(&fsr, "BOGDY_FRAME_GENERATION", "off"), "{fsr:?}");
         assert!(!fsr[0].1.contains("FRAME_GENERATION=off") && !fsr[0].1.contains("FRAME_GENERATION=2x"), "{}", fsr[0].1);
         assert!(has(&fsr, "BOGDY_FRAME_WARP_WITH_FG", "1"), "{fsr:?}");
+        // The Play-page Frame Warp switch pins the mode both ways.
+        let warp = env(&Config { gpu_vendor: "AMD".into(), frame_warp: true, ..Default::default() });
+        assert!(has(&warp, "BOGDY_FRAME_WARP", "1"), "{warp:?}");
+        assert!(has(&warp, "BOGDY_FRAME_GENERATION", "off"), "{warp:?}");
         assert!(has(&fsr, "BOGDY_RT_PRESET", "off"), "{fsr:?}");
         assert!(has(&fsr, "BOGDY_FRAME_RATE", "240"), "{fsr:?}");
         // Explicit XeSS takes its own path (no FSR frame-generation pin either way).

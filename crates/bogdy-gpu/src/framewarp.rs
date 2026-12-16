@@ -150,7 +150,9 @@ fn camera_tuning() -> &'static CameraTuning {
     })
 }
 
-/// Selected only by the manual frame_warp entry in settings.ini.
+/// Selected by the settings.ini `frame_warp` entry, unless the
+/// `BOGDY_FRAME_WARP` environment override is set (the launcher's Play-page
+/// Frame Warp switch pins it; the override then wins over settings.ini).
 pub fn set_mode(mode: Mode) {
     init_from_env();
     let prev = MODE.swap(mode as u8, Ordering::AcqRel);
@@ -164,17 +166,27 @@ pub fn set_mode(mode: Mode) {
     }
 }
 
-/// Current Frame Warp mode.
+/// The `BOGDY_FRAME_WARP` environment override, parsed once (`1`/`on`/… per
+/// [`Mode::parse`]); `None` leaves the mode to settings.ini.
+fn env_mode() -> Option<Mode> {
+    static ENV_MODE: OnceLock<Option<Mode>> = OnceLock::new();
+    *ENV_MODE.get_or_init(|| std::env::var("BOGDY_FRAME_WARP").ok().and_then(|v| Mode::parse(&v)))
+}
+
+/// Current Frame Warp mode (the environment override wins when set).
 #[inline]
 pub fn mode() -> Mode {
     init_from_env();
-    Mode::from_u8(MODE.load(Ordering::Relaxed))
+    env_mode().unwrap_or_else(|| Mode::from_u8(MODE.load(Ordering::Relaxed)))
 }
 
-/// Fast-path check: true when Reflex 2 Frame Warp is enabled.
+/// Fast-path check: true when Frame Warp is enabled.
 #[inline]
 pub fn active() -> bool {
-    MODE.load(Ordering::Relaxed) != Mode::Off as u8
+    match env_mode() {
+        Some(mode) => mode != Mode::Off,
+        None => MODE.load(Ordering::Relaxed) != Mode::Off as u8,
+    }
 }
 
 /// Whether `dlssfg::dispatched` should capture depth + camera inputs for Frame Warp.

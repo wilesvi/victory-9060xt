@@ -15,7 +15,7 @@ const STRINGS = {
     'play.amdProfile': 'AMD profile', 'play.amdDefault': 'Standard', 'play.amdNitidez': 'Sharpness',
     'play.amdProfileNote': 'Sharper picture; convolution reverb disabled.',
     'play.vehicleCamera': 'Vehicle camera auto-center', 'play.cameraGame': 'Use the F1 setting', 'play.cameraAuto': 'Automatic', 'play.cameraOn': 'On', 'play.cameraOff': 'Off',
-    's.rt': 'Ray tracing', 'play.fg': 'Frame generation (FSR 2X)', 'fg.fsr': 'AMD FSR 2X', 'fg.xess': 'XeSS', 'fg.off': 'Off', 'settings.rtnote': 'Better light, shadows and reflections; costs about 5 FPS. The first time it prepares its shaders.',
+    's.rt': 'Ray tracing', 'play.fg': 'Frame generation (FSR 2X)', 'play.warp': 'Frame Warp', 'play.warp.about': 'Turns the 3D view to your latest aim just before each frame is shown, so mouse look feels instant at any frame rate. HUD unaffected; best in first person.', 'fg.fsr': 'AMD FSR 2X', 'fg.xess': 'XeSS', 'fg.off': 'Off', 'settings.rtnote': 'Better light, shadows and reflections; costs about 5 FPS. The first time it prepares its shaders.',
     'settings.rtwins': 'Ray tracing is on: the test mode is not used.', 'settings.rtmissing': 'The chosen version has no ray tracing switch the launcher could turn on.',
     rtPreparing: 'Ray tracing: its shaders are prepared first (this can take a few minutes), then the game starts.',
     'versions.title': 'Build Library', 'versions.recommended': 'Recommended', 'versions.activity': 'Ranked builds', 'versions.portwatch': 'Lab builds',
@@ -246,9 +246,10 @@ function renderSettings() {
   // Fork: the Play page's frame-generation switch (FSR 2X on; off is the default pin).
   const fgOn = state.config.frame_generator === 'fsr' || state.config.frame_generator === 'xess';
   $('#play-fg').checked = fgOn;
+  $('#play-warp').checked = !!state.config.frame_warp;
   const heroFg = $('#hero-fg'); if (heroFg) heroFg.textContent = fgOn ? '2X' : 'OFF';
   const presetFg = $('#preset-fg'); if (presetFg) presetFg.textContent = fgOn ? '2X' : 'Off';
-  const launchHint = $('#launch-hint'); if (launchHint) launchHint.textContent = `FG ${fgOn ? '2X' : 'off'} · RT ${rtOn ? 'full' : 'lowest'} · 240 cap · VRAM 88%`;
+  const launchHint = $('#launch-hint'); if (launchHint) launchHint.textContent = `FG ${fgOn ? '2X' : 'off'} · RT ${rtOn ? 'full' : 'lowest'} · warp ${state.config.frame_warp ? 'on' : 'off'} · 240 cap · VRAM 88%`;
   for (const id of ['#play-quality']) { const o = $(`${id} option[value=""]`); o.hidden = o.disabled = !v22; }
   $('#play-hdr').checked = !state.config.hdr_off;
   $('#play-quality').value = state.config.quality || (v22 ? '' : 'performance');
@@ -672,6 +673,7 @@ function wire() {
   $('#ray-tracing').onchange = (e) => saveConfig({ ray_tracing: e.target.checked, rt_chosen: true });
   $('#play-rt').onchange = (e) => saveConfig({ ray_tracing: e.target.checked, rt_chosen: true });
   $('#play-fg').onchange = (e) => saveConfig({ frame_generator: e.target.checked ? 'fsr' : 'off' });
+  $('#play-warp').onchange = (e) => saveConfig({ frame_warp: e.target.checked });
   $('#play-hdr').onchange = (e) => saveConfig({ hdr_off: !e.target.checked });
   $('#play-quality').onchange = (e) => saveConfig({ quality: e.target.value });
   $('#play-amd-profile').onchange = (e) => saveConfig({ amd_profile: e.target.value });
@@ -712,7 +714,7 @@ function wire() {
     try {
       const all = Object.fromEntries(Object.entries(RECOMMENDED).filter(([k, v]) => allowedOf(k).includes(v)));
       state = await invoke('save_settings', { settings: all });
-      await saveConfig({ texture_room: 80, texture_reserve_mb: 3072, skip_preparation: false, ray_tracing: false, rt_chosen: false, frame_generator: '', hdr_off: false, quality: '' });
+      await saveConfig({ texture_room: 80, texture_reserve_mb: 3072, skip_preparation: false, ray_tracing: false, rt_chosen: false, frame_generator: '', frame_warp: false, hdr_off: false, quality: '' });
       renderSettings(); toast(t('saved'), 'ok');
     } catch (e) { toast(String(e), 'err'); }
   };
