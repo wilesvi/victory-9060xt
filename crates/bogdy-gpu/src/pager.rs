@@ -88,7 +88,7 @@
 //! slots all handed out), and one that does not match is refused and said
 //! loudly ([`breach`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{self, Relaxed}};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
@@ -101,6 +101,76 @@ const SLOT: usize = 4 << 10;
 const BIG: u64 = 61442;
 /// Orders of the buddy allocator: blocks of 1 to 2^MAX_ORDER pages.
 const MAX_ORDER: usize = 20;
+
+// Adapted from ExzoTikStyle's larpcity/larp#6758 (via vodka). This replaces
+// the kept-page bitmap, so warm and buddy ownership never overlap.
+/// Maximum committed bytes retained in the per-order warm LIFO pool under healthy commit headroom.
+const WARM_CAP_NORMAL: u64 = 512 << 20;
+/// Reduced warm pool cap when system commit headroom drops below [`HEADROOM_LOW`].
+const WARM_CAP_LOW: u64 = 128 << 20;
+/// Warm pool cap when system commit headroom drops below [`HEADROOM_CRITICAL`].
+const WARM_CAP_CRITICAL: u64 = 0;
+const HEADROOM_LOW: u64 = 6 << 30;
+const HEADROOM_CRITICAL: u64 = 3 << 30;
+const HEADROOM_REFRESH: Duration = Duration::from_millis(250);
+
+static WARM_CAP_CACHE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+static LAST_WARM_CAP: AtomicU64 = AtomicU64::new(WARM_CAP_NORMAL);
+
+#[cfg(test)]
+static TEST_HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn warm_cap_for_headroom(headroom: Option<u64>) -> u64 {
+    match headroom {
+        None => WARM_CAP_NORMAL,
+        Some(h) if h < HEADROOM_CRITICAL => WARM_CAP_CRITICAL,
+        Some(h) if h < HEADROOM_LOW => WARM_CAP_LOW,
+        Some(_) => WARM_CAP_NORMAL,
+    }
+}
+
+fn configured_warm_cap() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let mb: u64 = std::env::var("BOGDY_ARENA_KEEP")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(512);
+        let cap = mb.saturating_mul(1 << 20);
+        if cap > 0 {
+            tracing::info!(
+                mb,
+                "streamed memory: up to {mb} MB of returned arena pages stay committed in the warm pool (set BOGDY_ARENA_KEEP=0 to disable)"
+            );
+        }
+        cap
+    })
+}
+
+/// Sample before acquiring either pager lock. Contenders reuse the last
+/// sample instead of waiting on a system query.
+fn cached_warm_cap() -> u64 {
+    #[cfg(test)]
+    {
+        let headroom = TEST_HEADROOM.load(Relaxed);
+        if headroom != u64::MAX {
+            return warm_cap_for_headroom(Some(headroom));
+        }
+    }
+    if crate::heaps::low_ram() {
+        return 0;
+    }
+    let limit = configured_warm_cap();
+    if let Ok(mut checked) = WARM_CAP_CACHE.try_lock() {
+        let now = std::time::Instant::now();
+        if checked.is_none_or(|last| now.saturating_duration_since(last) >= HEADROOM_REFRESH) {
+            let cap = warm_cap_for_headroom(crate::host::available_commit_headroom());
+            LAST_WARM_CAP.store(cap, Relaxed);
+            *checked = Some(now);
+        }
+    }
+    LAST_WARM_CAP.load(Relaxed).min(limit)
+}
 
 /// Where the title keeps what the allocator works with: offsets resolved to
 /// addresses in its image.
@@ -509,31 +579,71 @@ struct State {
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
     counted: u64,
-    /// Pages kept committed after being given back (`BOGDY_ARENA_KEEP`, default 256 MB):
-    /// one bit per arena page, plus the total kept page count.
-    kept_bits: Vec<u64>,
-    kept: u32,
+    /// Committed blocks given back, kept for reuse by order (LIFO), up to
+    /// `warm_cap` bytes; evicted blocks are decommitted and returned to the
+    /// buddy. Warm-owned blocks are never in the buddy's free lists.
+    warm: WarmPool,
+    /// Current warm-pool cap in bytes, refreshed from the system's commit
+    /// headroom at each take ([`cached_warm_cap`]).
+    warm_cap: u64,
 }
 
-/// Up to this many arena pages given back stay committed instead of being
-/// decommitted (`VirtualFree`) and re-committed on the next allocation.
-/// Default 256 MB; set `BOGDY_ARENA_KEEP=0` to disable.
-fn keep_pages() -> u32 {
-    static PAGES: OnceLock<u32> = OnceLock::new();
-    *PAGES.get_or_init(|| {
-        let mb: u64 = std::env::var("BOGDY_ARENA_KEEP")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(256);
-        let pages = (mb.min(1 << 20) << 20) / PAGE as u64;
-        if pages > 0 {
-            tracing::info!(
-                mb,
-                "streamed memory: up to {mb} MB of returned arena pages stay committed (set BOGDY_ARENA_KEEP=0 to disable)"
-            );
+/// Committed blocks given back, by order, newest last: a take of the same
+/// order reuses the newest warm block (LIFO) with no commit syscall, and
+/// eviction takes the globally oldest. Eviction here only pops from the
+/// queues; the caller decommits and returns the block to the buddy (upstream
+/// defers that `VirtualFree` off-lock through pending batches; this tree
+/// still decommits under `STATE`, as the kept-bitmap path did).
+#[derive(Default)]
+struct WarmPool {
+    by_order: [VecDeque<WarmBlock>; MAX_ORDER + 1],
+    next_age: u64,
+    bytes: u64,
+}
+
+struct WarmBlock {
+    page: u32,
+    committed: u32,
+    age: u64,
+}
+
+impl WarmPool {
+    fn push(&mut self, page: u32, order: usize, committed: u32) {
+        debug_assert!((1..=1 << order).contains(&committed));
+        self.by_order[order].push_back(WarmBlock { page, committed, age: self.next_age });
+        self.next_age += 1;
+        self.bytes += u64::from(committed) * PAGE as u64;
+    }
+
+    fn pop_for(&mut self, order: usize) -> Option<WarmBlock> {
+        // An order past the arena's (`order_for` of a huge chunk) has no
+        // warm block, as the buddy has no block of it either.
+        let block = self.by_order.get_mut(order)?.pop_back()?;
+        self.bytes -= u64::from(block.committed) * PAGE as u64;
+        Some(block)
+    }
+
+    fn evict_oldest(&mut self, evicted: &mut Vec<(u32, usize, u32)>) -> bool {
+        // Only the 21 queue heads can be oldest, independent of pool size.
+        let Some((_, order)) = self.by_order.iter().enumerate()
+            .filter_map(|(order, q)| Some((q.front()?.age, order))).min()
+        else {
+            return false;
+        };
+        let block = self.by_order[order].pop_front().unwrap();
+        self.bytes -= u64::from(block.committed) * PAGE as u64;
+        evicted.push((block.page, order, block.committed));
+        add(WARM_EVICTED, 1);
+        true
+    }
+
+    fn evict_over(&mut self, cap: u64, evicted: &mut Vec<(u32, usize, u32)>) {
+        while self.bytes > cap {
+            if !self.evict_oldest(evicted) {
+                break;
+            }
         }
-        pages as u32
-    })
+    }
 }
 
 /// Settles resting blocks in place, keeping the vector's allocation for later waits.
@@ -571,63 +681,51 @@ impl State {
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting: Vec::new(),
             counted: 0,
-            kept_bits: vec![0; (pages as usize).div_ceil(64)],
-            kept: 0,
+            warm: WarmPool::default(),
+            warm_cap: cached_warm_cap(),
         }
     }
 
-    fn let_go_at(
-        base: usize,
-        kept_bits: &mut [u64],
-        kept: &mut u32,
-        page: u32,
-        pages: u32,
-    ) {
-        let limit = keep_pages();
-        if limit > 0 && *kept + pages <= limit {
-            for p in page..page + pages {
-                let (w, b) = ((p / 64) as usize, p % 64);
-                if let Some(word) = kept_bits.get_mut(w)
-                    && *word & (1 << b) == 0
-                {
-                    *word |= 1 << b;
-                    *kept += 1;
-                }
-            }
-            return;
+    /// A block given back while no storage read writes it: over the warm
+    /// cap it is decommitted and returned to the buddy now; under it, the
+    /// warm pool keeps it (and keeps it out of the buddy) for reuse.
+    fn release(&mut self, page: u32, order: usize, committed: u32) {
+        if u64::from(committed) * PAGE as u64 > self.warm_cap {
+            Self::decommit_at(self.base, page, committed);
+            self.buddy.give(page, order);
+        } else {
+            self.warm.push(page, order, committed);
         }
-        Self::decommit_at(base, page, pages);
     }
 
-    fn all_kept(&self, page: u32, pages: u32) -> bool {
-        if self.kept < pages {
-            return false;
+    /// Evicts warm blocks oldest-first down to `cap` bytes: each is
+    /// decommitted and returned to the buddy.
+    fn evict_warm(&mut self, cap: u64) {
+        let mut evicted = Vec::new();
+        self.warm.evict_over(cap, &mut evicted);
+        for (page, order, committed) in evicted {
+            Self::decommit_at(self.base, page, committed);
+            self.buddy.give(page, order);
         }
-        for p in page..page + pages {
-            let (w, b) = ((p / 64) as usize, p % 64);
-            if self.kept_bits.get(w).is_none_or(|word| *word & (1 << b) == 0) {
-                return false;
-            }
-        }
-        true
     }
 
-    fn unkeep(&mut self, page: u32, pages: u32) -> u32 {
-        if self.kept == 0 {
-            return 0;
+    /// Takes the newest warm block of `order`, if one is held, after
+    /// refreshing the cap from the system's commit headroom and evicting
+    /// what the refreshed cap no longer holds. The block comes back with
+    /// the pages it holds committed, committing the missing tail if the
+    /// hand-out needs more than it kept; a refused tail commit puts the
+    /// block back in the warm pool and takes nothing.
+    fn take_warm(&mut self, order: usize, committed: u32) -> Option<(u32, u32)> {
+        self.warm_cap = cached_warm_cap();
+        self.evict_warm(self.warm_cap);
+        let warm = self.warm.pop_for(order)?;
+        if warm.committed < committed
+            && !self.commit(warm.page + warm.committed, committed - warm.committed)
+        {
+            self.warm.push(warm.page, order, warm.committed);
+            return None;
         }
-        let mut taken = 0u32;
-        for p in page..page + pages {
-            let (w, b) = ((p / 64) as usize, p % 64);
-            if let Some(word) = self.kept_bits.get_mut(w)
-                && *word & (1 << b) != 0
-            {
-                *word &= !(1 << b);
-                self.kept -= 1;
-                taken += 1;
-            }
-        }
-        taken
+        Some((warm.page, warm.committed.max(committed)))
     }
 
     fn address(&self, page: u32) -> usize {
@@ -665,33 +763,33 @@ impl State {
             self.resting.push((page, order, committed));
             add(RESTED, 1);
         } else {
-            Self::let_go_at(self.base, &mut self.kept_bits, &mut self.kept, page, committed);
-            self.buddy.give(page, order);
+            self.release(page, order, committed);
         }
     }
 
     /// The resting blocks whose reads are done go back to the free ones.
     fn settle(&mut self) {
         let base = self.base;
-        let (resting, buddy, kept_bits, kept) =
-            (&mut self.resting, &mut self.buddy, &mut self.kept_bits, &mut self.kept);
+        let warm_cap = self.warm_cap;
+        let (resting, buddy, warm) = (&mut self.resting, &mut self.buddy, &mut self.warm);
         settle_resting(
             resting,
             |page, order| Self::written_at(base, page, order),
             |page, order, committed| {
-                Self::let_go_at(base, kept_bits, kept, page, committed);
-                buddy.give(page, order);
+                if u64::from(committed) * PAGE as u64 > warm_cap {
+                    Self::decommit_at(base, page, committed);
+                    buddy.give(page, order);
+                } else {
+                    warm.push(page, order, committed);
+                }
             },
         );
     }
 
-    /// Commits `pages` pages from `page`, which a hand-out takes from the
-    /// free ones (none of them committed); false if the host refused.
-    fn commit(&mut self, page: u32, pages: u32) -> bool {
-        if self.all_kept(page, pages) {
-            self.unkeep(page, pages);
-            return true;
-        }
+    /// Commits `pages` uncommitted pages from `page`; false if the host
+    /// refused. (Warm hits commit only the missing tail; buddy pages are
+    /// handed out uncommitted.)
+    fn commit(&self, page: u32, pages: u32) -> bool {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
         let _zone = bogdy_tracy::zone_fine!("streamed: arena pages committed");
         let started = std::time::Instant::now();
@@ -709,12 +807,11 @@ impl State {
             return false;
         }
         add(COMMITS, 1);
-        let kept_taken = self.unkeep(page, pages);
-        COMMITTED.fetch_add(len as u64 - u64::from(kept_taken) * PAGE as u64, Relaxed);
+        COMMITTED.fetch_add(len as u64, Relaxed);
         true
     }
 
-    fn decommit_at(base: usize, page: u32, pages: u32) {
+    fn decommit_at(base: usize, page: u32, pages: u32) -> bool {
         use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
         let _zone = bogdy_tracy::zone_fine!("streamed: arena pages decommitted");
         let started = std::time::Instant::now();
@@ -730,10 +827,11 @@ impl State {
                 error = std::io::Error::last_os_error().to_string(),
                 "streamed memory: the host refused to decommit pages of the arena; they stay committed"
             );
-            return;
+            return false;
         }
         add(DECOMMITS, 1);
         COMMITTED.fetch_sub(len as u64, Relaxed);
+        true
     }
 
     /// A block that holds `bytes`, handed out as `kind`: it counts `bytes`
@@ -741,18 +839,27 @@ impl State {
     fn block(&mut self, bytes: u64, kind: Kind) -> Option<usize> {
         let order = order_for(bytes);
         self.settle();
-        let Some(page) = self.buddy.take(order) else {
-            add(REFUSED_ROOM, 1);
-            refused_any();
-            return None;
-        };
         let committed = (round64k(bytes) / PAGE as u64) as u32;
-        if !self.commit(page, committed) {
-            self.buddy.give(page, order);
-            add(REFUSED_ROOM, 1);
-            refused_any();
-            return None;
-        }
+        // A warm block of this order is handed out as it lies, committing
+        // only the pages it still lacks; the buddy's pages are all
+        // uncommitted and take the full commit.
+        let (page, committed) = match self.take_warm(order, committed) {
+            Some(taken) => taken,
+            None => {
+                let Some(page) = self.buddy.take(order) else {
+                    add(REFUSED_ROOM, 1);
+                    refused_any();
+                    return None;
+                };
+                if !self.commit(page, committed) {
+                    self.buddy.give(page, order);
+                    add(REFUSED_ROOM, 1);
+                    refused_any();
+                    return None;
+                }
+                (page, committed)
+            }
+        };
         self.blocks.insert(page, Block { order: order as u8, kind, committed });
         self.counted += round64k(bytes);
         Some(self.address(page))
@@ -825,17 +932,25 @@ impl State {
             return None;
         }
         self.settle();
-        let Some(page) = self.buddy.take(0) else {
-            add(REFUSED_ROOM, 1);
-            refused_any();
-            return None;
+        // A warm one-page block is handed out as it lies; the buddy's
+        // pages are all uncommitted and take the commit.
+        let page = match self.take_warm(0, 1) {
+            Some((page, _)) => page,
+            None => {
+                let Some(page) = self.buddy.take(0) else {
+                    add(REFUSED_ROOM, 1);
+                    refused_any();
+                    return None;
+                };
+                if !self.commit(page, 1) {
+                    self.buddy.give(page, 0);
+                    add(REFUSED_ROOM, 1);
+                    refused_any();
+                    return None;
+                }
+                page
+            }
         };
-        if !self.commit(page, 1) {
-            self.buddy.give(page, 0);
-            add(REFUSED_ROOM, 1);
-            refused_any();
-            return None;
-        }
         t.set_used(t.used() + PAGE as u64);
         self.counted += PAGE as u64;
         self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16 });
@@ -1471,7 +1586,9 @@ const SYSTEM_NS: usize = 24;
 /// the nanoseconds in them.
 const IN_FLIGHT_ASKS: usize = 25;
 const IN_FLIGHT_NS: usize = 26;
-const COUNTS: usize = 27;
+/// Warm blocks evicted over the cap (decommitted and returned to the buddy).
+const WARM_EVICTED: usize = 27;
+const COUNTS: usize = 28;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static BREACHES: AtomicU64 = AtomicU64::new(0);
@@ -1648,7 +1765,7 @@ pub(crate) fn line(frames: f64) {
          pages); refused {:.2} for the budget, {:.2} maps undone, {:.2} for room in the arena; blocks given back \
          under a read {:.2} (resting now {}); now in use {:.1} MB by its count, {:.1} MB by the title's \
          (g_mem_stream_pool_used, budget {:.1} MB), arena committed {:.1} MB ({:.1} commits and {:.1} decommits a \
-         frame, {:.3} ms in them); {:.1} asks whether a storage read writes a block, {:.3} ms in them; \
+         frame, {:.2} warm evictions, {:.3} ms in them); {:.1} asks whether a storage read writes a block, {:.3} ms in them; \
          textures placed in it now {} of \
          {:.1} MB, {:.1} MB of that on pages that hold nothing else; loaded textures' pages given up to the system \
          since the start {:.1} MB; broken invariants since the start {}",
@@ -1675,6 +1792,7 @@ pub(crate) fn line(frames: f64) {
         mb(COMMITTED.load(Relaxed)),
         c[COMMITS],
         c[DECOMMITS],
+        c[WARM_EVICTED],
         c[SYSTEM_NS] / 1e6,
         c[IN_FLIGHT_ASKS],
         c[IN_FLIGHT_NS] / 1e6,
@@ -2348,5 +2466,65 @@ mod tests {
         assert_eq!(TEST_USED.load(Relaxed), 0);
         assert_all_waiters_zero();
         assert_eq!(BREACHES.load(Relaxed), breaches_before);
+    }
+
+    #[test]
+    fn warm_cap_follows_commit_headroom() {
+        assert_eq!(warm_cap_for_headroom(None), WARM_CAP_NORMAL);
+        assert_eq!(warm_cap_for_headroom(Some(HEADROOM_CRITICAL - 1)), WARM_CAP_CRITICAL);
+        assert_eq!(warm_cap_for_headroom(Some(HEADROOM_CRITICAL)), WARM_CAP_LOW);
+        assert_eq!(warm_cap_for_headroom(Some(HEADROOM_LOW - 1)), WARM_CAP_LOW);
+        assert_eq!(warm_cap_for_headroom(Some(HEADROOM_LOW)), WARM_CAP_NORMAL);
+        assert_eq!(warm_cap_for_headroom(Some(u64::MAX)), WARM_CAP_NORMAL);
+    }
+
+    #[test]
+    fn warm_pool_pops_newest_and_evicts_oldest() {
+        let mut pool = WarmPool::default();
+        pool.push(10, 0, 1);
+        pool.push(32, 1, 2);
+        pool.push(20, 0, 1);
+        assert_eq!(pool.bytes, 4 * PAGE as u64);
+
+        // A take reuses the newest block of its order.
+        let taken = pool.pop_for(0).expect("a warm block of order 0 is held");
+        assert_eq!(taken.page, 20);
+        assert_eq!(pool.bytes, 3 * PAGE as u64);
+
+        // Eviction takes the globally oldest first, across orders.
+        let mut evicted = Vec::new();
+        pool.evict_over(PAGE as u64, &mut evicted);
+        assert_eq!(evicted, [(10, 0, 1), (32, 1, 2)]);
+        assert_eq!(pool.bytes, 0);
+        assert!(pool.pop_for(0).is_none());
+        assert!(pool.pop_for(1).is_none());
+    }
+
+    #[test]
+    fn warm_blocks_are_reused_before_the_buddy() {
+        with_map_pool(8 * PAGE as u64, 8, |_, st| {
+            let first = st.block(PAGE as u64, Kind::Cpu).expect("the first block fits");
+            st.unblock(first, PAGE as u64, Kind::Cpu, "the test's hand-back")
+                .expect("the first block is handed back");
+            assert_eq!(st.warm.bytes, PAGE as u64, "the given-back block stays in the warm pool");
+            let second = st.block(PAGE as u64, Kind::Cpu).expect("the second block fits");
+            assert_eq!(second, first, "the warm block is reused before a buddy page");
+            assert_eq!(st.warm.bytes, 0);
+            st.unblock(second, PAGE as u64, Kind::Cpu, "the test's hand-back")
+                .expect("the second block is handed back");
+        });
+    }
+
+    #[test]
+    fn warm_small_pages_are_reused_before_the_buddy() {
+        with_map_pool(2 * PAGE as u64, 4, |t, st| {
+            let first = st.slots(t, 1, false).expect("the first slot run fits");
+            st.unslot(t, first, 1, "the test's hand-back");
+            assert_eq!(st.warm.bytes, PAGE as u64, "the emptied page stays in the warm pool");
+            let second = st.slots(t, 1, false).expect("the second slot run fits");
+            assert_eq!(second, first, "the warm page is reused before a buddy page");
+            assert_eq!(st.warm.bytes, 0);
+            st.unslot(t, second, 1, "the test's hand-back");
+        });
     }
 }
