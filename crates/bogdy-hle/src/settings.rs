@@ -334,9 +334,10 @@ fn env(s: &Setting) -> Option<(String, f64)> {
 
 /// The launcher's suggestions (`BOGDY_<X>_DEFAULT`): the value while the file
 /// leaves the option at default, without fixing the row (F10 can change it).
-const LAUNCHER_DEFAULTS: [(&str, &str); 2] = [
+const LAUNCHER_DEFAULTS: [(&str, &str); 3] = [
     ("BOGDY_UPSCALER_SCALE", "BOGDY_UPSCALER_SCALE_DEFAULT"),
     ("BOGDY_FRAME_GENERATION", "BOGDY_FRAME_GENERATION_DEFAULT"),
+    ("BOGDY_FRAME_WARP", "BOGDY_FRAME_WARP_DEFAULT"),
 ];
 
 /// The frame generator the launcher asks for at this start: it takes the

@@ -536,8 +536,10 @@ pub struct Setting {
 
 impl Setting {
     /// Parsed and preserved in settings.ini, never listed by either settings UI.
+    /// No option is ini-only now: `frame_warp` joined the menu when the warp
+    /// gained its native (non-NVIDIA) backend.
     pub const fn ini_only(&self) -> bool {
-        matches!(self.target, Target::FrameWarp)
+        false
     }
 
 
@@ -555,8 +557,7 @@ impl Setting {
             Target::Switch(Switch::DlssPreset | Switch::NvapiCvv)
             | Target::Sharpener
             | Target::RayReconstruction
-            | Target::Reflex
-            | Target::FrameWarp => Vendor::Nvidia,
+            | Target::Reflex => Vendor::Nvidia,
             _ => Vendor::Any,
         }
     }
@@ -1029,7 +1030,7 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::FrameWarp,
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
-        env: None,
+        env: Some("BOGDY_FRAME_WARP"),
     },
     Setting {
         key: "texture_detail",
@@ -1570,6 +1571,8 @@ mod tests {
         for k in ["reflex", "dlss_preset", "ray_reconstruction", "upscaler_sharpener"] {
             assert!(nvidia.contains(&k) && !amd.contains(&k), "{k}");
         }
+        // Frame Warp runs natively off NVIDIA too: the row is every card's.
+        assert!(amd.contains(&"frame_warp") && nvidia.contains(&"frame_warp") && any.contains(&"frame_warp"));
         // Ray tracing and the frame-rate rows on every card (test3: AMD saw no RT).
         for k in ["ray_tracing", "host_ray_tracing", "rt_directional_shadows", "frame_rate", "vsync"] {
             assert!(amd.contains(&k) && nvidia.contains(&k), "{k}");

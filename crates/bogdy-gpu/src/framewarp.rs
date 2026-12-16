@@ -124,6 +124,11 @@ pub fn init_from_env() {
 fn camera_tuning() -> &'static CameraTuning {
     ENV_INIT.get_or_init(|| {
         TRACE.store(std::env::var("BOGDY_FRAME_WARP_TRACE").as_deref() == Ok("1"), Ordering::Relaxed);
+        // Seed the starting mode once (see `set_mode`): the settings layer
+        // reapplies it at start-up, and a later menu change overrides it.
+        if let Some(mode) = std::env::var("BOGDY_FRAME_WARP").ok().and_then(|v| Mode::parse(&v)) {
+            MODE.store(mode as u8, Ordering::Relaxed);
+        }
         if let Ok(v) = std::env::var("BOGDY_FRAME_WARP_WITH_FG") {
             let on = matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes");
             WITH_FG.store(on, Ordering::Relaxed);
@@ -150,9 +155,12 @@ fn camera_tuning() -> &'static CameraTuning {
     })
 }
 
-/// Selected by the settings.ini `frame_warp` entry, unless the
-/// `BOGDY_FRAME_WARP` environment override is set (the launcher's Play-page
-/// Frame Warp switch pins it; the override then wins over settings.ini).
+/// Selected by the settings.ini `frame_warp` entry (the F10 row, live),
+/// seeded once from `BOGDY_FRAME_WARP` when set: a hand-set variable fixes
+/// the row through the settings layer's own env handling, and the menu's
+/// later `set_mode` still wins for the run. The launcher's Play-page switch
+/// arrives as the `BOGDY_FRAME_WARP_DEFAULT` suggestion instead (see
+/// `bogdy_hle::settings`), so it starts the mode without locking the row.
 pub fn set_mode(mode: Mode) {
     init_from_env();
     let prev = MODE.swap(mode as u8, Ordering::AcqRel);
@@ -166,27 +174,19 @@ pub fn set_mode(mode: Mode) {
     }
 }
 
-/// The `BOGDY_FRAME_WARP` environment override, parsed once (`1`/`on`/… per
-/// [`Mode::parse`]); `None` leaves the mode to settings.ini.
-fn env_mode() -> Option<Mode> {
-    static ENV_MODE: OnceLock<Option<Mode>> = OnceLock::new();
-    *ENV_MODE.get_or_init(|| std::env::var("BOGDY_FRAME_WARP").ok().and_then(|v| Mode::parse(&v)))
-}
-
-/// Current Frame Warp mode (the environment override wins when set).
+/// Current Frame Warp mode: the `BOGDY_FRAME_WARP` seed (see [`set_mode`]),
+/// then whatever the settings layer last put in.
 #[inline]
 pub fn mode() -> Mode {
     init_from_env();
-    env_mode().unwrap_or_else(|| Mode::from_u8(MODE.load(Ordering::Relaxed)))
+    Mode::from_u8(MODE.load(Ordering::Relaxed))
 }
 
 /// Fast-path check: true when Frame Warp is enabled.
 #[inline]
 pub fn active() -> bool {
-    match env_mode() {
-        Some(mode) => mode != Mode::Off,
-        None => MODE.load(Ordering::Relaxed) != Mode::Off as u8,
-    }
+    init_from_env();
+    MODE.load(Ordering::Relaxed) != Mode::Off as u8
 }
 
 /// Whether `dlssfg::dispatched` should capture depth + camera inputs for Frame Warp.
