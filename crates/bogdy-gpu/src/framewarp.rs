@@ -52,7 +52,7 @@ impl Mode {
     pub fn label(self) -> &'static str {
         match self {
             Self::Off => "Off",
-            Self::On => "Reflex 2",
+            Self::On => "On",
         }
     }
 }

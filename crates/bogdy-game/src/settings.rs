@@ -1024,8 +1024,8 @@ pub const SETTINGS: &[Setting] = &[
     },    Setting {
         key: "frame_warp",
         page: Page::Picture,
-        label: "Reflex 2 Frame Warp (Experimental)",
-        about: "Experimental frame warp: warps each HUDless 3D frame to your latest camera aim right before display while keeping the HUD unwarped — NVIDIA Reflex 2 when nvngx_latewarp.dll is in dlss/ or streamline/, otherwise a built-in native async reprojection (AMD cards included). Best in 1st-person at high FPS; with Frame Gen also set BOGDY_FRAME_WARP_WITH_FG=1. Off by default.",
+        label: "Frame Warp (Experimental)",
+        about: "Experimental: just before each picture is shown, it turns the 3D view to where you are looking now, so mouse turns feel instant even when the frame rate is low. The HUD (menus, crosshair) is not turned, only the world. Works on any card: NVIDIA Reflex 2 where nvngx_latewarp.dll is present, otherwise a built-in reprojection (AMD cards). Best in first person at high FPS. With frame generation, also set BOGDY_FRAME_WARP_WITH_FG=1 (the launcher does this when FSR/XeSS generation is chosen). Off by default.",
         target: Target::FrameWarp,
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
