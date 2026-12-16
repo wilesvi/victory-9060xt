@@ -2914,7 +2914,12 @@ fn engine_env(config: &Config, tag: &str, dir: &Path, script_text: &str, own: bo
     // the title's full preset (the F10 row) applies — heavy city scenes are
     // GPU-bound and RT work is part of it, so lowest stays the default. Frame
     // generation likewise: the explicit Play-page "fsr" choice pins 2x here; the
-    // default/explicit-off pin comes from frame_env above.
+    // default/explicit-off pin comes from frame_env above. Choosing frame
+    // generation (FSR or XeSS) also pins BOGDY_FRAME_WARP_WITH_FG=1 below: FG
+    // plus frame warp is the low-latency stack, and the warp mode itself is
+    // settings.ini-driven (one in-game toggle, then it sticks), so the
+    // launcher only has to allow it on the FG path. On AMD the warp runs the
+    // native async reprojection; no NVIDIA DLL is needed.
     // The harvest pack (docs/PERF_HARVEST.md) rides along too: arena keep, recording
     // priority and largest-first translation are runtime-only switches, so they never
     // change the pipeline manifest identity between PREPARE and PLAY.
@@ -2924,6 +2929,9 @@ fn engine_env(config: &Config, tag: &str, dir: &Path, script_text: &str, own: bo
     // AMD's shader compiler take minutes per affected pipeline.
     if fg_choice == "fsr" {
         fixed.push(("BOGDY_FRAME_GENERATION".to_string(), "2x".to_string()));
+    }
+    if fg_choice == "fsr" || fg_choice == "xess" {
+        fixed.push(("BOGDY_FRAME_WARP_WITH_FG".to_string(), "1".to_string()));
     }
     fixed.push(("BOGDY_RT".to_string(), "hardware".to_string()));
     if !(config.rt_chosen && config.ray_tracing) {
@@ -4631,6 +4639,7 @@ mod tests {
             assert!(has(&e, "BOGDY_RECORD_PRIORITY", "1"), "{e:?}");
             assert!(has(&e, "BOGDY_THIN_LARGEST_FIRST", "1"), "{e:?}");
             assert!(has(&e, "BOGDY_COHERENT_VIEWS", "0"), "{e:?}");
+            assert!(!has(&e, "BOGDY_FRAME_WARP_WITH_FG", "1"), "{e:?}");
             assert!(e[0].1.contains("FRAME_GENERATION=off"), "{}", e[0].1);
             assert!(!e[0].1.contains("FRAME_GENERATOR="), "{}", e[0].1);
             assert!(!e[0].1.contains("=2x") && !e[0].1.contains("=4x"), "{}", e[0].1);
@@ -4642,12 +4651,14 @@ mod tests {
         assert!(has(&fsr, "BOGDY_FRAME_GENERATION", "2x"), "{fsr:?}");
         assert!(!has(&fsr, "BOGDY_FRAME_GENERATION", "off"), "{fsr:?}");
         assert!(!fsr[0].1.contains("FRAME_GENERATION=off") && !fsr[0].1.contains("FRAME_GENERATION=2x"), "{}", fsr[0].1);
+        assert!(has(&fsr, "BOGDY_FRAME_WARP_WITH_FG", "1"), "{fsr:?}");
         assert!(has(&fsr, "BOGDY_RT_PRESET", "off"), "{fsr:?}");
         assert!(has(&fsr, "BOGDY_FRAME_RATE", "240"), "{fsr:?}");
         // Explicit XeSS takes its own path (no FSR frame-generation pin either way).
         let xess = env(&Config { gpu_vendor: "AMD".into(), frame_generator: "xess".into(), ..Default::default() });
         assert!(has(&xess, "BOGDY_XESS_FG", "2"), "{xess:?}");
         assert!(!has(&xess, "BOGDY_FRAME_GENERATION", "off") && !has(&xess, "BOGDY_FRAME_GENERATION", "2x"), "{xess:?}");
+        assert!(has(&xess, "BOGDY_FRAME_WARP_WITH_FG", "1"), "{xess:?}");
         // Explicit ray tracing on: hardware host, and no lowest-preset pin — the
         // title's full preset (the F10 row) applies. Frame generation stays off.
         let rt = env(&Config { gpu_vendor: "AMD".into(), ray_tracing: true, rt_chosen: true, ..Default::default() });
