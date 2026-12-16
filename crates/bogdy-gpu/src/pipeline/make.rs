@@ -393,6 +393,12 @@ pub(crate) struct Pending {
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
     warmed: AtomicBool,
+    /// This process already created it once ([`Pending::make`]): PREPARE's
+    /// warm-up pass ([`prepare_warmup`]) creates only the listed pipelines
+    /// nobody created yet, not the ones made and released here (the driver
+    /// holds those already; creating them again only re-primes the same
+    /// cache).
+    created: AtomicBool,
     /// Draws and dispatches dropped while it was being made: how many, the
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
@@ -444,6 +450,7 @@ impl Pending {
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            created: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             #[cfg(feature = "diagnostics")]
@@ -466,6 +473,7 @@ impl Pending {
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            created: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             #[cfg(feature = "diagnostics")]
@@ -605,6 +613,9 @@ impl Pending {
             notify_done();
             return;
         };
+        // Creation ran in this process, kept or released below: PREPARE's
+        // warm-up pass ([`prepare_warmup`]) must not create it a second time.
+        self.created.store(true, Ordering::Relaxed);
         let compute = made.is_some() && is_compute;
         let keep = made.is_none() || compute || keep_preload || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1867,14 +1878,19 @@ fn prepare_warmup_wanted() -> bool {
         .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
-/// Of `listed`, those the warm-up pass queues again: not kept made (a kept
-/// one was created in this process already) and not queued (released or
-/// passed over).
+/// Of `listed`, those the warm-up pass queues again: not kept made and not
+/// created in this process (either was made already; the driver's cache
+/// holds kept and created-and-released ones), and not queued (released or
+/// passed over). Passed over and failed-never-created ones are the rest.
 fn warmup_candidates(listed: &[Arc<Pending>]) -> Vec<Arc<Pending>> {
     let mut seen = HashSet::new();
     listed
         .iter()
-        .filter(|p| p.made.get().is_none() && p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED)
+        .filter(|p| {
+            p.made.get().is_none()
+                && !p.created.load(Ordering::Relaxed)
+                && p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED
+        })
         .filter(|p| seen.insert(Arc::as_ptr(p)))
         .cloned()
         .collect()
@@ -4459,6 +4475,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn warmup_candidates_are_only_the_never_created_unqueued_listed() {
+        let passed_over = Arc::new(Pending::new(Vec::new(), None));
+        let created_released = Arc::new(Pending::new(Vec::new(), None));
+        created_released.created.store(true, Ordering::Relaxed);
+        let kept = Arc::new(Pending::new(Vec::new(), None));
+        let _ = kept.made.set(None);
+        let queued = Arc::new(Pending::new(Vec::new(), None));
+        queued.queue_state.store(QUEUED, Ordering::Relaxed);
+        let listed = vec![
+            passed_over.clone(),
+            created_released,
+            kept,
+            queued,
+            passed_over.clone(),
+        ];
+        let candidates = warmup_candidates(&listed);
+        assert_eq!(candidates.len(), 1);
+        assert!(Arc::ptr_eq(&candidates[0], &passed_over));
     }
 
     #[test]
