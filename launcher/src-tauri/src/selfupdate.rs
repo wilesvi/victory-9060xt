@@ -9,12 +9,19 @@ use std::path::{Path, PathBuf};
 
 /// The file of a launcher release.
 pub const ASSET: &str = "victory-9060xt-launcher.exe";
+/// Newer releases ship the same file under this shorter name.
+pub const ASSET_ALIAS: &str = "launcher.exe";
+
+/// Whether `name` is a launcher release file (either published name).
+pub fn is_launcher_asset(name: &str) -> bool {
+    name == ASSET || name == ASSET_ALIAS
+}
 /// No launcher is near this big: a download that is ends.
 pub const MOST: u64 = 200 << 20;
 
 /// Whether `url` is a download of this repository's releases.
 pub fn from_our_releases(url: &str, github: &str) -> bool {
-    url.starts_with(&format!("{github}/releases/download/")) && url.ends_with(ASSET) && !url.contains("..")
+    url.starts_with(&format!("{github}/releases/download/")) && (url.ends_with(ASSET) || url.ends_with(ASSET_ALIAS)) && !url.contains("..")
 }
 
 /// GitHub's `sha256:<hex>` as lower-case hex.

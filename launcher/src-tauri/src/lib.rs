@@ -3493,7 +3493,7 @@ async fn own_update() -> Result<Option<OwnUpdate>, String> {
         }
         _ => false,
     };
-    let launcher = match release.assets.iter().find(|a| a.name == selfupdate::ASSET).and_then(want) {
+    let launcher = match release.assets.iter().find(|a| selfupdate::is_launcher_asset(&a.name)).and_then(want) {
         Some(want) => std::env::current_exe().ok().and_then(|p| sha256_file(&p).ok()).map_or(false, |have| have != want),
         None => false,
     };
@@ -3588,7 +3588,8 @@ async fn install_own_update(app: AppHandle, tag: String) -> Result<State, String
         let zip_asset = release
             .assets
             .iter()
-            .find(|a| a.name.starts_with("victory-9060xt-") && a.name.ends_with(".zip"))
+            .find(|a| a.name.ends_with(".zip") && a.name.contains(tag.as_str()))
+            .or_else(|| release.assets.iter().find(|a| a.name.ends_with(".zip")))
             .ok_or("the release has no game package")?;
         let zip_path = part_files.join(&zip_asset.name);
         download_own_asset(&app, zip_asset, &zip_path, &tag).await?;
@@ -3658,7 +3659,7 @@ async fn update_launcher(app: AppHandle) -> Result<(), String> {
     }
     let releases = fetch_releases_repo(OWN_REPO).await?;
     let (release, _) = newest_own_release(&releases).ok_or("no own release found")?;
-    let asset = release.assets.iter().find(|a| a.name == selfupdate::ASSET).ok_or("the release has no launcher")?;
+    let asset = release.assets.iter().find(|a| selfupdate::is_launcher_asset(&a.name)).ok_or("the release has no launcher")?;
     if !selfupdate::from_our_releases(&asset.browser_download_url, OWN_GITHUB) || asset.size > selfupdate::MOST {
         return Err("unexpected download".into());
     }
