@@ -48,7 +48,7 @@ const STRINGS = {
     noVersion: 'Install a version in "Versions"', started: 'Starting the game… its console opens.',
     saved: 'Saved', updateAvail: 'A new launcher is available: ', openReleases: 'Open downloads', removeAsk: 'Remove this installed version?',
     netErr: 'Could not reach GitHub: ', none: 'No versions in this list.',
-    latest: 'LATEST', newVersion: 'A newer version is available: ', installNew: 'Install', 'settings.exp': 'Test mode (advanced)', 'exp.none': 'None (recommended)', 'settings.expnote': 'Turns on a set of options of the chosen version to compare performance. Leave it on None to play normally.',
+    latest: 'LATEST', newVersion: 'A newer version is available: ', installNew: 'Install', firstRun: 'No build installed yet — install the latest: ', 'settings.exp': 'Test mode (advanced)', 'exp.none': 'None (recommended)', 'settings.expnote': 'Turns on a set of options of the chosen version to compare performance. Leave it on None to play normally.',
   },
 };
 // Launcher 0.1.5: profiles, auto-preparation, PC analysis, FPS summary and comparison, report, free space.
@@ -597,8 +597,10 @@ async function checkOwnUpdate(manual = false) {
     // Our product name, built here: release titles are free text on GitHub
     // and must not put another project's name on our banner.
     const uName = `VIctory 9060 XT ${versionLabel(u.tag)}`;
+    // Nothing installed yet: this is a first run, not an update — say so.
+    const fresh = !(state?.installed?.length);
     if (u.game) {
-      el.append(document.createTextNode(`${t('newVersion')}${uName} `));
+      el.append(document.createTextNode(`${fresh ? t('firstRun') : t('newVersion')}${uName} `));
       const b = document.createElement('button'); b.className = 'ghost'; b.id = 'own-game-btn'; b.textContent = t('installNew');
       b.onclick = async () => {
         if (preparing) { toast(t('prep.start'), 'err'); return; }
@@ -627,7 +629,7 @@ async function checkOwnUpdate(manual = false) {
     if (manual) {
       show('play');
       el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      toast(`${t('updateFound')}${uName}`, 'ok');
+      toast(`${fresh ? t('firstRun') : t('updateFound')}${uName}`, 'ok');
     }
   } catch (e) {
     // A failed startup check stays silent; a manual check must say what happened.
