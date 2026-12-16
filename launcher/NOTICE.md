@@ -1,4 +1,4 @@
-# VIctory Bogdy Launcher — third-party notices
+# VIctory 9060 XT Launcher — third-party notices
 
 The launcher is GPL-3.0-or-later. It ships no third-party binaries; the files below are fetched from
 their publishers when needed, each checked against a pinned SHA-256 (or, for the Visual C++ runtime,
@@ -15,10 +15,10 @@ Microsoft's Authenticode signature), and stay under their own licences.
 
 ## Mod menu (optional, F2)
 
-- Bogdy Menu (github.com/ByBogdy/bogdy-menu) — MIT. Based on Kerosene by ACDevkit (MIT,
+- Menu overlay — MIT. Based on Kerosene by ACDevkit (MIT,
   © 2026 the Kerosene authors).
 - ViceHook by Ethan Aldrich — MIT; it contains MinHook by Tsuda Kageyu — BSD-2-Clause.
-- NativeDB from ScriptHook VI (adapted) and place positions from GTADB.ORG (adapted) — CC BY 4.0.
+- NativeDB (adapted) and place positions (adapted) — CC BY 4.0.
 
 ## Ideas and prior work
 

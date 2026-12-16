@@ -18,15 +18,15 @@ const STRINGS = {
     's.rt': 'Ray tracing', 'play.fg': 'Frame generation (FSR 2X)', 'fg.fsr': 'AMD FSR 2X', 'fg.xess': 'XeSS', 'fg.off': 'Off', 'settings.rtnote': 'Better light, shadows and reflections; costs about 5 FPS. The first time it prepares its shaders.',
     'settings.rtwins': 'Ray tracing is on: the test mode is not used.', 'settings.rtmissing': 'The chosen version has no ray tracing switch the launcher could turn on.',
     rtPreparing: 'Ray tracing: its shaders are prepared first (this can take a few minutes), then the game starts.',
-    'versions.title': 'Build Library', 'versions.recommended': 'Recommended', 'versions.activity': 'activity.wtf', 'versions.portwatch': 'PortWatch',
+    'versions.title': 'Build Library', 'versions.recommended': 'Recommended', 'versions.activity': 'Ranked builds', 'versions.portwatch': 'Lab builds',
     'versions.installed': 'Installed', 'versions.refresh': 'Refresh', loading: 'Loading…',
-    'versions.scan': 'Ranked for your PC with the actiVIty estimator (live from activity.wtf), plus PortWatch Lab builds (portwatch-vi.xyz)',
+    'versions.scan': 'Ranked for your PC, plus Lab-tested community builds.',
     'act.score': 'score', 'act.onRig': 'FPS est. on your rig', 'act.noEst': 'No estimate yet',
-    'pw.title': 'Also on PortWatch VI (community Lab)', 'pw.heading': 'PortWatch VI (community Lab)', 'pw.lab': 'PortWatch Lab score', 'pw.testers': 'Lab testers',
+    'pw.title': 'Also in the community Lab', 'pw.heading': 'Community Lab builds', 'pw.lab': 'Lab score', 'pw.testers': 'Lab testers',
     'pw.amd': 'AMD testers', 'pw.win': 'Windows testers', 'pw.range': 'Lab range (4070 reference PC)', 'pw.reached': 'Reached',
-    'pw.tracker': 'Tracker only (not Lab-tested)', 'pw.unavailable': 'PortWatch unavailable',
+    'pw.tracker': 'Tracker only (not Lab-tested)', 'pw.unavailable': 'Lab list unavailable',
     'act.verified': 'Verified', 'act.estimated': 'Estimated', 'act.source': 'Source',
-    'act.releases': 'Releases', 'act.activity': 'actiVIty page',
+    'act.releases': 'Releases', 'act.activity': 'Build page',
     'settings.title': 'Tuning', 'settings.folders': 'Folders', 'settings.game': 'Game folder (holding game_scarlett_master.exe)',
     'settings.tables': 'BCPack texture tables (yours, not included)', pick: 'Choose…', findTables: 'Find',
     'tables.copied': 'BCPack tables found and put in place: ', 'tables.ok': 'BCPack tables are fine.', 'tables.invalid': 'That file is not a valid BCPack table file (size or content). Choose your bcpack-tables.bin.', 'tables.missing': 'Your BCPack tables were not found. They do not come with the project (they cannot be redistributed): you need your own bcpack-tables.bin. Leave it in Downloads, Desktop, Documents or the game folder and press Find, or pick it with Choose….',
@@ -410,7 +410,7 @@ function renderReleases() {
   // projected onto this rig.
   const pwAll = activity.portwatch || [];
   if (meta) meta.textContent = `${t('versions.scan')} — ${activity.gpu_name} · ${activity.cpu_name} · ${activity.ram_gb} GB`
-    + (pwAll.length ? ` · PortWatch: ${pwAll.length}` : activity.portwatch_error ? ` · ${t('pw.unavailable')}` : '');
+    + (pwAll.length ? ` · Lab: ${pwAll.length}` : activity.portwatch_error ? ` · ${t('pw.unavailable')}` : '');
   // The Bogdy build is listed like the other actiVIty builds: external links
   // only. Our own builds install through the own-release flow, never from here.
   const bogdyTag = latestRelease()?.tag;
@@ -431,7 +431,7 @@ function renderReleases() {
     const h = document.createElement('h4'); h.textContent = `${b.rank ? '#' + b.rank + ' ' : ''}${b.name}`;
     const line = document.createElement('div'); line.className = 'meta';
     if (b.score_value != null) { const s = document.createElement('span'); s.className = 'badge rel'; s.textContent = `${Math.round(b.score_value)}% ${t('act.score')}`; line.append(s, document.createTextNode(' ')); }
-    if (b.bogdy) { const n = document.createElement('span'); n.className = 'badge inst'; n.textContent = 'Bogdy core'; line.append(n, document.createTextNode(' ')); }
+    if (b.bogdy) { const n = document.createElement('span'); n.className = 'badge inst'; n.textContent = 'translation layer'; line.append(n, document.createTextNode(' ')); }
     const facts = [
       b.est_avg != null ? `${t('act.onRig')}: ~${b.est_avg.toFixed(1)} FPS (${Math.round(b.est_low)}–${Math.round(b.est_high)})` : t('act.noEst'),
       b.vendors?.length ? b.vendors.map((v) => v.toUpperCase()).join(' + ') : '',
@@ -594,8 +594,11 @@ async function checkOwnUpdate(manual = false) {
     }
     const el = $('#own-update'); if (!el) return;
     el.hidden = false; el.replaceChildren();
+    // Our product name, built here: release titles are free text on GitHub
+    // and must not put another project's name on our banner.
+    const uName = `VIctory 9060 XT ${versionLabel(u.tag)}`;
     if (u.game) {
-      el.append(document.createTextNode(`${t('newVersion')}${u.name} `));
+      el.append(document.createTextNode(`${t('newVersion')}${uName} `));
       const b = document.createElement('button'); b.className = 'ghost'; b.id = 'own-game-btn'; b.textContent = t('installNew');
       b.onclick = async () => {
         if (preparing) { toast(t('prep.start'), 'err'); return; }
@@ -624,7 +627,7 @@ async function checkOwnUpdate(manual = false) {
     if (manual) {
       show('play');
       el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      toast(`${t('updateFound')}${u.name}`, 'ok');
+      toast(`${t('updateFound')}${uName}`, 'ok');
     }
   } catch (e) {
     // A failed startup check stays silent; a manual check must say what happened.
@@ -1477,7 +1480,7 @@ Object.assign(STRINGS.en, {
   'mods.ready': 'Ready to install: {ver} came with your game version (works offline).',
   'mods.working': 'Downloading and checking…', 'mods.done': '{name} installed, checked and chosen.',
   'mods.needinstall': 'Install {name} first.',
-  'mods.bogdy.by': 'by VIctory Bogdy (MIT)',
+  'mods.bogdy.by': 'by VIctory 9060 XT (MIT)',
   'mods.credits': 'Credits and licences',
   'mods.credits.p': 'Third-party credits and licences are in the NOTICE.md file beside the launcher and in \u201cView licences\u201d.',
   'mods.lic.bogdy': 'View licences (Menu mod)',
@@ -1507,7 +1510,7 @@ async function loadMods() {
   loadWebMods();
 }
 // The community list of portwatch-vi.xyz (kept up to date by its owner), downloaded from each mod's GitHub release.
-Object.assign(STRINGS.en, { 'wm.title': 'Community mods', 'wm.intro': "List from portwatch-vi.xyz, which updates by itself. Each mod is downloaded from its own GitHub with its SHA-256 checked, into the launcher's folder (it is not put into the game for you).", 'wm.warn': 'These are third-party programs, not mine: read their code before using them. Not tested on VIctory-AMD unless it says so.', 'wm.refresh': 'Refresh list', 'wm.site': 'Open the site', 'wm.download': 'Download', 'wm.update': 'Update', 'wm.open': 'Open folder', 'wm.remove': 'Remove', 'wm.source': 'Source', 'wm.installed': 'Downloaded: {tag}', 'wm.works': 'Works on: {list}', 'wm.offline': 'offline: saved copy', 'wm.updated': 'updated {when}', 'wm.empty': 'No mods in the list.', 'wm.done': '{name} downloaded.' });
+Object.assign(STRINGS.en, { 'wm.title': 'Community mods', 'wm.intro': "Community mods list, kept up to date by its maintainers. Each mod is downloaded from its own repository with its SHA-256 checked, into the launcher's folder (it is not put into the game for you).", 'wm.warn': 'These are third-party programs, not mine: read their code before using them. Not tested on VIctory-AMD unless it says so.', 'wm.refresh': 'Refresh list', 'wm.site': 'Open the site', 'wm.download': 'Download', 'wm.update': 'Update', 'wm.open': 'Open folder', 'wm.remove': 'Remove', 'wm.source': 'Source', 'wm.installed': 'Downloaded: {tag}', 'wm.works': 'Works on: {list}', 'wm.offline': 'offline: saved copy', 'wm.updated': 'updated {when}', 'wm.empty': 'No mods in the list.', 'wm.done': '{name} downloaded.' });
 async function loadWebMods() {
   const box = $('#wm-list'); if (!box) return;
   let list, have;
