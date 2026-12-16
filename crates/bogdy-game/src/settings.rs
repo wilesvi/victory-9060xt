@@ -33,8 +33,10 @@ pub enum Target {
     /// The driver's low latency mode (`bogdy_gpu::reflex`): 0 off, 1 on,
     /// 2 on with boost.
     Reflex,
-    /// Native experimental Frame Warp & Async Reprojection (`bogdy_gpu::framewarp`):
-    /// 0 off (default), 1 auto (NVIDIA Reflex 2 / Native), 2 nvidia, 3 native, 4 async.
+    /// Experimental Frame Warp (`bogdy_gpu::framewarp`): 0 off (default),
+    /// 1 on — NVIDIA Reflex 2 where its latewarp loads, else the native
+    /// async reprojection (`bogdy_gpu::framewarp::native`, switch
+    /// `BOGDY_FRAME_WARP_NATIVE`).
     FrameWarp,
     /// What answers the title's upscaler (`bogdy_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR.
@@ -1023,7 +1025,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_warp",
         page: Page::Picture,
         label: "Reflex 2 Frame Warp (Experimental)",
-        about: "Experimental NVIDIA Reflex 2 Frame Warp (requires nvngx_latewarp.dll in dlss/ or streamline/). Warps each HUDless 3D frame to your latest camera aim right before display while keeping the HUD unwarped. Best in 1st-person at high FPS without Frame Gen. Off by default.",
+        about: "Experimental frame warp: warps each HUDless 3D frame to your latest camera aim right before display while keeping the HUD unwarped — NVIDIA Reflex 2 when nvngx_latewarp.dll is in dlss/ or streamline/, otherwise a built-in native async reprojection (AMD cards included). Best in 1st-person at high FPS; with Frame Gen also set BOGDY_FRAME_WARP_WITH_FG=1. Off by default.",
         target: Target::FrameWarp,
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,

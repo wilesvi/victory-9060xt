@@ -20,6 +20,7 @@ use crate::host::Host;
 
 pub(crate) mod field;
 mod margin;
+mod native;
 
 /// NVIDIA NGX Feature ID 15 (`NVSDK_NGX_Feature_Reserved15` = Reflex 2 Latewarp).
 const NGX_FEATURE_LATEWARP: i32 = 15;
@@ -233,7 +234,7 @@ fn edge_pad() -> u32 {
 /// Snapshot of live Reflex 2 Frame Warp metrics for the expanded F9 overlay.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct OverlayStats {
-    /// `0` = armed/idle, `1` = NVIDIA Reflex 2 (NGX).
+    /// `0` = armed/idle, `1` = NVIDIA Reflex 2 (NGX), `2` = native async reprojection.
     pub(crate) backend: u8,
     pub(crate) missing_dll: bool,
     pub(crate) trusted: bool,
@@ -250,7 +251,7 @@ pub(crate) fn overlay_stats() -> Option<OverlayStats> {
         return None;
     }
     let backend = ACTIVE_BACKEND.load(Ordering::Relaxed);
-    let missing_dll = backend == 0 && latewarp_dll_path().is_none();
+    let missing_dll = backend == 0 && latewarp_dll_path().is_none() && !native::available();
     Some(OverlayStats {
         backend,
         missing_dll,
@@ -267,19 +268,25 @@ pub fn status() -> String {
     if !active() {
         return String::new();
     }
-    if ACTIVE_BACKEND.load(Ordering::Relaxed) == 0 && latewarp_dll_path().is_none() {
+    let backend = ACTIVE_BACKEND.load(Ordering::Relaxed);
+    if backend == 0 && latewarp_dll_path().is_none() && !native::available() {
         return "nvngx_latewarp.dll not found (place in dlss/ or streamline/)".to_owned();
     }
+    let name = if backend == 2 {
+        "native async reprojection"
+    } else {
+        "NVIDIA Reflex 2 (NGX)"
+    };
     if !TRUSTED_NOW.load(Ordering::Relaxed) {
-        return "NVIDIA Reflex 2 (calibrating camera...)".to_owned();
+        return format!("{name} (calibrating camera...)");
     }
     let gpu_us = LAST_GPU_US.load(Ordering::Relaxed);
     let age = LAST_AGE_MS_X10.load(Ordering::Relaxed) as f32 / 10.0;
     let deg = LAST_WARP_DEG_X100.load(Ordering::Relaxed) as f32 / 100.0;
     if gpu_us > 0 {
-        format!("NVIDIA Reflex 2 (NGX) | {gpu_us} us GPU | input age {age:.1} ms | {deg:.2} deg")
+        format!("{name} | {gpu_us} us GPU | input age {age:.1} ms | {deg:.2} deg")
     } else {
-        "NVIDIA Reflex 2 (NGX)".to_owned()
+        name.to_owned()
     }
 }
 
@@ -1391,10 +1398,12 @@ pub(crate) struct WarpFrameInputs {
 pub(crate) struct WarpWork {
     pub(crate) output: Option<ID3D12Resource>,
     margin: Option<margin::Hold>,
+    native: Option<native::Hold>,
 }
 
 struct FrameWarpEngine {
     margin: margin::Margin,
+    native: native::Native,
     ngx: Option<NgxLatewarpState>,
     ngx_tried: bool,
     output: Option<ID3D12Resource>,
@@ -1412,6 +1421,7 @@ impl FrameWarpEngine {
     fn new() -> Self {
         Self {
             margin: margin::Margin::default(),
+            native: native::Native::default(),
             ngx: None,
             ngx_tried: false,
             output: None,
@@ -1472,6 +1482,7 @@ impl FrameWarpEngine {
 
     fn before_resize(&mut self) {
         self.margin.before_resize();
+        self.native.before_resize();
         if let Some(ref mut ngx) = self.ngx {
             ngx.release_feature();
         }
@@ -1517,7 +1528,9 @@ fn transition(
     }
 }
 
-/// Records NVIDIA Reflex 2 Frame Warp on `list`, warping the HUDless 3D scene
+/// Records the frame warp on `list` (NVIDIA Reflex 2 where the NGX
+/// latewarp loads, the native async reprojection where it does not),
+/// warping the HUDless 3D scene
 /// (original layouts restored on exit) into a UAV output
 /// texture left in `COPY_SOURCE` for the caller to copy to the swapchain back
 /// buffer before HUD/UI compositing. Only a returned target view authorizes
@@ -1574,9 +1587,11 @@ pub(crate) fn record_warp(
         eng.ngx_tried = true;
         eng.ngx = NgxLatewarpState::new();
     }
-    if eng.ngx.is_none() {
-        return None;
-    }
+    // Where NGX latewarp is not there (AMD cards, or its DLL absent), the
+    // built-in native async reprojection warps instead — unless the
+    // `BOGDY_FRAME_WARP_NATIVE` switch forbids it, or forces it everywhere.
+    let use_native =
+        native::pref() == native::Pref::Force || (eng.ngx.is_none() && native::available());
     if !eng.ensure_output(&host.device, out_size, color_fmt) {
         return None;
     }
@@ -1613,12 +1628,32 @@ pub(crate) fn record_warp(
     }
 
     let pad = edge_pad();
-    let padded = if pad == 0 {
+    let padded = if pad == 0 || use_native {
         None
     } else {
         eng.margin.record(host, list, hudless_tex, &output, inputs, &target_view, pad)
     };
-    let ok = if let Some((ok, hold)) = padded {
+    let mut native_ran = false;
+    let ok = if use_native {
+        // The padded/margin route feeds NGX, so the native gather stands
+        // alone (its edges mirror in-shader). The caller bracketed `shown`
+        // readable and `output` a UAV around this, as for NGX evaluate.
+        match eng.native.record(
+            &host.device,
+            list,
+            hudless_tex,
+            &output,
+            &inputs.view,
+            &target_view,
+        ) {
+            Some(hold) => {
+                work.native = Some(hold);
+                native_ran = true;
+                true
+            }
+            None => false,
+        }
+    } else if let Some((ok, hold)) = padded {
         work.margin = Some(hold);
         ok
     } else if let Some(ngx) = eng.ngx.as_mut() {
@@ -1655,7 +1690,7 @@ pub(crate) fn record_warp(
         return None;
     }
 
-    ACTIVE_BACKEND.store(1, Ordering::Relaxed);
+    ACTIVE_BACKEND.store(if native_ran { 2 } else { 1 }, Ordering::Relaxed);
     let warped = WARPED_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     let should_log = eng
         .last_log
@@ -1663,12 +1698,13 @@ pub(crate) fn record_warp(
     if should_log {
         eng.last_log = Some(Instant::now());
         tracing::info!(
+            backend = if native_ran { "native async reprojection" } else { "Reflex 2" },
             gpu_us = LAST_GPU_US.load(Ordering::Relaxed),
             age_ms = format_args!("{age_ms:.1}"),
             warp_deg = format_args!("{turn_deg:.2}"),
             warped,
             first_person = FIRST_PERSON.load(Ordering::Relaxed),
-            "frame warp (Reflex 2): telemetry"
+            "frame warp: telemetry"
         );
     }
 

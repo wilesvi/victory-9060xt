@@ -973,10 +973,11 @@ mod sampler {
             return out;
         }
         if fw.backend == 0 && fw.warped_frames == 0 {
-            out.push(("frame warp", "Reflex 2 ready".into(), neon::DIM));
+            out.push(("frame warp", "frame warp ready".into(), neon::DIM));
             return out;
         }
-        out.push(("frame warp", "Reflex 2".into(), neon::MINT));
+        let backend = if fw.backend == 2 { "native async" } else { "Reflex 2" };
+        out.push(("frame warp", backend.into(), neon::MINT));
         out.push(("input age", format!("{:.1} ms", fw.age_ms), neon::IVORY));
         let gpu_ms = fw.gpu_us as f64 / 1000.0;
         out.push(("warp gpu", format!("{gpu_ms:.2} ms  {:.1} deg", fw.warp_deg), neon::IVORY));
