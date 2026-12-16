@@ -3603,7 +3603,7 @@ async fn install_own_update(app: AppHandle, tag: String) -> Result<State, String
             ("build-info.json", "build-info.json"),
             ("scripts/PLAY_9060XT.ps1", "PLAY_9060XT.ps1"),
         ] {
-            std::fs::copy(part_files.join(from), part_files.join(to)).map_err(|e| format!("the package has no {from}: {e}"))?;
+            std::fs::copy(part_files.join("ziptree").join(from), part_files.join(to)).map_err(|e| format!("the package has no {from}: {e}"))?;
         }
         if let Some(want) = own_release_sums(release).await.get("victory-amd.exe") {
             let have = sha256_file(&part_files.join("victory-amd.exe")).unwrap_or_default();
