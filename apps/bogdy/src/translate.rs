@@ -980,6 +980,22 @@ impl Skipped {
     }
 }
 
+/// Extensions whose files the preparation scan reads whole ([`input_files`]):
+/// the kinds that can carry a shader container. Discovery reads every byte,
+/// so anything else costs pure I/O — on this title the terrain archives
+/// (`ttdb_*.ttpf`, ~38 GB under the size cap) cannot hold a shader, and the
+/// scan took ~22 s reading them. The launcher's own scan uses this same list
+/// (`launcher/src-tauri/src/prepare.rs`). A shader in a skipped file is not
+/// lost: it translates on first use in play; PREPARE just does not pre-warm
+/// it. The full-corpus `translate` batch above keeps scanning everything.
+const SCAN_EXTENSIONS: &[&str] = &["rpf", "exe", "dll", "sgd5", "dxbc", "cso", "bin"];
+
+fn is_scan_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| SCAN_EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
 fn input_files(paths: &[PathBuf]) -> impl Iterator<Item = walkdir::DirEntry> {
     paths.iter().flat_map(walkdir::WalkDir::new).filter_map(Result::ok).filter(|entry| {
         entry.file_type().is_file() && entry.metadata().is_ok_and(|m| m.len() <= MAX_FILE)
@@ -1149,6 +1165,16 @@ mod tests {
         ps.dxil[input + 4..input + 8].copy_from_slice(&16384u32.to_le_bytes());
         assert_eq!(*stubs.vertex(&ps).unwrap(), host::stub_vs(&ps).unwrap());
         assert!(stubs.0.is_empty());
+    }
+
+    #[test]
+    fn scan_files_are_the_shader_carrying_extensions_only() {
+        for name in ["shaders.rpf", "SHADERS.RPF", "game.exe", "core.dll", "a.sgd5", "a.dxbc", "a.cso", "a.bin"] {
+            assert!(is_scan_file(Path::new(name)), "{name}");
+        }
+        for name in ["terrain.ttpf", "gameos.xvd", "readme.png", "archive.rpf.bak", "noextension"] {
+            assert!(!is_scan_file(Path::new(name)), "{name}");
+        }
     }
 
     #[test]

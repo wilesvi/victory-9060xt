@@ -354,7 +354,7 @@ fn scan(
     paths: &[PathBuf],
     submit: impl FnMut(Vec<u8>, blake3::Hash, &mut dyn FnMut()) -> Result<()>,
     report: impl FnMut(usize, usize),
-) -> Result<(usize, Duration)> {
+) -> Result<(usize, Duration, usize, u64)> {
     scan_with_interval(paths, SCAN_REPORT_INTERVAL, submit, report)
 }
 
@@ -363,12 +363,23 @@ fn scan_with_interval(
     report_interval: Duration,
     mut submit: impl FnMut(Vec<u8>, blake3::Hash, &mut dyn FnMut()) -> Result<()>,
     mut report: impl FnMut(usize, usize),
-) -> Result<(usize, Duration)> {
+) -> Result<(usize, Duration, usize, u64)> {
     let mut hashing = Duration::ZERO;
     let mut seen = HashSet::new();
     let mut last = Instant::now();
-    for (i, entry) in super::input_files(paths).enumerate() {
-        let files = i + 1;
+    let mut files = 0usize;
+    let mut skipped_files = 0usize;
+    let mut skipped_bytes = 0u64;
+    for entry in super::input_files(paths) {
+        // Only shader-carrying kinds are read whole ([`super::is_scan_file`]);
+        // discovery reads every byte, so the rest (terrain archives here)
+        // would cost tens of gigabytes of pure scan time.
+        if !super::is_scan_file(entry.path()) {
+            skipped_files += 1;
+            skipped_bytes += entry.metadata().map_or(0, |m| m.len());
+            continue;
+        }
+        files += 1;
         let mut tick = |unique| {
             if last.elapsed() >= report_interval {
                 report(files, unique);
@@ -398,7 +409,7 @@ fn scan_with_interval(
         check_read(entry.path(), read)?;
         tick(seen.len());
     }
-    Ok((seen.len(), hashing))
+    Ok((seen.len(), hashing, skipped_files, skipped_bytes))
 }
 
 /// Resolve the same profile as run.rs without mounting the title, creating
@@ -480,7 +491,7 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     };
     let history = start.elapsed();
     let mut blocked = Duration::ZERO;
-    let ((total, hashing), discovery) = std::thread::scope(|scope| -> Result<_> {
+    let ((total, hashing, skipped_files, skipped_bytes), discovery) = std::thread::scope(|scope| -> Result<_> {
         let _producer = Close(&queue);
         std::thread::Builder::new().name("bogdy-prepare-limits".into()).spawn_scoped(scope, || {
             queue.report_status(PROGRESS_INTERVAL, print_status, || lock(&stats).report(print_status));
@@ -581,6 +592,13 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
         s.pipelines,
         s.skipped,
     );
+    if skipped_files > 0 {
+        println!(
+            "skipped      {skipped_files} files ({:.0} MB) not scanned (extensions rpf/exe/dll/sgd5/dxbc/cso/bin only); \
+             a shader in one translates on first use in play",
+            skipped_bytes as f64 / 1_000_000.0
+        );
+    }
     for line in s.skipped_reasons.lines() {
         println!("{line}");
     }
@@ -956,7 +974,7 @@ mod tests {
     #[test]
     fn scan_stops_at_the_first_rejected_job_for_small_and_windowed_files() -> std::io::Result<()> {
         let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
-        let path = std::env::temp_dir().join(format!("bogdy-stop-{}-{nonce}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("bogdy-stop-{}-{nonce}.rpf", std::process::id()));
         for offset in [0, (1 << 20) - 2] {
             let mut data = vec![0; offset];
             for id in 1..=2 {
@@ -991,16 +1009,16 @@ mod tests {
         let mut shader = [0u8; 32];
         shader[..4].copy_from_slice(b"DXBC");
         shader[24] = 32;
-        let first = root.join("first");
-        let other = root.join("other");
-        let copy = root.join("copy");
+        let first = root.join("first.rpf");
+        let other = root.join("other.rpf");
+        let copy = root.join("copy.rpf");
         std::fs::write(&first, shader)?;
         std::fs::write(&other, b"invalid DXBC")?;
         std::fs::write(&copy, [shader, shader].concat())?;
 
         let paths = [first.clone(), other.clone(), copy.clone()];
         let mut prepared = Vec::new();
-        let (n, _) = scan(
+        let (n, _, _, _) = scan(
             &paths,
             |bytes, _, _| {
                 prepared.push(bytes);
@@ -1024,7 +1042,7 @@ mod tests {
             std::env::temp_dir().join(format!("bogdy-packed-{}-{nonce}", std::process::id()));
         let dir = root.join("nested");
         std::fs::create_dir_all(&dir)?;
-        let path = dir.join("archive");
+        let path = dir.join("archive.rpf");
         // A raw deflate stream containing a 32-byte DXBC header with no parts.
         let archive = b"SGD5\x00\x32\x17\0\0\0\xe7\xdc\x0d\0\x17\0\0\0\x20\0\0\0\x73\x89\x70\x72\x66\xc0\x02\x14\xa0\x34\x00";
         std::fs::write(&path, archive)?;
@@ -1051,8 +1069,40 @@ mod tests {
     }
 
     #[test]
+    fn scan_skips_files_without_shader_extensions() -> std::io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("bogdy-skipext-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        let shader = dxbc_fixture(1);
+        let kept = root.join("shaders.rpf");
+        let skipped = root.join("terrain.ttpf");
+        let also_skipped = root.join("noextension");
+        std::fs::write(&kept, shader)?;
+        std::fs::write(&skipped, shader)?;
+        std::fs::write(&also_skipped, shader)?;
+        let mut submitted = Vec::new();
+        let (total, _, skipped_files, skipped_bytes) = scan(
+            std::slice::from_ref(&root),
+            |bytes, _, _| {
+                submitted.push(bytes);
+                Ok(())
+            },
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(submitted, [shader]);
+        assert_eq!(skipped_files, 2);
+        assert_eq!(skipped_bytes, 2 * shader.len() as u64);
+        std::fs::remove_file(kept)?;
+        std::fs::remove_file(skipped)?;
+        std::fs::remove_file(also_skipped)?;
+        std::fs::remove_dir(root)
+    }
+
+    #[test]
     fn empty_scan_ends_immediately() {
-        let (count, _) = scan(&[], |_, _, _| unreachable!(), |_, _| unreachable!()).unwrap();
+        let (count, _, _, _) = scan(&[], |_, _, _| unreachable!(), |_, _| unreachable!()).unwrap();
         assert_eq!(count, 0);
     }
 
@@ -1264,7 +1314,7 @@ mod tests {
 
         let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
         let path =
-            std::env::temp_dir().join(format!("bogdy-progress-{}-{nonce}", std::process::id()));
+            std::env::temp_dir().join(format!("bogdy-progress-{}-{nonce}.rpf", std::process::id()));
         let mut data = Vec::new();
         for id in 1..=4 {
             data.extend_from_slice(&dxbc_fixture(id));
@@ -1318,7 +1368,7 @@ mod tests {
                             reporter.report(files, unique, s.done);
                         },
                     );
-                    if let Ok((total, _)) = &result {
+                    if let Ok((total, _, _, _)) = &result {
                         lock(stats).total = Some(*total);
                     }
                     drop(Close(queue));
@@ -1408,7 +1458,7 @@ mod tests {
 
         let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
         let path =
-            std::env::temp_dir().join(format!("bogdy-abort-{}-{nonce}", std::process::id()));
+            std::env::temp_dir().join(format!("bogdy-abort-{}-{nonce}.rpf", std::process::id()));
         let mut data = Vec::new();
         for id in 1..=3 {
             data.extend_from_slice(&dxbc_fixture(id));
