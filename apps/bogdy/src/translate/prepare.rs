@@ -89,6 +89,11 @@ struct Queue {
     ready: Condvar,
     space: Condvar,
     limit_changed: Condvar,
+    /// Admission cap on active containers when set (PREPARE's translation
+    /// threads): the budget's slots then only report the compile limit, and
+    /// driver checks are capped separately ([`CheckGate`]). `0` admits by
+    /// the budget's slots, as before.
+    admission: usize,
 }
 
 impl Queue {
@@ -159,7 +164,8 @@ impl Queue {
                 q.limit = limit;
                 self.limit_changed.notify_one();
             }
-            if q.active < slots.max(1) {
+            let admission = if self.admission > 0 { self.admission } else { slots };
+            if q.active < admission.max(1) {
                 break;
             }
             // Adapted from hodenbaer #1201. Discovery can be blocked on
@@ -241,6 +247,48 @@ impl Queue {
         self.space.notify_one();
         // Another worker may have been held back by a low commit limit.
         self.ready.notify_one();
+    }
+}
+
+/// Caps concurrent driver pipeline checks in PREPARE. Translating a shader
+/// is CPU work every worker thread may do, but the AMD driver compiler
+/// tolerates only so many creations in flight (bogdy #208), so checks wait
+/// here instead of capping translation. The budget is re-sampled while
+/// waiting, so a memory dip throttles checks without another queue event;
+/// the permit releases on drop, including worker unwinding.
+struct CheckGate {
+    active: Mutex<usize>,
+    free: Condvar,
+}
+
+struct CheckPermit<'a>(&'a CheckGate);
+
+impl CheckGate {
+    fn new() -> Self {
+        Self { active: Mutex::new(0), free: Condvar::new() }
+    }
+
+    fn acquire(&self, budget: &impl Fn() -> usize) -> CheckPermit<'_> {
+        let mut active = lock(&self.active);
+        loop {
+            if *active < budget().max(1) {
+                *active += 1;
+                return CheckPermit(self);
+            }
+            active = self
+                .free
+                .wait_timeout(active, Duration::from_millis(50))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+}
+
+impl Drop for CheckPermit<'_> {
+    fn drop(&mut self) {
+        let mut active = lock(&self.0.active);
+        *active -= 1;
+        self.0.free.notify_one();
     }
 }
 
@@ -441,6 +489,22 @@ fn preparation_device<H>(
     open_host(pipelines, make_device)
 }
 
+/// PREPARE's worker counts: `(translation threads, concurrent driver
+/// checks)`. Translation is CPU-only work, so the check cap (the runtime's
+/// worker formula, 8 on AMD: [`super::worker_threads`]) no longer caps it;
+/// on this 6C/12T rig translation runs on all 12 threads while at most 8
+/// driver creations are in flight. An explicit `--jobs` still caps both, as
+/// asked. Without pipeline checks there is nothing to cap.
+fn prepare_threads(jobs: Option<usize>, logical: usize, pipelines: bool, amd: bool) -> (usize, usize) {
+    let checks = worker_threads(jobs, logical, pipelines, amd, |n| n);
+    if !pipelines {
+        let threads = checks.min(logical.max(24));
+        return (threads, threads);
+    }
+    let threads = jobs.map_or(logical, |j| j.clamp(1, 24)).min(logical.max(24)).max(1);
+    (threads, checks)
+}
+
 pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usize>) -> Result<()> {
     let failures_before = bogdy_gpu::shader_cache::store_failures();
     let pipelines = mode != PrepareMode::Fast;
@@ -474,9 +538,17 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     // This pool starts before discovery, so unlike a batch it cannot cap
     // an excessive --jobs value by the number of containers in advance.
     let amd = emit::host_is_amd();
-    let threads = worker_threads(jobs, logical, pipelines, amd, |n| n).min(logical.max(24));
+    let (threads, check_threads) = prepare_threads(jobs, logical, pipelines, amd);
     let slots = || bogdy_gpu::pipeline::compile_budget(threads);
-    let queue = Queue::default();
+    let check_budget = || bogdy_gpu::pipeline::compile_budget(check_threads).0;
+    let queue = Queue {
+        // Translation admission is the thread count; driver checks are
+        // capped by the gate instead of by admission. Fast mode (no checks)
+        // keeps the budget's admission, as before.
+        admission: if pipelines { threads } else { 0 },
+        ..Queue::default()
+    };
+    let checks = CheckGate::new();
     let stats = Mutex::new(Stats::default());
     // A failed stub pair does not identify a failing gameplay pipeline.
     // Keep a small sample of actual check errors, even on software devices
@@ -519,6 +591,9 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
                         shader = bogdy_gpu::pipeline::shader_for_preparation(&bytes, name, shader);
                         if let Ok(s) = &shader {
                             check = mode.check_resolved(s.stage, used, mesh_support, || {
+                                // Driver creations in flight stay within the
+                                // check budget whatever the translation count.
+                                let _permit = checks.acquire(&check_budget);
                                 let result = check_pipeline(device, name, s, &mut stubs);
                                 #[cfg(feature = "diagnostics")]
                                 if let Err(error) = &result
@@ -577,7 +652,7 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     }
     let (hits, misses) = d3d12x::shader_cache_stats();
     println!(
-        "timing       wall_ms={} scan_ms={} dedup_ms={} enqueue_ms={} shader_worker_ms={} pipeline_worker_ms={} workers={threads} mode={mode:?} history_ms={}",
+        "timing       wall_ms={} scan_ms={} dedup_ms={} enqueue_ms={} shader_worker_ms={} pipeline_worker_ms={} workers={threads} checks={check_threads} mode={mode:?} history_ms={}",
         start.elapsed().as_millis(),
         discovery.as_millis(),
         hashing.as_millis(),
@@ -862,6 +937,108 @@ mod tests {
         });
         assert!(rx.try_recv().is_err());
         assert_eq!(lock(&queue.state).active, 0);
+    }
+
+    #[test]
+    fn prepare_threads_translate_past_the_check_cap() {
+        // AMD without --jobs: translation on every logical processor, driver
+        // checks stay at the runtime cap (8) the worker count used to impose.
+        assert_eq!(prepare_threads(None, 12, true, true), (12, 8));
+        assert_eq!(prepare_threads(None, 32, true, true), (32, 8));
+        // Non-AMD checks keep the runtime formula (3/4 of logical, cap 24).
+        assert_eq!(prepare_threads(None, 12, true, false), (12, 9));
+        assert_eq!(prepare_threads(None, 32, true, false), (32, 24));
+        // An explicit --jobs caps both, as asked.
+        assert_eq!(prepare_threads(Some(4), 12, true, true), (4, 4));
+        assert_eq!(prepare_threads(Some(64), 12, true, true), (24, 24));
+        // Fast (no checks): translation only, every logical processor.
+        assert_eq!(prepare_threads(None, 12, false, true), (12, 12));
+        assert_eq!(prepare_threads(Some(3), 12, false, false), (3, 3));
+    }
+
+    #[test]
+    fn check_gate_never_exceeds_the_budget_and_admits_when_it_grows() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::mpsc::channel;
+
+        let gate = CheckGate::new();
+        let budget = AtomicUsize::new(2);
+        let inside = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let third_in = AtomicBool::new(false);
+        let barrier = Barrier::new(3);
+        let (tx, rx) = channel::<()>();
+        std::thread::scope(|scope| {
+            let mut holders = Vec::new();
+            for _ in 0..2 {
+                holders.push(scope.spawn(|| {
+                    let _permit = gate.acquire(&|| budget.load(Ordering::Relaxed));
+                    let now = inside.fetch_add(1, Ordering::Relaxed) + 1;
+                    peak.fetch_max(now, Ordering::Relaxed);
+                    let _ = tx.send(());
+                    barrier.wait();
+                }));
+            }
+            for _ in 0..2 {
+                rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            }
+            let waiter = scope.spawn(|| {
+                let _permit = gate.acquire(&|| budget.load(Ordering::Relaxed));
+                let now = inside.fetch_add(1, Ordering::Relaxed) + 1;
+                peak.fetch_max(now, Ordering::Relaxed);
+                third_in.store(true, Ordering::Release);
+                barrier.wait();
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!third_in.load(Ordering::Acquire), "third check admitted past the budget");
+            assert_eq!(peak.load(Ordering::Relaxed), 2);
+            budget.store(3, Ordering::Relaxed);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !third_in.load(Ordering::Acquire) {
+                assert!(Instant::now() < deadline, "third check never admitted after the budget grew");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(peak.load(Ordering::Relaxed), 3);
+            waiter.join().unwrap();
+            for h in holders {
+                h.join().unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn admission_override_admits_past_the_budget_slots_but_reports_the_limit() {
+        use std::sync::mpsc::channel;
+
+        let mut queue = Queue::default();
+        queue.admission = 2;
+        for a in [1u8, 2, 3] {
+            queue.push(vec![a], blake3::hash(&[a]), || 8, || {}).unwrap();
+        }
+        drop(Close(&queue));
+        // The budget admits one (the compile limit); admission allows two
+        // active, and the reported limit stays the budget's.
+        let first = queue.take(&|| (1, Some(MemoryLimit::Commit))).unwrap();
+        let (tx, rx) = channel();
+        let second = std::thread::scope(|scope| {
+            let q = &queue;
+            let taker = scope.spawn(move || {
+                let job = q.take(&|| (1, Some(MemoryLimit::Commit)));
+                let _ = tx.send(job.map(|(bytes, _)| bytes));
+            });
+            let got = rx.recv_timeout(Duration::from_secs(3));
+            if got.is_err() {
+                queue.finish(first.0.capacity());
+            }
+            taker.join().unwrap();
+            got
+        })
+        .unwrap();
+        assert_eq!(lock(&queue.state).limit, Some((MemoryLimit::Commit, 1)));
+        queue.finish(second.expect("admitted second container").capacity());
+        let third = queue.take(&|| (1, Some(MemoryLimit::Commit))).unwrap();
+        queue.finish(third.0.capacity());
     }
 
     #[test]
